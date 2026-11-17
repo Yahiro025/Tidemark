@@ -1092,6 +1092,7 @@ pub fn set_click_through(hwnd: HWND, ignore: bool) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE,
     };
+    let hwnd = frame_hwnd(hwnd);
     unsafe {
         let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         let wanted = click_through_style(current, ignore);
@@ -1319,7 +1320,8 @@ mod tests {
         use windows::core::w;
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CHILD, WS_POPUP,
+            CreateWindowExW, DestroyWindow, GetWindowLongPtrW, GWL_EXSTYLE, WINDOW_EX_STYLE,
+            WS_CHILD, WS_EX_TRANSPARENT, WS_POPUP,
         };
         unsafe {
             let parent = CreateWindowExW(
@@ -1357,6 +1359,12 @@ mod tests {
             // leaves the visible frame's region/style stale.
             assert_eq!(super::frame_hwnd(child), parent);
             assert_eq!(super::frame_hwnd(parent), parent);
+            super::set_click_through(child, true);
+            assert_ne!(
+                GetWindowLongPtrW(parent, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0,
+                0,
+                "click-through must apply to the visible frame"
+            );
             assert_eq!(
                 super::frame_hwnd(HWND(12345usize as *mut _)),
                 HWND(12345usize as *mut _)
