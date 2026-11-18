@@ -1123,9 +1123,11 @@ fn click_through_style(style: u32, ignore: bool) -> u32 {
 /// This activation message makes the WebView compositor briefly blank/hide the window,
 /// and can also strip the `WS_EX_NOACTIVATE` extended style.
 ///
-/// This helper uses the raw Win32 call with the correct flags and re-stamps
-/// `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` to prevent both problems.
+/// This helper resolves the visible root frame via `frame_hwnd` (matching
+/// `set_click_through`), uses the raw Win32 call with the correct flags, and
+/// re-stamps `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` to prevent both problems.
 pub fn re_assert_topmost(hwnd: HWND) {
+    let hwnd = frame_hwnd(hwnd);
     unsafe {
         use windows::Win32::UI::WindowsAndMessaging::{
             GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
@@ -1321,7 +1323,7 @@ mod tests {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, GetWindowLongPtrW, GWL_EXSTYLE, WINDOW_EX_STYLE,
-            WS_CHILD, WS_EX_TRANSPARENT, WS_POPUP,
+            WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
         };
         unsafe {
             let parent = CreateWindowExW(
@@ -1364,6 +1366,19 @@ mod tests {
                 GetWindowLongPtrW(parent, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0,
                 0,
                 "click-through must apply to the visible frame"
+            );
+            super::re_assert_topmost(child);
+            let parent_ex = GetWindowLongPtrW(parent, GWL_EXSTYLE) as u32;
+            let child_ex = GetWindowLongPtrW(child, GWL_EXSTYLE) as u32;
+            assert_eq!(
+                parent_ex & (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0),
+                WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0,
+                "re_assert_topmost must stamp NOACTIVATE/TOOLWINDOW on the visible frame"
+            );
+            assert_eq!(
+                child_ex & (WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0),
+                0,
+                "child host must not receive frame extended styles"
             );
             assert_eq!(
                 super::frame_hwnd(HWND(12345usize as *mut _)),
