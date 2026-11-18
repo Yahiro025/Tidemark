@@ -57,9 +57,26 @@ jobs:
       - name: Test frontend and connectors
         run: bun test src scripts connectors/runtime connectors/proof connectors/youtube
 
+      - name: Install Playwright Chromium
+        run: bunx playwright install chromium
+
+      - name: Test quota layout bounds (E2E)
+        run: bun run e2e -- e2e/quota-space.spec.ts
+
       - name: Test Rust
         run: cargo test --locked
         working-directory: bloom/src-tauri
+
+      - name: Check Go formatting
+        working-directory: .
+        run: |
+          $root = @(Get-ChildItem -File -Filter *.go).FullName
+          $bad = gofmt -l $root quota internal widget
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($bad) {
+            Write-Error ("Go files need formatting (run gofmt -w):`n" + ($bad -join "`n"))
+            exit 1
+          }
 
       - name: Test and vet Go
         working-directory: .

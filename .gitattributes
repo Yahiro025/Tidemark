@@ -1,0 +1,2 @@
+# Keep Go source files LF on Windows checkouts so gofmt -l matches CI and Unix.
+*.go text eol=lf
