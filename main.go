@@ -490,18 +490,21 @@ type app struct {
 	focusScroll               int
 	visibilityMu              sync.RWMutex
 	settings                  settings
-	poller                    *quota.Poller
-	open                      bool
-	pinned                    bool
-	checkedAt                 time.Time
-	w, h                      int
-	x, y                      int
-	scale                     float32
-	hovered                   widget.Target
-	groupsOpen                bool
-	recoveryOpen              string
-	view                      widget.View
-	dragAnchor                image.Point
+	// present lets runWindow bind quota.Present while tests keep Visible
+	// deterministic without probing host ~/.codex or CLI installs.
+	present      func(string) bool
+	poller       *quota.Poller
+	open         bool
+	pinned       bool
+	checkedAt    time.Time
+	w, h         int
+	x, y         int
+	scale        float32
+	hovered      widget.Target
+	groupsOpen   bool
+	recoveryOpen string
+	view         widget.View
+	dragAnchor   image.Point
 	// resetClock flips a reset row between countdown and wall clock for that
 	// agent's panel and pill strings. In-memory only (never in settings.json):
 	// a fresh launch shows countdowns again. UI thread only, like open/pinned,
@@ -512,9 +515,9 @@ type app struct {
 func runWindow() {
 	win.EnableDPIAwareness()
 	s := migrateSeamSettings(loadSettings())
-	a := &app{settings: s, checkedAt: time.Now(), scale: win.DPIScale(), resetClock: map[string]bool{}}
+	a := &app{settings: s, checkedAt: time.Now(), scale: win.DPIScale(), resetClock: map[string]bool{}, present: quota.Present}
 	a.poller = quota.SystemPoller(a.isOn, a.changed)
-	initialView := widget.View{Items: make([]widget.Item, len(visibleAgents(s))), Scale: a.scale, Compact: s.Compact, Seam: true}
+	initialView := widget.View{Items: make([]widget.Item, len(visibleAgents(s, a.isPresent))), Scale: a.scale, Compact: s.Compact, Seam: true}
 	pw, ph := widget.Size(initialView)
 	s.X, s.Y = initialPillPosition(s, initialView, win.SeamWorkArea())
 	s.HasPos = true
@@ -545,10 +548,17 @@ func (a *app) isOn(id string) bool {
 	return a.settings.Visible[id]
 }
 
-func visibleAgents(s settings) []string {
+func (a *app) isPresent(id string) bool {
+	if a.present == nil {
+		return true
+	}
+	return a.present(id)
+}
+
+func visibleAgents(s settings, present func(string) bool) []string {
 	var out []string
 	for _, id := range quota.ItemAll {
-		if !s.Visible[id] || !quota.Present(id) {
+		if !s.Visible[id] || (present != nil && !present(id)) {
 			continue
 		}
 		out = append(out, id)
@@ -590,7 +600,7 @@ func initialPillPosition(s settings, v widget.View, work image.Rectangle) (int, 
 }
 
 func (a *app) buildView() widget.View {
-	ids := visibleAgents(a.settings)
+	ids := visibleAgents(a.settings, a.isPresent)
 	// The single clock read for every reset countdown; widget stays pure.
 	now := time.Now()
 	items := make([]widget.Item, 0, len(ids))
@@ -979,7 +989,7 @@ func (a *app) Menu() []win.MenuItem {
 	)
 	if a.settings.Compact {
 		items = append(items, win.MenuItem{Sep: true})
-		available := visibleAgents(a.settings)
+		available := visibleAgents(a.settings, a.isPresent)
 		for i, id := range quota.ItemAll {
 			present := false
 			for _, enabled := range available {

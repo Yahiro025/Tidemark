@@ -35,7 +35,12 @@ func TestDetailResetLabelUsesTheSharedClockAndPreservesSourceDates(t *testing.T)
 }
 
 func TestBuildViewPropagatesCompleteDetailsAndStaleObservation(t *testing.T) {
-	t.Setenv("AGENTQUOTA_DATA_DIR", t.TempDir())
+	empty := t.TempDir()
+	t.Setenv("AGENTQUOTA_DATA_DIR", empty)
+	t.Setenv("USERPROFILE", empty)
+	t.Setenv("HOME", empty)
+	t.Setenv("CODEX_HOME", empty)
+	t.Setenv("CLAUDE_CONFIG_DIR", empty)
 	reset := time.Now().Truncate(time.Minute).Add(3 * time.Hour)
 	observed := reset.Add(-4 * time.Hour)
 	used := 70.0

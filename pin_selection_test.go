@@ -8,7 +8,12 @@ import (
 )
 
 func TestAgentSelectionPreservesPinState(t *testing.T) {
-	t.Setenv("AGENTQUOTA_DATA_DIR", t.TempDir())
+	empty := t.TempDir()
+	t.Setenv("AGENTQUOTA_DATA_DIR", empty)
+	t.Setenv("USERPROFILE", empty)
+	t.Setenv("HOME", empty)
+	t.Setenv("CODEX_HOME", empty)
+	t.Setenv("CLAUDE_CONFIG_DIR", empty)
 	a := &app{
 		settings: settings{Visible: map[string]bool{}, Selected: quota.ItemClaude},
 		open:     true,
@@ -44,7 +49,7 @@ func TestAgentSelectionPreservesPinState(t *testing.T) {
 					bounds := widget.PillItemBounds(a.view, id)
 					a.OnPointerClick((bounds.Min.X+bounds.Max.X)/2, (bounds.Min.Y+bounds.Max.Y)/2)
 					if a.settings.Selected != id || a.view.Selected != id || !a.open || !a.view.Open || a.pinned != initiallyPinned {
-						t.Fatalf("selection state = selected:%q open:%v pinned:%v, want selected:%q open:true pinned:%v", a.settings.Selected, a.open, a.pinned, id, initiallyPinned)
+						t.Fatalf("selection state = selected:%q viewSelected:%q open:%v viewOpen:%v pinned:%v, want selected:%q open:true pinned:%v", a.settings.Selected, a.view.Selected, a.open, a.view.Open, a.pinned, id, initiallyPinned)
 					}
 					if start != id && (a.groupsOpen || a.recoveryOpen != "") {
 						t.Fatal("changing agents did not clear disclosure state")
