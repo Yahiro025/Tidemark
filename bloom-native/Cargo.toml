@@ -74,6 +74,19 @@ arboard = { version = "3", default-features = false }
 # P4 visualizer bars run an FFT over the loopback buffer, same crate the Tauri
 # build uses.
 rustfft = "6"
+# Operator Hard Gate P2: the Settings HWND must answer WM_GETOBJECT with a live
+# UI Automation tree, so Inspect.exe, Accessibility Insights, and
+# UIAutomationClient can read the tab strip and every control.
+#
+# Why 0.25 / 0.35: accesskit_windows 0.35 is the newest release that builds on
+# windows and windows-core 0.62, the exact Win32 stack this crate already pins.
+# accesskit_windows 0.25 (the older pairing with accesskit 0.18) depends on
+# windows 0.58, which would compile a second full Win32 stack beside ours for no
+# gain. 0.35 also re-exports the same `windows::Win32::Foundation::HWND`, so no
+# handle conversion is needed at the boundary. accesskit 0.25 is the version
+# accesskit_windows 0.35 requires; it needs Rust 1.85, below our 1.99 floor.
+accesskit = "0.25"
+accesskit_windows = "0.35"
 
 [dev-dependencies]
 # `#[gpui::test]` expands to `gpui::run_test`, which GPUI only compiles with its

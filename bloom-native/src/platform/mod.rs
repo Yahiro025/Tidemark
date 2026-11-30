@@ -12,7 +12,9 @@
 //! - `ole.rs` owns the `IDropTarget` drag-and-drop surface.
 //! - `power.rs` owns power notifications and battery readings.
 //! - `sysinfo.rs` owns memory, network, registry, and display readings.
+//! - `accessibility.rs` owns the AccessKit UIA tree for the Settings HWND.
 
+pub mod accessibility;
 pub mod audio;
 pub mod brightness;
 pub mod hooks;

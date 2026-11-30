@@ -11,6 +11,14 @@
 //! `--material-shots DIR` writes `DIR/material-comparison.png` and exits.
 //! `--bench-settings` prints five `settings_first_paint_ms` runs, `p50`, and
 //! `max`, then exits.
+//! `--shot-all DIR` writes `pill-100.png`, `hud.png`, `settings-general.png`,
+//! and `quotas.png`, then exits.
+//! `--bench-hud` prints ten `hud_show_ms` runs plus `p50`/`p95`/`max` and
+//! `fullscreen_suppressed`, then exits.
+//! `--bench-tabs` prints ten `tab_switch_ms` runs plus `p50`/`p95`/`max`, then
+//! exits.
+//! `--quota-fixture PATH` loads a quota snapshot for deterministic captures and
+//! the data-complete startup mark.
 
 use std::path::PathBuf;
 
@@ -28,6 +36,11 @@ struct Cli {
     shot_settings: Option<PathBuf>,
     material_shots: Option<PathBuf>,
     bench_settings: bool,
+    shot_all: Option<PathBuf>,
+    bench_hud: bool,
+    bench_tabs: bool,
+    quota_fixture: Option<PathBuf>,
+    settings_roundtrip: Option<PathBuf>,
 }
 
 fn parse_args() -> Cli {
@@ -65,6 +78,29 @@ fn parse_args() -> Cli {
             },
             "--bench" => cli.bench = true,
             "--bench-settings" => cli.bench_settings = true,
+            "--bench-hud" => cli.bench_hud = true,
+            "--bench-tabs" => cli.bench_tabs = true,
+            "--shot-all" => match args.next() {
+                Some(dir) => cli.shot_all = Some(PathBuf::from(dir)),
+                None => {
+                    eprintln!("usage: bloom-native --shot-all <DIR>");
+                    std::process::exit(2);
+                }
+            },
+            "--quota-fixture" => match args.next() {
+                Some(path) => cli.quota_fixture = Some(PathBuf::from(path)),
+                None => {
+                    eprintln!("usage: bloom-native --quota-fixture <FILE>");
+                    std::process::exit(2);
+                }
+            },
+            "--settings-roundtrip" => match args.next() {
+                Some(path) => cli.settings_roundtrip = Some(PathBuf::from(path)),
+                None => {
+                    eprintln!("usage: bloom-native --settings-roundtrip <FILE>");
+                    std::process::exit(2);
+                }
+            },
             "--open-settings" => cli.open_settings = true,
             other => eprintln!("ignoring unknown flag: {other}"),
         }
@@ -75,7 +111,17 @@ fn parse_args() -> Cli {
 fn main() {
     let cli = parse_args();
     bloom_native::start_clock();
-    if cli.bench || cli.bench_settings {
+    if let Some(path) = cli.settings_roundtrip.as_deref() {
+        match app::settings_roundtrip(path) {
+            Ok(()) => std::process::exit(0),
+            Err(err) => {
+                eprintln!("--settings-roundtrip failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if cli.bench || cli.bench_settings || cli.bench_hud || cli.bench_tabs || cli.shot_all.is_some()
+    {
         bloom_native::enable_bench_marks();
         bloom_native::mark("main_start_ms");
     }
@@ -110,6 +156,10 @@ fn main() {
         shot_settings: cli.shot_settings,
         material_shots: cli.material_shots,
         bench_settings: cli.bench_settings,
+        shot_all: cli.shot_all,
+        bench_hud: cli.bench_hud,
+        bench_tabs: cli.bench_tabs,
+        quota_fixture: cli.quota_fixture,
     };
 
     gpui::Application::new().run(move |cx: &mut gpui::App| {

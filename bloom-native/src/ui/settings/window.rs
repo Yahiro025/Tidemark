@@ -1,8 +1,17 @@
-//! One `WindowKind::Normal` Settings window with the P2 representative form.
+//! One `WindowKind::Normal` Settings window: five tabs over typed [`Settings`].
 //!
-//! No `platform` or `model::settings` coupling yet: the window owns plain
-//! `SettingsFormState` data and hands it to save/apply callbacks, so
-//! P2-Integrate can persist it from `app.rs` without changing this file.
+//! The window is a pure view. It owns a `Settings` draft, mutates it through
+//! [`tabs::apply_edit`], and hands the result to the caller's callbacks; it
+//! never touches the registry, the settings file, or another process, because
+//! `ui/` has no `platform/` access.
+//!
+//! Two constructors exist so `app.rs` keeps compiling while P6-Integrate wires
+//! the full `Entity<Settings>`:
+//!
+//! - [`SettingsWindow::new`] keeps the P2 contract: the three form fields the
+//!   shell always had, with every other tab showing defaults.
+//! - [`SettingsWindow::with_settings`] takes the whole typed `Settings`, plus
+//!   the action hooks and typed save callbacks the finished surface needs.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -14,8 +23,12 @@ use gpui::{
     WindowBounds, WindowKind, WindowOptions,
 };
 
+use crate::model::notch::NotchMode;
+use crate::model::settings::Settings;
 use crate::model::theme;
 use crate::ui::text_field::TextField;
+
+use super::tabs::{self, about, Control, EditValue, Group, Row, SettingsTab, TabAction};
 
 pub const WINDOW_W: f32 = 620.0;
 pub const WINDOW_H: f32 = 480.0;
@@ -27,6 +40,32 @@ pub const WINDOW_H: f32 = 480.0;
 static PAINT_ARMED: AtomicBool = AtomicBool::new(false);
 static PAINT_MICROS: AtomicU64 = AtomicU64::new(0);
 static PAINT_ARM: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// `--bench-tabs` arms this before each programmatic tab switch; the very next
+/// render records the interval. `take` makes it one-shot, so two switches that
+/// coalesce into one frame can never report the second switch as painted.
+static TAB_PAINT_ARM: Mutex<Option<Instant>> = Mutex::new(None);
+static TAB_PAINT_MICROS: AtomicU64 = AtomicU64::new(0);
+
+pub fn arm_tab_paint() {
+    if let Ok(mut slot) = TAB_PAINT_ARM.lock() {
+        *slot = Some(Instant::now());
+    }
+    TAB_PAINT_MICROS.store(0, Ordering::SeqCst);
+}
+
+/// Milliseconds from [`arm_tab_paint`] to the next render, or `None`.
+pub fn take_tab_paint_ms() -> Option<f64> {
+    let micros = TAB_PAINT_MICROS.load(Ordering::SeqCst);
+    (micros > 0).then(|| micros as f64 / 1000.0)
+}
+
+fn record_tab_paint() {
+    let start = TAB_PAINT_ARM.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(start) = start {
+        TAB_PAINT_MICROS.store(start.elapsed().as_micros().max(1) as u64, Ordering::SeqCst);
+    }
+}
 
 pub fn arm_first_paint() {
     if let Ok(mut slot) = PAINT_ARM.lock() {
@@ -90,7 +129,7 @@ impl NotchModeChoice {
         }
     }
 
-    fn all() -> [Self; 3] {
+    pub fn all() -> [Self; 3] {
         [Self::Fixed, Self::Smart, Self::Peek]
     }
 }
@@ -123,9 +162,33 @@ impl ThemeOpacityChoice {
         }
     }
 
-    fn all() -> [Self; 4] {
+    pub fn all() -> [Self; 4] {
         [Self::P80, Self::P90, Self::P96, Self::P100]
     }
+}
+
+/// The typed settings' notch mode as the P2 chip set.
+pub fn notch_mode_choice(mode: NotchMode) -> NotchModeChoice {
+    match mode {
+        NotchMode::Fixed => NotchModeChoice::Fixed,
+        NotchMode::Smart => NotchModeChoice::Smart,
+        NotchMode::Peek => NotchModeChoice::Peek,
+    }
+}
+
+/// The typed opacity as the nearest P2 chip. The stack slider above it is the
+/// source of truth once the window edits `Settings`; this only seeds the form.
+pub fn theme_opacity_choice(opacity: f64) -> ThemeOpacityChoice {
+    let mut best = ThemeOpacityChoice::P90;
+    let mut distance = f32::MAX;
+    for choice in ThemeOpacityChoice::all() {
+        let gap = (choice.value() - opacity as f32).abs();
+        if gap < distance {
+            distance = gap;
+            best = choice;
+        }
+    }
+    best
 }
 
 /// Plain form data exchanged with the integration layer. Field names match the
@@ -159,18 +222,106 @@ impl SettingsWindowCallbacks {
     }
 }
 
+pub type SettingsDraftCallback = Box<dyn Fn(&Settings, &mut Window, &mut App) + 'static>;
+
+/// A draft edit or tab switch, reported with the tab it happened on. `app.rs`
+/// uses it to refresh the AccessKit tree, so the UIA snapshot never lags the
+/// painted controls.
+pub type SettingsChangeCallback =
+    Box<dyn Fn(&Settings, SettingsTab, &mut Window, &mut App) + 'static>;
+
+/// One window-less action the app performs for the Settings window.
+pub type ActionHook = Box<dyn Fn(&mut App) + 'static>;
+
+/// Restart, reset, quit, and the settings file. The window cannot do any of
+/// them itself: process control and file IO belong to `platform/` and
+/// `services/`, which `ui/` may not call.
+#[derive(Default)]
+pub struct SettingsActionHooks {
+    pub on_restart: Option<ActionHook>,
+    pub on_reset: Option<ActionHook>,
+    pub on_quit: Option<ActionHook>,
+    pub on_export: Option<ActionHook>,
+    pub on_import: Option<ActionHook>,
+}
+
+/// Everything [`SettingsWindow::with_settings`] needs beyond the P2 callbacks.
+#[derive(Default)]
+pub struct SettingsWindowHooks {
+    pub actions: SettingsActionHooks,
+    /// Applied without writing the file.
+    pub on_apply_settings: Option<SettingsDraftCallback>,
+    /// Applied and written to the settings file.
+    pub on_save_settings: Option<SettingsDraftCallback>,
+    /// One draft edit, for the accessibility tree and any live preview.
+    pub on_change: Option<SettingsChangeCallback>,
+    /// A tab switch, for the accessibility tree's selected tab.
+    pub on_tab_change: Option<SettingsChangeCallback>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PersistKind {
+    Apply,
+    Save,
+}
+
 pub struct SettingsWindow {
     focus_handle: FocusHandle,
     label_field: Entity<TextField>,
     form: SettingsFormState,
+    settings: Settings,
+    active_tab: SettingsTab,
     callbacks: SettingsWindowCallbacks,
+    hooks: SettingsWindowHooks,
     status: SharedString,
+    dirty: bool,
 }
 
 impl SettingsWindow {
+    /// P2 shell: three form fields, every other tab at its default.
     pub fn new(
         form: SettingsFormState,
         callbacks: SettingsWindowCallbacks,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let settings = Settings {
+            notch_mode: match form.notch_mode {
+                NotchModeChoice::Fixed => NotchMode::Fixed,
+                NotchModeChoice::Smart => NotchMode::Smart,
+                NotchModeChoice::Peek => NotchMode::Peek,
+            },
+            theme_opacity: f64::from(form.theme_opacity.value()),
+            ..Settings::default()
+        };
+        Self::build(
+            form,
+            settings,
+            callbacks,
+            SettingsWindowHooks::default(),
+            cx,
+        )
+    }
+
+    /// Full surface: every tab reads and writes `settings`.
+    pub fn with_settings(
+        settings: Settings,
+        callbacks: SettingsWindowCallbacks,
+        hooks: SettingsWindowHooks,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let form = SettingsFormState {
+            notch_label: String::new(),
+            notch_mode: notch_mode_choice(settings.notch_mode),
+            theme_opacity: theme_opacity_choice(settings.theme_opacity),
+        };
+        Self::build(form, settings, callbacks, hooks, cx)
+    }
+
+    fn build(
+        form: SettingsFormState,
+        settings: Settings,
+        callbacks: SettingsWindowCallbacks,
+        hooks: SettingsWindowHooks,
         cx: &mut Context<Self>,
     ) -> Self {
         let label_field = cx.new(|cx| TextField::new("Type a notch label, or use a CJK IME…", cx));
@@ -187,6 +338,7 @@ impl SettingsWindow {
             if this.form.notch_label != text {
                 this.form.notch_label = text;
                 this.status = SharedString::from("Unsaved changes");
+                this.dirty = true;
                 cx.notify();
             }
         })
@@ -196,8 +348,12 @@ impl SettingsWindow {
             focus_handle: cx.focus_handle(),
             label_field,
             form,
+            settings,
+            active_tab: SettingsTab::General,
             callbacks,
+            hooks,
             status: SharedString::from("Changes apply to the notch on Apply"),
+            dirty: false,
         }
     }
 
@@ -205,8 +361,29 @@ impl SettingsWindow {
         &self.form
     }
 
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub fn active_tab(&self) -> SettingsTab {
+        self.active_tab
+    }
+
     pub fn label_field(&self) -> Entity<TextField> {
         self.label_field.clone()
+    }
+
+    /// Adopts a settings object after construction. P6-Integrate calls this
+    /// when the live `Entity<Settings>` changes underneath the window.
+    pub fn set_settings(&mut self, settings: Settings, cx: &mut Context<Self>) {
+        self.settings = settings;
+        self.sync_form();
+        cx.notify();
+    }
+
+    fn sync_form(&mut self) {
+        self.form.notch_mode = notch_mode_choice(self.settings.notch_mode);
+        self.form.theme_opacity = theme_opacity_choice(self.settings.theme_opacity);
     }
 
     fn set_status(&mut self, status: &'static str, cx: &mut Context<Self>) {
@@ -214,57 +391,269 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    fn choose_mode(
+    fn select_tab(
         &mut self,
-        mode: NotchModeChoice,
+        tab: SettingsTab,
         _: &MouseUpEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.form.notch_mode != mode {
-            self.form.notch_mode = mode;
+        self.switch_tab(tab, window, cx);
+    }
+
+    /// Programmatic tab selection for `--bench-tabs` and `--shot-all`. The
+    /// accessibility hook fires here too, so a scripted switch updates UIA
+    /// exactly like a click.
+    pub fn switch_tab(&mut self, tab: SettingsTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_tab == tab {
+            return;
+        }
+        self.active_tab = tab;
+        let settings = self.settings.clone();
+        if let Some(hook) = self.hooks.on_tab_change.as_ref() {
+            hook(&settings, tab, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Writes one control edit into the draft. A rejected edit keeps the old
+    /// value and says why, so the row never shows a value the model refused.
+    fn edit(
+        &mut self,
+        key: &'static str,
+        value: EditValue,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if tabs::apply_edit(&mut self.settings, key, value) {
+            self.sync_form();
+            self.dirty = true;
+            let settings = self.settings.clone();
+            if let Some(hook) = self.hooks.on_change.as_ref() {
+                hook(&settings, self.active_tab, window, cx);
+            }
             self.set_status("Unsaved changes", cx);
+        } else {
+            self.set_status("That value is not valid", cx);
         }
     }
 
-    fn choose_opacity(
-        &mut self,
-        opacity: ThemeOpacityChoice,
-        _: &MouseUpEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.form.theme_opacity != opacity {
-            self.form.theme_opacity = opacity;
-            self.set_status("Unsaved changes", cx);
+    fn run_action(&mut self, action: TabAction, cx: &mut Context<Self>) {
+        let hooks = match action {
+            TabAction::Restart => &self.hooks.actions.on_restart,
+            TabAction::ResetDefaults => &self.hooks.actions.on_reset,
+            TabAction::Quit => &self.hooks.actions.on_quit,
+            TabAction::ExportSettings => &self.hooks.actions.on_export,
+            TabAction::ImportSettings => &self.hooks.actions.on_import,
+        };
+        match hooks {
+            Some(hook) => {
+                hook(cx);
+                self.set_status(
+                    match action {
+                        TabAction::Restart => "Restarting Bloom",
+                        TabAction::ResetDefaults => "Resetting settings",
+                        TabAction::Quit => "Quitting Bloom",
+                        TabAction::ExportSettings => "Exporting settings",
+                        TabAction::ImportSettings => "Importing settings",
+                    },
+                    cx,
+                );
+            }
+            None => {
+                let message = match action {
+                    TabAction::Restart => "Restart hook not wired yet",
+                    TabAction::ResetDefaults => "Reset hook not wired yet",
+                    TabAction::Quit => "Quit hook not wired yet",
+                    TabAction::ExportSettings => "Export hook not wired yet",
+                    TabAction::ImportSettings => "Import hook not wired yet",
+                };
+                self.set_status(message, cx);
+            }
         }
     }
 
     fn apply(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        match self.callbacks.on_apply.as_ref() {
-            Some(callback) => {
-                callback(&self.form, window, cx);
-                self.set_status("Applied to the notch", cx);
-            }
-            None => self.set_status("Apply hook not wired yet", cx),
-        }
+        self.persist(PersistKind::Apply, window, cx);
     }
 
     fn save(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        match self.callbacks.on_save.as_ref() {
-            Some(callback) => {
-                callback(&self.form, window, cx);
-                self.set_status("Saved", cx);
-            }
-            None => self.set_status("Save hook not wired yet", cx),
+        self.persist(PersistKind::Save, window, cx);
+    }
+
+    /// Runs whichever save hooks are wired. The legacy three-field hook runs
+    /// first so the P2 callers keep their exact behaviour, then the typed hook
+    /// writes the whole `Settings`.
+    fn persist(&mut self, kind: PersistKind, window: &mut Window, cx: &mut Context<Self>) {
+        let (legacy, typed) = match kind {
+            PersistKind::Apply => (&self.callbacks.on_apply, &self.hooks.on_apply_settings),
+            PersistKind::Save => (&self.callbacks.on_save, &self.hooks.on_save_settings),
+        };
+
+        let mut hooked = false;
+        if let Some(callback) = legacy {
+            callback(&self.form, window, cx);
+            hooked = true;
         }
+        if let Some(callback) = typed {
+            callback(&self.settings, window, cx);
+            hooked = true;
+        }
+
+        if hooked {
+            self.dirty = false;
+            self.set_status(
+                match kind {
+                    PersistKind::Apply => "Applied to the notch",
+                    PersistKind::Save => "Saved",
+                },
+                cx,
+            );
+        } else {
+            self.set_status(
+                match kind {
+                    PersistKind::Apply => "Apply hook not wired yet",
+                    PersistKind::Save => "Save hook not wired yet",
+                },
+                cx,
+            );
+        }
+    }
+
+    fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut column = div().flex().flex_col().gap(px(theme::SPACE_1)).w(px(132.0));
+        for tab in SettingsTab::ALL {
+            let selected = tab == self.active_tab;
+            column = column.child(tab_button(
+                tab,
+                selected,
+                cx.listener(move |this, event, window, cx| {
+                    this.select_tab(tab, event, window, cx);
+                }),
+            ));
+        }
+        column.into_any_element()
+    }
+
+    fn body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut body = div()
+            .id(("settings-tab-body", 0u64))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .gap(px(theme::SPACE_3))
+            .overflow_y_scroll()
+            .pr(px(theme::SPACE_2));
+
+        for group in self.active_tab.groups(&self.settings) {
+            body = body.child(self.group_view(group, cx));
+        }
+
+        // The IME and clipboard probe belongs to About: it is a test surface,
+        // not a setting.
+        if self.active_tab == SettingsTab::About {
+            body = body.child(self.label_section());
+        }
+
+        body.into_any_element()
+    }
+
+    fn group_view(&self, group: Group, cx: &mut Context<Self>) -> AnyElement {
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .rounded(px(theme::RADIUS_CARD))
+            .border_1()
+            .border_color(rgb(theme::PILL_BORDER))
+            .bg(rgb(0x141418))
+            .px(px(theme::SPACE_3))
+            .py(px(theme::SPACE_1));
+
+        for row in group.rows {
+            card = card.child(self.row_view(row, cx));
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(theme::SPACE_1))
+            .child(section_label(group.title))
+            .child(card)
+            .into_any_element()
+    }
+
+    fn row_view(&self, row: Row, cx: &mut Context<Self>) -> AnyElement {
+        let control = match row.control {
+            Control::Toggle { key, value } => toggle_chip(
+                key,
+                value,
+                cx.listener(move |this, _event, window, cx| {
+                    this.edit(key, EditValue::Toggle(!value), window, cx);
+                }),
+            ),
+            Control::Choice {
+                key,
+                options,
+                value,
+            } => choice_chips(key, options, value, cx),
+            Control::Stepper {
+                key,
+                value,
+                step,
+                min,
+                max,
+                decimals,
+            } => stepper(key, value, step, min, max, decimals, cx),
+            Control::Action { action } => action_button_for(
+                action,
+                cx.listener(move |this, _event, _window, cx| {
+                    this.run_action(action, cx);
+                }),
+            ),
+            Control::Readout { value, .. } => plain_value(value),
+            Control::Deferred { note } => div()
+                .text_size(px(theme::TYPE_LABEL))
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child(note)
+                .into_any_element(),
+        };
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(theme::SPACE_3))
+            .py(px(theme::SPACE_1 + 2.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(theme::TYPE_VALUE))
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child(row.label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::TYPE_LABEL))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(row.desc),
+                    ),
+            )
+            .child(control)
+            .into_any_element()
     }
 
     fn label_section(&self) -> AnyElement {
         div()
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(theme::SPACE_1))
+            .pt(px(theme::SPACE_3))
             .child(section_label("Notch Label / Test Input (CJK IME)"))
             .child(self.label_field.clone())
             .child(
@@ -276,58 +665,24 @@ impl SettingsWindow {
             .into_any_element()
     }
 
-    fn mode_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        let current = self.form.notch_mode;
-        let mut row = div().flex().flex_row().gap(px(theme::SPACE_2));
-        for mode in NotchModeChoice::all() {
-            row = row.child(option_chip(
-                match mode {
-                    NotchModeChoice::Fixed => "mode-fixed",
-                    NotchModeChoice::Smart => "mode-smart",
-                    NotchModeChoice::Peek => "mode-peek",
-                },
-                mode.label(),
-                mode == current,
-                cx.listener(move |this, event, window, cx| {
-                    this.choose_mode(mode, event, window, cx);
-                }),
-            ));
-        }
-
+    fn header(&self) -> AnyElement {
         div()
             .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(section_label("Notch Mode"))
-            .child(row)
-            .into_any_element()
-    }
-
-    fn opacity_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        let current = self.form.theme_opacity;
-        let mut row = div().flex().flex_row().gap(px(theme::SPACE_2));
-        for opacity in ThemeOpacityChoice::all() {
-            row = row.child(option_chip(
-                match opacity {
-                    ThemeOpacityChoice::P80 => "opacity-80",
-                    ThemeOpacityChoice::P90 => "opacity-90",
-                    ThemeOpacityChoice::P96 => "opacity-96",
-                    ThemeOpacityChoice::P100 => "opacity-100",
-                },
-                opacity.label(),
-                opacity == current,
-                cx.listener(move |this, event, window, cx| {
-                    this.choose_opacity(opacity, event, window, cx);
-                }),
-            ));
-        }
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(section_label("Theme Opacity"))
-            .child(row)
+            .flex_row()
+            .items_baseline()
+            .gap(px(theme::SPACE_2))
+            .child(
+                div()
+                    .text_size(px(18.0))
+                    .text_color(rgb(theme::TEXT_PRIMARY))
+                    .child("Bloom Settings"),
+            )
+            .child(
+                div()
+                    .text_size(px(theme::TYPE_LABEL))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(format!("{} · {}", about::VERSION_BLURB, about::VERSION)),
+            )
             .into_any_element()
     }
 
@@ -341,7 +696,11 @@ impl SettingsWindow {
                 div()
                     .flex_1()
                     .text_size(px(theme::TYPE_LABEL))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(if self.dirty {
+                        theme::WARN
+                    } else {
+                        theme::TEXT_MUTED
+                    }))
                     .child(self.status.clone()),
             )
             .child(action_button(
@@ -369,39 +728,29 @@ impl Focusable for SettingsWindow {
 impl Render for SettingsWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         record_first_paint();
+        record_tab_paint();
 
         div()
             .size_full()
             .flex()
             .flex_col()
-            .gap(px(theme::SPACE_3 + theme::SPACE_1))
-            .p(px(24.0))
+            .gap(px(theme::SPACE_3))
+            .p(px(20.0))
             .bg(rgb(theme::PILL_BG))
             .text_color(rgb(theme::TEXT_PRIMARY))
             .text_size(px(theme::TYPE_VALUE))
             .track_focus(&self.focus_handle)
+            .child(self.header())
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(theme::SPACE_1))
-                    .child(
-                        div()
-                            .text_size(px(18.0))
-                            .text_color(rgb(theme::TEXT_PRIMARY))
-                            .child("Bloom Settings — Preview"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(theme::TYPE_LABEL))
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child("P2 interaction shell: focus, IME, clipboard, and undo."),
-                    ),
+                    .flex_row()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .gap(px(theme::SPACE_3))
+                    .child(self.sidebar(cx))
+                    .child(self.body(cx)),
             )
-            .child(self.label_section())
-            .child(self.mode_section(cx))
-            .child(self.opacity_section(cx))
-            .child(div().flex_1())
             .child(self.footer(cx))
     }
 }
@@ -413,22 +762,55 @@ fn section_label(text: &'static str) -> impl IntoElement {
         .child(text)
 }
 
-fn option_chip(
-    id: &'static str,
-    label: &'static str,
+fn plain_value(value: String) -> AnyElement {
+    div()
+        .text_size(px(theme::TYPE_VALUE))
+        .text_color(rgb(theme::TEXT_MUTED))
+        .child(value)
+        .into_any_element()
+}
+
+fn tab_button(
+    tab: SettingsTab,
     selected: bool,
     listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let (border, background, text) = if selected {
+    let (background, text) = if selected {
+        (0x14231d, theme::ACCENT)
+    } else {
+        (0x141418, theme::TEXT_MUTED)
+    };
+
+    div()
+        .id(tab.id())
+        .w_full()
+        .px(px(theme::SPACE_2 + 2.0))
+        .py(px(5.0))
+        .rounded(px(theme::RADIUS_BADGE))
+        .bg(rgb(background))
+        .text_size(px(theme::TYPE_VALUE))
+        .text_color(rgb(text))
+        .cursor_pointer()
+        .child(tab.label())
+        .on_mouse_up(MouseButton::Left, listener)
+        .into_any_element()
+}
+
+fn toggle_chip(
+    key: &'static str,
+    on: bool,
+    listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let (border, background, text) = if on {
         (theme::ACCENT, 0x14231d, theme::ACCENT)
     } else {
         (theme::PILL_BORDER, 0x141418, theme::TEXT_MUTED)
     };
 
     div()
-        .id(id)
+        .id((key, 0u64))
         .px(px(10.0))
-        .py(px(5.0))
+        .py(px(4.0))
         .rounded(px(theme::RADIUS_BADGE))
         .border_1()
         .border_color(rgb(border))
@@ -436,13 +818,112 @@ fn option_chip(
         .text_size(px(theme::TYPE_VALUE))
         .text_color(rgb(text))
         .cursor_pointer()
-        .child(label)
+        .child(if on { "On" } else { "Off" })
         .on_mouse_up(MouseButton::Left, listener)
         .into_any_element()
 }
 
+fn choice_chips(
+    key: &'static str,
+    options: &'static [&'static str],
+    value: &'static str,
+    cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
+    let mut row = div().flex().flex_row().gap(px(theme::SPACE_1));
+    for option in options {
+        let chosen = *option == value;
+        let (border, background, text) = if chosen {
+            (theme::ACCENT, 0x14231d, theme::ACCENT)
+        } else {
+            (theme::PILL_BORDER, 0x141418, theme::TEXT_MUTED)
+        };
+        row = row.child(
+            div()
+                .id((*option, key_hash(key)))
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(theme::RADIUS_BADGE))
+                .border_1()
+                .border_color(rgb(border))
+                .bg(rgb(background))
+                .text_size(px(theme::TYPE_LABEL))
+                .text_color(rgb(text))
+                .cursor_pointer()
+                .child(*option)
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event, window, cx| {
+                        this.edit(key, EditValue::Text(option), window, cx);
+                    }),
+                ),
+        );
+    }
+    row.into_any_element()
+}
+
+fn stepper(
+    key: &'static str,
+    value: f64,
+    step: f64,
+    min: f64,
+    max: f64,
+    decimals: u8,
+    cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
+    let lower = (value - step).max(min);
+    let upper = (value + step).min(max);
+    let precision = decimals as usize;
+
+    let button = |slot: u64,
+                  label: &'static str,
+                  next: f64,
+                  enabled: bool,
+                  cx: &mut Context<SettingsWindow>| {
+        let (border, text) = if enabled {
+            (theme::PILL_BORDER, theme::TEXT_PRIMARY)
+        } else {
+            (0x141418, theme::TEXT_MUTED)
+        };
+        div()
+            .id((key, slot))
+            .px(px(7.0))
+            .py(px(2.0))
+            .rounded(px(theme::RADIUS_BADGE))
+            .border_1()
+            .border_color(rgb(border))
+            .bg(rgb(0x141418))
+            .text_size(px(theme::TYPE_VALUE))
+            .text_color(rgb(text))
+            .cursor_pointer()
+            .child(label)
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _event, window, cx| {
+                    this.edit(key, EditValue::Number(next), window, cx);
+                }),
+            )
+            .into_any_element()
+    };
+
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(theme::SPACE_1))
+        .child(button(1, "−", lower, value > min, cx))
+        .child(
+            div()
+                .min_w(px(46.0))
+                .text_size(px(theme::TYPE_VALUE))
+                .text_color(rgb(theme::TEXT_PRIMARY))
+                .child(format!("{value:.precision$}")),
+        )
+        .child(button(2, "+", upper, value < max, cx))
+        .into_any_element()
+}
+
 fn action_button(
-    id: &'static str,
+    id: impl Into<gpui::ElementId>,
     label: &'static str,
     primary: bool,
     listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
@@ -467,6 +948,24 @@ fn action_button(
         .child(label)
         .on_mouse_up(MouseButton::Left, listener)
         .into_any_element()
+}
+
+fn action_button_for(
+    action: TabAction,
+    listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    action_button((action.label(), 0u64), action.label(), false, listener)
+}
+
+/// Stable numeric half of an element id. Choice chips share their option text
+/// across controls, so the owning key has to supply the discriminator.
+fn key_hash(key: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 #[cfg(test)]
@@ -503,5 +1002,15 @@ mod tests {
         assert_eq!(form.notch_mode, NotchModeChoice::Fixed);
         assert_eq!(form.theme_opacity, ThemeOpacityChoice::P90);
         assert!(form.notch_label.is_empty());
+    }
+
+    #[test]
+    fn typed_settings_seed_the_legacy_form() {
+        assert_eq!(notch_mode_choice(NotchMode::Smart), NotchModeChoice::Smart);
+        assert_eq!(notch_mode_choice(NotchMode::Peek), NotchModeChoice::Peek);
+        assert_eq!(theme_opacity_choice(0.80), ThemeOpacityChoice::P80);
+        assert_eq!(theme_opacity_choice(0.95), ThemeOpacityChoice::P96);
+        // A stored value between chips snaps to the nearest, never past 1.00.
+        assert_eq!(theme_opacity_choice(1.0), ThemeOpacityChoice::P100);
     }
 }

@@ -17,6 +17,8 @@ use crate::model::motion::{Spring, PANEL};
 use crate::model::notch::{ContentExtent, NotchMode};
 use crate::model::theme;
 
+use super::rounding::TopRoundingPlan;
+
 const FRAME_MS: u64 = 16;
 
 /// The spring integrates in pixel space. `SETTLE_EPSILON` is 0.5, so a 0.0..1.0
@@ -39,6 +41,8 @@ pub struct NotchStrip {
     quota: SharedString,
     mode: NotchMode,
     opacity: f32,
+    corners_enabled: bool,
+    scale: f32,
 }
 
 impl NotchStrip {
@@ -51,6 +55,8 @@ impl NotchStrip {
             quota: SharedString::from("--"),
             mode: NotchMode::Fixed,
             opacity: 1.0,
+            corners_enabled: true,
+            scale: 1.0,
         }
     }
 
@@ -87,6 +93,34 @@ impl NotchStrip {
         let opacity = clamp_fill_alpha(opacity);
         if (self.opacity - opacity).abs() > f32::EPSILON {
             self.opacity = opacity;
+            cx.notify();
+        }
+    }
+
+    /// `bloom-corners-enabled`. The radii are folded into this paint, so the
+    /// pill never needs a second layered window to square or round its top.
+    pub fn set_corners_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.corners_enabled != enabled {
+            self.corners_enabled = enabled;
+            cx.notify();
+        }
+    }
+
+    /// `bloom-scale`. Display scale the top radii are solved against.
+    pub fn set_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
+        let scale = if scale.is_finite() { scale } else { 1.0 };
+        if (self.scale - scale).abs() > f32::EPSILON {
+            self.scale = scale;
+            cx.notify();
+        }
+    }
+
+    /// Live quota summary. `--` is the frame-one placeholder, so the
+    /// data-complete mark fires only for a real reading.
+    pub fn set_quota(&mut self, quota: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let quota = quota.into();
+        if self.quota != quota {
+            self.quota = quota;
             cx.notify();
         }
     }
@@ -152,6 +186,12 @@ impl Render for NotchStrip {
         if !FIRST_RENDER.swap(true, Ordering::SeqCst) {
             crate::mark("first_render_ms");
         }
+        // Frame one and a failed helper both paint `--`; the mark means a real
+        // reading reached the notch, not that the window opened.
+        static DATA_COMPLETE: AtomicBool = AtomicBool::new(false);
+        if self.quota.as_ref() != "--" && !DATA_COMPLETE.swap(true, Ordering::SeqCst) {
+            crate::mark("data_complete_ms");
+        }
 
         let value = ((self.hover.value - RESTING_PX) / (HOVER_PX - RESTING_PX)).clamp(0.0, 1.2);
         let pill_w = RESTING_PX + 20.0 * value;
@@ -160,41 +200,44 @@ impl Render for NotchStrip {
             h: PILL_HEIGHT,
         });
         let pill_h = base_h + 4.0 * value;
+        let radii = TopRoundingPlan::solve(self.mode, self.scale, self.corners_enabled);
 
-        let pill = div()
-            .w(px(pill_w))
-            .h(px(pill_h))
-            .mt(px(theme::SPACE_1 - 2.0 * value))
-            .rounded(px(pill_h * 0.5))
-            .bg(fill_color(self.opacity))
-            .border_1()
-            .border_color(rgb(theme::PILL_BORDER))
-            .flex()
-            .flex_row()
-            .items_center()
-            .px(px(theme::SPACE_3))
-            .gap(px(theme::SPACE_2))
-            .child(
+        let pill = radii
+            .apply(
                 div()
-                    .w(px(8.0))
-                    .h(px(8.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(theme::STATUS_ACTIVE)),
-            )
-            .child(
-                div()
-                    .text_size(px(theme::TYPE_LABEL))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_PRIMARY))
-                    .child(self.label.clone()),
-            )
-            .child(div().flex_1())
-            .child(
-                div()
-                    .text_size(px(theme::TYPE_VALUE))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .child(self.quota.clone()),
+                    .w(px(pill_w))
+                    .h(px(pill_h))
+                    .mt(px(theme::SPACE_1 - 2.0 * value))
+                    .bg(fill_color(self.opacity))
+                    .border_1()
+                    .border_color(rgb(theme::PILL_BORDER))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .px(px(theme::SPACE_3))
+                    .gap(px(theme::SPACE_2))
+                    .child(
+                        div()
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(theme::STATUS_ACTIVE)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::TYPE_LABEL))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child(self.label.clone()),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(theme::TYPE_VALUE))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(self.quota.clone()),
+                    ),
             )
             .id("bloom-notch")
             .on_hover(
@@ -341,6 +384,25 @@ impl Render for MaterialPreview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn top_rounding_plan_sets_only_the_top_style_corners() {
+        use gpui::{AbsoluteLength, Styled};
+
+        let radii = TopRoundingPlan::solve(NotchMode::Fixed, 1.0, true);
+        let mut element = radii.apply(div());
+        let style = element.style();
+        assert_eq!(
+            style.corner_radii.top_left,
+            Some(AbsoluteLength::Pixels(px(20.0)))
+        );
+        assert_eq!(
+            style.corner_radii.top_right,
+            Some(AbsoluteLength::Pixels(px(20.0)))
+        );
+        assert_eq!(style.corner_radii.bottom_left, None);
+        assert_eq!(style.corner_radii.bottom_right, None);
+    }
 
     #[test]
     fn fill_alpha_never_drops_below_the_contrast_floor() {
