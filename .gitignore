@@ -21,3 +21,5 @@ research_notes/
 test-results/
 # Stale build output; the helper builds to agentquota.exe
 agent-quota.exe
+# Rust workspace build output
+bloom-native/target/

@@ -1,0 +1,183 @@
+//! `--shot DIR`: writes `pill.png` of the live notch.
+//!
+//! `PrintWindow(PW_RENDERFULLCONTENT)` is the primary path. A layered
+//! DirectComposition swapchain can return an all-zero bitmap on some drivers, so
+//! a desktop `BitBlt` crop of the same rect is the fallback.
+
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicIsize, Ordering};
+
+use image::RgbaImage;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HGDIOBJ, ROP_CODE,
+    SRCCOPY,
+};
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+use crate::model::layout::Rect;
+
+/// `PW_RENDERFULLCONTENT`: ask for the composited content, not the WM_PRINT path.
+const PW_RENDERFULLCONTENT: u32 = 2;
+/// `CAPTUREBLT`: plain `SRCCOPY` skips layered windows and returns black.
+const CAPTUREBLT: u32 = 0x4000_0000;
+
+static TARGET: AtomicIsize = AtomicIsize::new(0);
+
+pub fn set_target(hwnd: HWND) {
+    TARGET.store(hwnd.0 as isize, Ordering::SeqCst);
+}
+
+pub fn capture(dir: &Path) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("pill.png");
+
+    let raw = TARGET.load(Ordering::SeqCst);
+    anyhow::ensure!(raw != 0, "--shot: no notch HWND registered");
+    let hwnd = HWND(raw as *mut _);
+
+    let bounds = window_bounds(hwnd);
+    let width = bounds.w.round() as i32;
+    let height = bounds.h.round() as i32;
+    anyhow::ensure!(width > 0 && height > 0, "--shot: notch window has no area");
+
+    let image = capture_print_window(hwnd, width, height)
+        .or_else(|| capture_desktop_crop(bounds, width, height))
+        .ok_or_else(|| anyhow::anyhow!("PrintWindow and desktop crop both failed"))?;
+    image.save(&path)?;
+    Ok(path)
+}
+
+fn window_bounds(hwnd: HWND) -> Rect {
+    unsafe {
+        let mut rect = RECT::default();
+        let sized = std::mem::size_of::<RECT>() as u32;
+        let dwm = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rect as *mut _ as *mut c_void,
+            sized,
+        );
+        if dwm.is_err() {
+            let _ = GetWindowRect(hwnd, &mut rect);
+        }
+        Rect::new(
+            rect.left as f32,
+            rect.top as f32,
+            (rect.right - rect.left) as f32,
+            (rect.bottom - rect.top) as f32,
+        )
+    }
+}
+
+fn capture_print_window(hwnd: HWND, width: i32, height: i32) -> Option<RgbaImage> {
+    let bits = unsafe {
+        render_bits(width, height, |memory, _screen| {
+            PrintWindow(hwnd, memory, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool()
+        })
+    }?;
+    if bits.iter().all(|byte| *byte == 0) {
+        return None;
+    }
+    Some(bgra_to_rgba(&bits, width, height))
+}
+
+fn capture_desktop_crop(bounds: Rect, width: i32, height: i32) -> Option<RgbaImage> {
+    // A negative source origin makes BitBlt return black, so clamp to the
+    // primary desktop origin.
+    let source_x = bounds.x.max(0.0) as i32;
+    let source_y = bounds.y.max(0.0) as i32;
+    let bits = unsafe {
+        render_bits(width, height, |memory, screen| {
+            BitBlt(
+                memory,
+                0,
+                0,
+                width,
+                height,
+                Some(screen),
+                source_x,
+                source_y,
+                ROP_CODE(SRCCOPY.0 | CAPTUREBLT),
+            )
+            .is_ok()
+        })
+    }?;
+    if bits.iter().all(|byte| *byte == 0) {
+        return None;
+    }
+    Some(bgra_to_rgba(&bits, width, height))
+}
+
+/// Renders into a top-down 32-bit DIB and returns the raw BGRA bytes.
+unsafe fn render_bits(
+    width: i32,
+    height: i32,
+    draw: impl FnOnce(HDC, HDC) -> bool,
+) -> Option<Vec<u8>> {
+    let screen = GetDC(None);
+    if screen.0.is_null() {
+        return None;
+    }
+    let memory = CreateCompatibleDC(Some(screen));
+    if memory.0.is_null() {
+        ReleaseDC(None, screen);
+        return None;
+    }
+
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    let mut rendered = None;
+    if let Ok(bitmap) = CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+        let previous = SelectObject(memory, HGDIOBJ(bitmap.0));
+        if !bits.is_null() && draw(memory, screen) {
+            let length = (width as usize) * (height as usize) * 4;
+            rendered = Some(std::slice::from_raw_parts(bits as *const u8, length).to_vec());
+        }
+        SelectObject(memory, previous);
+        let _ = DeleteObject(HGDIOBJ(bitmap.0));
+    }
+
+    let _ = DeleteDC(memory);
+    ReleaseDC(None, screen);
+    rendered
+}
+
+fn bgra_to_rgba(bits: &[u8], width: i32, height: i32) -> RgbaImage {
+    let mut rgba = Vec::with_capacity(bits.len());
+    for pixel in bits.chunks(4) {
+        rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 0xff]);
+    }
+    RgbaImage::from_raw(width as u32, height as u32, rgba)
+        .expect("DIB buffer length matches the requested size")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bgra_conversion_swaps_channels_and_forces_opaque() {
+        let bits = [0x10u8, 0x20, 0x30, 0x00, 0xaa, 0xbb, 0xcc, 0x00];
+        let image = bgra_to_rgba(&bits, 2, 1);
+        assert_eq!(image.dimensions(), (2, 1));
+        assert_eq!(image.get_pixel(0, 0).0, [0x30, 0x20, 0x10, 0xff]);
+        assert_eq!(image.get_pixel(1, 0).0, [0xcc, 0xbb, 0xaa, 0xff]);
+    }
+}

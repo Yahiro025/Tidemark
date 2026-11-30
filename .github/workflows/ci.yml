@@ -84,3 +84,33 @@ jobs:
           go test -timeout 120s . ./cmd/quota-service ./quota ./internal/core ./internal/proc ./internal/raster ./internal/text ./internal/marks ./internal/win ./widget
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go vet . ./cmd/quota-service ./quota ./internal/core ./internal/proc ./internal/raster ./internal/text ./internal/marks ./internal/win ./widget
+
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: bloom-native
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: bloom-native
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Check Rust
+        run: cargo check --locked
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test Rust
+        run: cargo test --locked
