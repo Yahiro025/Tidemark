@@ -41,6 +41,21 @@ flume = "0.11"
 time = "0.3"
 anyhow = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
+# TextField caret movement and backspace step over grapheme clusters, so a CJK
+# ideograph or an emoji with a ZWJ sequence moves as one character. Stepping by
+# char would split a combining sequence in half.
+unicode-segmentation = "1"
+# Fallback OS clipboard for TextField copy/paste. GPUI's clipboard is tried
+# first (TestAppContext mocks it deterministically); arboard only covers the
+# case where GPUI's read returns nothing. Text only: the default image-data
+# feature would build a second `image` stack that no view uses.
+arboard = { version = "3", default-features = false }
+
+[dev-dependencies]
+# `#[gpui::test]` expands to `gpui::run_test`, which GPUI only compiles with its
+# `test-support` feature when GPUI is a dependency. Dev-only so release builds
+# keep the lean default feature set.
+gpui = { version = "=0.2.2", features = ["test-support"] }
 
 [profile.release]
 # Shape 1 (P3 panel port) wraps the render path in catch_unwind, so a panic in

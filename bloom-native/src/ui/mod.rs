@@ -2,3 +2,5 @@
 //! direct service access. Views read model snapshots and emit typed actions.
 
 pub mod notch;
+pub mod settings;
+pub mod text_field;

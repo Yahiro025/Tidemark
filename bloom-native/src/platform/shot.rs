@@ -20,6 +20,7 @@ use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
 use crate::model::layout::Rect;
+use crate::platform::window::window_hwnd;
 
 /// `PW_RENDERFULLCONTENT`: ask for the composited content, not the WM_PRINT path.
 const PW_RENDERFULLCONTENT: u32 = 2;
@@ -32,24 +33,51 @@ pub fn set_target(hwnd: HWND) {
     TARGET.store(hwnd.0 as isize, Ordering::SeqCst);
 }
 
-pub fn capture(dir: &Path) -> anyhow::Result<PathBuf> {
-    std::fs::create_dir_all(dir)?;
-    let path = dir.join("pill.png");
+/// A capture handle `app.rs` can carry across an async task without naming a
+/// Win32 type: `--shot-settings` and `--material-shots` need the HWND of a
+/// window that is not the notch, and `app.rs` may not spell `windows::`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target(isize);
 
-    let raw = TARGET.load(Ordering::SeqCst);
-    anyhow::ensure!(raw != 0, "--shot: no notch HWND registered");
-    let hwnd = HWND(raw as *mut _);
+impl Target {
+    pub fn of(window: &gpui::Window) -> Option<Self> {
+        window_hwnd(window).map(|hwnd| Target(hwnd.0 as isize))
+    }
+
+    /// Decimal handle, for the log line the live UIA probe reads.
+    pub fn value(self) -> isize {
+        self.0
+    }
+}
+
+pub fn capture_target(target: Target, path: &Path) -> anyhow::Result<PathBuf> {
+    capture_hwnd(HWND(target.0 as *mut _), path)
+}
+
+/// Capture one window to one file. Serves the notch, the Settings window, and
+/// the material preview.
+pub fn capture_hwnd(hwnd: HWND, path: &Path) -> anyhow::Result<PathBuf> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
 
     let bounds = window_bounds(hwnd);
     let width = bounds.w.round() as i32;
     let height = bounds.h.round() as i32;
-    anyhow::ensure!(width > 0 && height > 0, "--shot: notch window has no area");
+    anyhow::ensure!(width > 0 && height > 0, "capture: window has no area");
 
     let image = capture_print_window(hwnd, width, height)
         .or_else(|| capture_desktop_crop(bounds, width, height))
         .ok_or_else(|| anyhow::anyhow!("PrintWindow and desktop crop both failed"))?;
-    image.save(&path)?;
-    Ok(path)
+    image.save(path)?;
+    Ok(path.to_path_buf())
+}
+
+pub fn capture(dir: &Path) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let raw = TARGET.load(Ordering::SeqCst);
+    anyhow::ensure!(raw != 0, "--shot: no notch HWND registered");
+    capture_hwnd(HWND(raw as *mut _), &dir.join("pill.png"))
 }
 
 fn window_bounds(hwnd: HWND) -> Rect {
