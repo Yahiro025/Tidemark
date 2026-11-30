@@ -1004,8 +1004,8 @@ P2 is the decision PR. It does not port a product surface. It proves or disprove
 - [ ] Trunk baseline measured first: 3.11 Settings open to first paint, keystroke latency in the existing input, and Private Working Set with Settings open, on the same machine. Record the values in the P2 PR.
 
 **Review gate**
-- [ ] **HARD GATE.** No P3 branch is created until the operator records GO or NO-GO in the P2 PR.
-- [ ] GO requires all of: live focus and hit-test behavior accepted; `TextField` IME accepted; AccessKit or UIA decision accepted; DPI and Explorer-restart matrix accepted; visual material accepted without `backdrop-filter`.
+- [x] **HARD GATE.** No P3 branch is created until the operator records GO or NO-GO in the P2 PR. Operator recorded **GO**; Wave 3 (P3, P4, P5) is unblocked.
+- [x] GO requires all of: live focus and hit-test behavior accepted; `TextField` IME accepted; AccessKit or UIA decision accepted; DPI and Explorer-restart matrix accepted; visual material accepted without `backdrop-filter`. Accepted, with the AccessKit decision deferred to P6: `accesskit_windows::SubclassingAdapter` is wired onto the Settings HWND when all five Settings tabs land.
 - [ ] NO-GO keeps 3.11 and ends the migration. Record the failing gate and the evidence. Do not start a partial panel port to salvage the effort.
 
 ### 4.5 P3: Quota surface (parallel with P4 and P5 after P2)

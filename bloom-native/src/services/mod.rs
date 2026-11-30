@@ -1,5 +1,12 @@
-//! Service layer placeholder.
+//! Service layer: long-lived workers and IPC that views reach through typed
+//! facades in `app.rs`.
 //!
-//! P3 and later add the quota helper process, media sessions, connector IPC,
-//! and lyrics cache here. Empty on purpose in P1: no service may exist before
-//! the notch shell proves it does not steal focus.
+//! - `connector.rs` owns the helper IPC channel.
+//! - `lyrics.rs` owns lyrics fetch and cache.
+//! - `media.rs` owns media session control.
+//! - `quota.rs` owns the quota helper lifecycle.
+
+pub mod connector;
+pub mod lyrics;
+pub mod media;
+pub mod quota;

@@ -30,7 +30,28 @@ windows = { version = "0.62", features = [
   "Win32_System_Threading",
   "Win32_Security",
   "Win32_Storage_Xps",
+  # P4 audio visualizer: WASAPI loopback capture and the FFT that feeds it.
+  "Win32_Media_Audio",
+  "Win32_Media_Audio_Endpoints",
+  "Media_Control",
+  # P4 and P5 system readings: power, brightness, DPI, registry and host info.
+  "Win32_System_Power",
+  "Win32_Devices_Display",
+  "Win32_System_Memory",
+  "Win32_System_SystemServices",
+  "Win32_System_SystemInformation",
+  "Win32_System_Registry",
+  "Win32_NetworkManagement_IpHelper",
+  "Foundation_Collections",
+  # P5 OLE drag-and-drop implements IDropTarget through #[implement].
+  "Win32_System_Com",
+  "Win32_System_Ole",
+  # P5 media keys arrive as WM_HOTKEY and raw keyboard input.
+  "Win32_UI_Input_KeyboardAndMouse",
 ] }
+# `#[implement(IDropTarget)]` in P5 needs the windows-core crate itself, not just
+# the windows facade.
+windows-core = "0.62"
 tray-icon = "0.21"
 raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
@@ -50,6 +71,9 @@ unicode-segmentation = "1"
 # case where GPUI's read returns nothing. Text only: the default image-data
 # feature would build a second `image` stack that no view uses.
 arboard = { version = "3", default-features = false }
+# P4 visualizer bars run an FFT over the loopback buffer, same crate the Tauri
+# build uses.
+rustfft = "6"
 
 [dev-dependencies]
 # `#[gpui::test]` expands to `gpui::run_test`, which GPUI only compiles with its
