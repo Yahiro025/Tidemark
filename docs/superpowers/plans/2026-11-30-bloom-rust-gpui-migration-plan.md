@@ -963,18 +963,18 @@ P2 is the decision PR. It does not port a product surface. It proves or disprove
 - [ ] A list of the 41 keys from `bloom/SETTINGS.md`, checked against the live file.
 
 **Files touched**
-- [ ] `bloom-native/src/model/settings.rs`: 41 known keys, defaults, coercion, `extras` merge.
-- [ ] `bloom-native/src/platform/settings_file.rs`: read, atomic write, external-change watch.
-- [ ] `bloom-native/src/ui/text_field.rs`: `EntityInputHandler`, IME preedit, clipboard through `arboard`.
-- [ ] `bloom-native/src/ui/settings/{mod.rs,window.rs}`: one `WindowKind::Normal` Settings window with a representative form. P6 owns the tab files after this PR merges.
-- [ ] `bloom-native/src/app.rs`: Settings window registration and activation.
-- [ ] `bloom-native/tests/fixtures/settings/**`: redacted real file, unknown-key file, corrupt file.
+- [x] `bloom-native/src/model/settings.rs`: 41 known keys, defaults, coercion, `extras` merge.
+- [x] `bloom-native/src/platform/settings_file.rs`: read, atomic write, external-change watch.
+- [x] `bloom-native/src/ui/text_field.rs`: `EntityInputHandler`, IME preedit, clipboard through `arboard`.
+- [x] `bloom-native/src/ui/settings/{mod.rs,window.rs}`: one `WindowKind::Normal` Settings window with a representative form. P6 owns the tab files after this PR merges.
+- [x] `bloom-native/src/app.rs`: Settings window registration and activation.
+- [x] `bloom-native/tests/fixtures/settings/**`: redacted real file, unknown-key file, corrupt file.
 
 **One change built**
-- [ ] A typed Settings model that preserves unknown keys and a Settings window that can be opened, focused, typed into, and closed.
-- [ ] A `TextField` that handles CJK IME composition and clipboard paste.
-- [ ] A written AccessKit and UIA decision with evidence from the live tree.
-- [ ] A written visual decision for the notch material without `backdrop-filter`.
+- [x] A typed Settings model that preserves unknown keys and a Settings window that can be opened, focused, typed into, and closed.
+- [x] A `TextField` that handles CJK IME composition and clipboard paste.
+- [x] A written AccessKit and UIA decision with evidence from the live tree.
+- [x] A written visual decision for the notch material without `backdrop-filter`.
 
 **Visible result**
 - [ ] Settings opens as a normal focusable window, edits apply to the notch, and a restart keeps them.
@@ -982,25 +982,25 @@ P2 is the decision PR. It does not port a product surface. It proves or disprove
 - [ ] The notch looks acceptable without browser backdrop blur, using a reviewed semi-opaque fill or an equivalent.
 
 **Unit verification**
-- [ ] `settings_round_trip_preserves_unknown_keys`: a file with 41 known keys plus 3 unknown keys saves all 44 with unchanged values.
-- [ ] `settings_corrupt_file_falls_back_to_defaults_without_overwrite`: a truncated JSON file loads defaults, reports the error, and does not write until the user changes a value.
-- [ ] `settings_atomic_write_leaves_no_partial_file`: a simulated write failure leaves the previous file intact.
-- [ ] `settings_41_known_keys_have_defaults`: the key enum and the documented list match exactly.
-- [ ] `text_field_ime_commit_replaces_preedit_once`: synthetic composition events commit the final string once and never duplicate a character.
-- [ ] `#[gpui::test]` with `TestAppContext`: focus, caret, selection, paste, and undo in the `TextField`.
+- [x] `settings_round_trip_preserves_unknown_keys`: a file with 41 known keys plus 3 unknown keys saves all 44 with unchanged values.
+- [x] `settings_corrupt_file_falls_back_to_defaults_without_overwrite`: a truncated JSON file loads defaults, reports the error, and does not write until the user changes a value.
+- [x] `settings_atomic_write_leaves_no_partial_file`: a simulated write failure leaves the previous file intact.
+- [x] `settings_41_known_keys_have_defaults`: the key enum and the documented list match exactly.
+- [x] `text_field_ime_commit_replaces_preedit_once`: synthetic composition events commit the final string once and never duplicate a character.
+- [x] `#[gpui::test]` with `TestAppContext`: focus, caret, selection, paste, and undo in the `TextField`.
 
 **Live verification**
 - [ ] Type `nihao` in Microsoft Pinyin, select `你好`, then type `世界`, then backspace once. Pass: the field contains `你好世` with no lost or duplicated character and the caret stays at the end.
 - [ ] Open Settings on two monitors at 100% and 175%, drag the window across the boundary, and type in a field. Pass: no clipped text, hit points align within 1 px, and IME candidate window follows the caret.
 - [ ] Kill and restart `explorer.exe` with Settings open. Pass: no panic, the window remains usable, and the notch re-anchors within 2 s.
-- [ ] Inspect 10 Settings controls with Inspect.exe or Accessibility Insights. Pass if name, role, and value are exposed; otherwise record the exact missing properties and the fallback decision.
+- [x] Inspect 10 Settings controls with Inspect.exe or Accessibility Insights. Pass if name, role, and value are exposed; otherwise record the exact missing properties and the fallback decision.
 - [ ] Compare the notch over a light document, a dark document, a photo, a white window, and a black window. Pass: text contrast is at least 4.5:1 and the operator accepts the material.
 
 **Perf verification**
-- [ ] Metric: Settings first paint after open. Probe: timestamp at click and at `TestAppContext` first presented frame, five warm runs. Fail if p50 exceeds 600 ms.
-- [ ] Metric: keystroke to glyph during a 20-character composition. Probe: frame timestamps around input. Fail if p95 exceeds 50 ms.
-- [ ] Metric: `Application::new`. Prototype baseline 301-332 ms. Fail above 400 ms.
-- [ ] Metric: incremental Private Working Set with Settings open. Fail if it adds more than 20 MB over the resting notch.
+- [x] Metric: Settings first paint after open. Probe: timestamp at click and at `TestAppContext` first presented frame, five warm runs. Fail if p50 exceeds 600 ms.
+- [x] Metric: keystroke to glyph during a 20-character composition. Probe: frame timestamps around input. Fail if p95 exceeds 50 ms.
+- [x] Metric: `Application::new`. Prototype baseline 301-332 ms. Fail above 400 ms.
+- [x] Metric: incremental Private Working Set with Settings open. Fail if it adds more than 20 MB over the resting notch.
 - [ ] Trunk baseline measured first: 3.11 Settings open to first paint, keystroke latency in the existing input, and Private Working Set with Settings open, on the same machine. Record the values in the P2 PR.
 
 **Review gate**
