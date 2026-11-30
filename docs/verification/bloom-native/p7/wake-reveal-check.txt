@@ -1,0 +1,4 @@
+after_hide visible=False
+second_instance_exit_code=0
+revealed_after_second_launch=True
+primary_alive=True

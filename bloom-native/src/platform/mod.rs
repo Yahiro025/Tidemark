@@ -13,6 +13,7 @@
 //! - `power.rs` owns power notifications and battery readings.
 //! - `sysinfo.rs` owns memory, network, registry, and display readings.
 //! - `accessibility.rs` owns the AccessKit UIA tree for the Settings HWND.
+//! - `wake.rs` owns the cross-thread wake that parks the idle action loop.
 
 pub mod accessibility;
 pub mod audio;
@@ -26,4 +27,5 @@ pub mod shot;
 pub mod single_instance;
 pub mod sysinfo;
 pub mod tray;
+pub mod wake;
 pub mod window;

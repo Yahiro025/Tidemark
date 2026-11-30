@@ -1,0 +1,6 @@
+mode=visible wall_ms=30003.1 pct_one_core=1.042
+thread id=20200 name='main' reason=UserRequest delta_ms=203.12 pct=0.677
+thread id=12232 name='VSyncProvider' reason=LpcReply delta_ms=109.38 pct=0.365
+---
+mode=hidden(visible=False) wall_ms=30002.7 pct_one_core=0.156
+thread id=25408 name='VSyncProvider' reason=LpcReply delta_ms=46.88 pct=0.156

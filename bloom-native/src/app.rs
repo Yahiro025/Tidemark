@@ -760,9 +760,22 @@ fn spawn_action_loop(
     path: Option<PathBuf>,
 ) {
     cx.spawn(async move |cx| loop {
-        cx.background_executor()
-            .timer(Duration::from_millis(100))
-            .await;
+        // Park until something actually needs the action loop.
+        //
+        // This used to be a 100 ms timer, so an idle desktop paid ten wakeups a
+        // second plus a `DwmGetWindowAttribute` fullscreen probe on each one
+        // (P7 idle-CPU finding). Every producer now signals `wake` instead. A
+        // visible HUD is the only thing with a deadline nobody else reports, so
+        // only that state keeps a timer, and it ticks a second at a time.
+        let hud_visible = HUD_RUNTIME.with(|slot| slot.borrow().lifecycle.is_visible());
+        if hud_visible {
+            cx.background_executor()
+                .timer(Duration::from_millis(1_000))
+                .await;
+            crate::platform::wake::take();
+        } else {
+            crate::platform::wake::wait().await;
+        }
 
         let mut quit = false;
         while let Some(command) = tray::take_command() {
@@ -812,15 +825,17 @@ fn spawn_action_loop(
             }
         }
 
-        // Idle HUD teardown, and suppression the moment a fullscreen app takes
-        // the foreground. Both are no-ops while no HUD window exists.
+        // Idle HUD teardown. A no-op while no HUD window exists.
         let action =
             HUD_RUNTIME.with(|slot| slot.borrow_mut().lifecycle.tick(crate::elapsed_ms() as u64));
         if matches!(action, HudAction::DestroyWindow) {
             let _ = cx.update(destroy_hud);
         }
-        if sysinfo::is_foreground_fullscreen()
-            && HUD_RUNTIME.with(|slot| slot.borrow().lifecycle.is_visible())
+        // Suppression only matters while a HUD window exists: the probe is a
+        // `DwmGetWindowAttribute` round trip plus monitor lookups, so it must
+        // never run on an idle wake.
+        if HUD_RUNTIME.with(|slot| slot.borrow().lifecycle.is_visible())
+            && sysinfo::is_foreground_fullscreen()
         {
             let _ = cx.update(destroy_hud);
         }
@@ -945,6 +960,9 @@ fn show_hud(
             .lifecycle
             .on_event(kind.clone(), now, fullscreen);
     });
+    // The action loop parks with no timer while no HUD is visible, so a new
+    // event has to tell it that a 60 s teardown deadline now exists.
+    crate::platform::wake::wake();
 
     if let Some(handle) = HUD_RUNTIME.with(|slot| slot.borrow().handle) {
         let target = handle

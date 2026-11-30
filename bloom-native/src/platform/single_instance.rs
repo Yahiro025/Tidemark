@@ -119,6 +119,9 @@ pub fn watch_reveal(guard: &InstanceGuard) {
                     break;
                 }
                 REVEAL_PENDING.store(true, Ordering::SeqCst);
+                // The action loop parks instead of polling; the reveal has to
+                // wake it or a second launch would look like a no-op.
+                super::wake::wake();
             }
         });
     if let Err(err) = spawned {

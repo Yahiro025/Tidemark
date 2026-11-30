@@ -306,6 +306,9 @@ pub unsafe extern "system" fn notch_proc(
         }
         WM_DPICHANGED => {
             DPI_CHANGED.store(true, Ordering::SeqCst);
+            // The action loop parks until signalled, so a DPI change has to
+            // wake it to re-solve the layout.
+            crate::platform::wake::wake();
             restamp_ex_style(hwnd);
             DefSubclassProc(hwnd, msg, wparam, lparam)
         }

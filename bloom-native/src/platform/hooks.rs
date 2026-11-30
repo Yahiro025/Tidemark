@@ -41,11 +41,13 @@ pub fn taskbar_created_message() -> u32 {
 pub fn observe(msg: u32) {
     if msg == WM_DISPLAYCHANGE {
         PENDING.fetch_or(FLAG_DISPLAY_CHANGED, Ordering::SeqCst);
+        super::wake::wake();
         return;
     }
     let taskbar = taskbar_created_message();
     if taskbar != 0 && msg == taskbar {
         PENDING.fetch_or(FLAG_TASKBAR_CREATED, Ordering::SeqCst);
+        super::wake::wake();
     }
 }
 

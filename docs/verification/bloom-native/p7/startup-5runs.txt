@@ -5,18 +5,18 @@ fixture=C:\Users\Bennett\Documents\PROJECT\agent-quota\bloom-native\tests\fixtur
 
 Run MainStartMs AppNewMs WindowOpenMs FirstRenderMs DataCompleteMs PrivateWsMb PrivateCommitMb Handles Threads WebView2 AliveAtSample
 --- ----------- -------- ------------ ------------- -------------- ----------- --------------- ------- ------- -------- -------------
-  1        0.01   284.33       342.25        337.54         338.56       28.68           81.82     390      13        0          True
-  2        0.01   288.29       330.88        327.69         328.29       28.85           81.66     391      13        0          True
-  3           0   244.47       321.25        315.35            317        28.7           81.27     391      13        0          True
-  4           0   272.84       355.15        348.55         350.51       28.71           81.43     391      13        0          True
-  5           0   296.94       341.99        338.38          339.1       28.61           81.15     391      13        0          True
+  1           0    294.7       348.57        344.75          345.6       28.59           81.15     388      12        0          True
+  2           0   283.29        337.3         333.7         334.39       28.65           81.46     389      12        0          True
+  3           0   246.42       289.36        285.74          286.5       28.64           82.19     389      12        0          True
+  4           0   264.01       305.92        301.97         302.61       28.77            82.1     389      12        0          True
+  5           0      290       344.12        340.69         341.28       28.61           81.82     389      12        0          True
 
 
 
-first_render_ms p50=337.54 p95=348.55 (gate p50<=1000 p95<=1300)
-data_complete_ms p50=338.56 p95=350.51 (gate p50<=1000 p95<=1300)
-private_ws_mb max=28.85 (gate <=40)
-private_commit_mb max=81.82 (gate <=120)
+first_render_ms p50=333.7 p95=344.75 (gate p50<=1000 p95<=1300)
+data_complete_ms p50=334.39 p95=345.6 (gate p50<=1000 p95<=1300)
+private_ws_mb max=28.77 (gate <=40)
+private_commit_mb max=82.19 (gate <=120)
 webview2_children max=0 (gate ==0)
 stray_processes=0 (gate ==0)
 

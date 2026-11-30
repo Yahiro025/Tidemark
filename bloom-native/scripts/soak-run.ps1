@@ -52,9 +52,11 @@ $settings = Join-Path $tempRoot ("settings-soak-{0}.json" -f [guid]::NewGuid().T
 function Get-ProcessFootprint {
     param([int]$ProcessId, [System.Diagnostics.Process]$Process)
     # A single WMI read can return a near-zero WorkingSetPrivate while the
-    # counter refreshes, which would look like a 28 MB drop. Retry an
-    # implausible reading instead of recording it.
-    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+    # counter refreshes, which would look like a 28 MB drop. The same read also
+    # fails outright for a moment when the perf provider is busy, and a 12-hour
+    # soak would lose the whole run to one such gap. Retry an implausible or
+    # missing reading for up to two seconds instead of recording it.
+    for ($attempt = 0; $attempt -lt 8; $attempt++) {
         $raw = Get-CimInstance Win32_PerfRawData_PerfProc_Process -Filter "IDProcess=$ProcessId" -ErrorAction SilentlyContinue
         if ($raw) {
             $ws = [math]::Round($raw.WorkingSetPrivate / 1MB, 2)
@@ -69,7 +71,7 @@ function Get-ProcessFootprint {
                 }
             }
         }
-        Start-Sleep -Milliseconds 100
+        Start-Sleep -Milliseconds 250
         if ($Process.HasExited) { break }
     }
     return $null

@@ -55,6 +55,9 @@ pub fn install() -> anyhow::Result<()> {
         if let (Some(command), Ok(mut queue)) = (command, PENDING.lock()) {
             queue.push_back(command);
         }
+        // The app's action loop parks on this signal rather than polling, so a
+        // menu pick has to wake it.
+        super::wake::wake();
     }));
 
     let tray = TrayIconBuilder::new()
