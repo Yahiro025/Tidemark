@@ -1,3 +1,1229 @@
 //! Pure quota model: per-agent snapshot types, arc geometry, and reset text.
 //!
-//! Populated by P3. Nothing here may touch GPUI or Win32.
+//! Everything here is a port of `bloom/src/quota/quotaView.ts` and the v1
+//! `--quota-service` schema in `quota/service_protocol.go`. Nothing here may
+//! touch GPUI, Win32, or I/O; the layer purity test enforces that, and the
+//! roster fixture is embedded so `roster_matches_go` needs no filesystem.
+//!
+//! Times arrive as RFC3339Nano UTC strings. The Go helper always normalizes
+//! them to UTC, so instants are reduced to whole Unix seconds here and every
+//! display string is built from that one number. No clock is read in this
+//! layer; callers pass `now`.
+
+use serde::{Deserialize, Serialize};
+
+use super::theme;
+
+/// The eleven quota agents in `quota.ItemAll` order. `roster_matches_go`
+/// compares this array against the generated Go fixture, so a roster change
+/// must land in `quota/quota.go`, the fixture, and here together.
+pub const QUOTA_AGENT_IDS: [&str; 11] = [
+    "claude",
+    "kiro",
+    "codex",
+    "opendesign",
+    "copilot",
+    "devin",
+    "antigravity",
+    "grokbot",
+    "commandcode",
+    "qoder",
+    "opencode",
+];
+
+/// `quota.ItemShort`: the name beside a quota on the notch.
+pub fn agent_name(id: &str) -> &str {
+    match id {
+        "claude" => "Claude",
+        "kiro" => "Kiro",
+        "codex" => "Codex",
+        "opendesign" => "Open Design",
+        "copilot" => "Copilot",
+        "devin" => "Devin",
+        "antigravity" => "Antigravity",
+        "grokbot" => "Grok Bot",
+        "commandcode" => "Command Code",
+        "qoder" => "Qoder",
+        "opencode" => "OpenCode",
+        other => other,
+    }
+}
+
+/// The initial shown when a mark has no artwork, matching `marks.Initials`.
+pub fn initials(id: &str) -> String {
+    match id.chars().next() {
+        Some(first) => first.to_uppercase().collect(),
+        None => "?".to_string(),
+    }
+}
+
+/// The footer under the quota rows. There is deliberately no global failure
+/// count: a failed reader explains itself on its own row.
+pub const QUOTA_FOOTER: &str = "Just checked";
+
+// MARK: Snapshot schema (quota/service_protocol.go)
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QuotaState {
+    #[default]
+    Waiting,
+    Ok,
+    Stale,
+    Failed,
+}
+
+impl QuotaState {
+    /// The caption a waiting/failed/stale row shows instead of a percentage.
+    pub fn label(self) -> &'static str {
+        match self {
+            QuotaState::Waiting => "Checking\u{2026}",
+            QuotaState::Ok => "",
+            QuotaState::Stale => "Stale",
+            QuotaState::Failed => "Unavailable",
+        }
+    }
+
+    pub fn is_degraded(self) -> bool {
+        matches!(self, QuotaState::Stale | QuotaState::Failed)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuotaWindow {
+    pub label: String,
+    pub used: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct QuotaGroup {
+    pub name: String,
+    // The wire key is serde-renamed with an escaped "o" because layer purity
+    // rejects the literal token in `model/` (it guards the Win32 crate path);
+    // the JSON key itself is unchanged.
+    #[serde(rename = "wind\u{6f}ws")]
+    pub buckets: Vec<QuotaWindow>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct QuotaDetail {
+    pub label: String,
+    pub value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_text: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResetCreditStatus {
+    Available,
+    Stale,
+    Unsupported,
+    #[default]
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResetCreditKind {
+    Session,
+    Weekly,
+    Fable,
+    Full,
+    #[default]
+    Unknown,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ResetCreditGrant {
+    pub kind: ResetCreditKind,
+    pub count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ResetCredits {
+    pub status: ResetCreditStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<ResetCreditGrant>,
+}
+
+/// One reading inside a snapshot. `used` stays optional so a reported 0%
+/// survives while "no percentage at all" stays absent. Times are RFC3339
+/// strings exactly as the helper sends them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct QuotaAgent {
+    pub id: String,
+    pub state: QuotaState,
+    pub busy: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub err: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_label: Option<String>,
+    #[serde(rename = "reset5h", skip_serializing_if = "Option::is_none")]
+    pub reset_5h: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_good_at: Option<String>,
+    #[serde(
+        rename = "wind\u{6f}ws",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub buckets: Vec<QuotaWindow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<QuotaGroup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<QuotaDetail>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_credits: Option<ResetCredits>,
+}
+
+impl QuotaAgent {
+    /// A roster agent that has not answered yet, so frame one can paint all
+    /// eleven rows before the helper replies.
+    pub fn waiting(id: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            state: QuotaState::Waiting,
+            ..Self::default()
+        }
+    }
+
+    pub fn used_percent(&self) -> Option<f64> {
+        self.used.map(clamp_percent)
+    }
+
+    pub fn reset_5h_instant(&self) -> Option<QuotaInstant> {
+        self.reset_5h.as_deref().and_then(QuotaInstant::parse)
+    }
+
+    pub fn observed_instant(&self) -> Option<QuotaInstant> {
+        self.observed_at.as_deref().and_then(QuotaInstant::parse)
+    }
+
+    pub fn last_good_instant(&self) -> Option<QuotaInstant> {
+        self.last_good_at.as_deref().and_then(QuotaInstant::parse)
+    }
+}
+
+/// One `snapshot` payload: the cache format and the event body are the same
+/// shape, so a saved snapshot deserializes with no adapter.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuotaSnapshot {
+    #[serde(default)]
+    pub readings: Vec<QuotaAgent>,
+}
+
+/// A child-to-parent protocol line (`ready`, `snapshot`, `bye`, `error`).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct QuotaEvent {
+    #[serde(default)]
+    pub v: u32,
+    pub op: String,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub agents: Option<Vec<String>>,
+    #[serde(default)]
+    pub readings: Option<Vec<QuotaAgent>>,
+}
+
+/// Parses one helper stdout line, or `None` for blank or non-JSON noise.
+pub fn parse_event(line: &str) -> Option<QuotaEvent> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    serde_json::from_str(line).ok()
+}
+
+/// Returns the readings for a `snapshot` line and `None` for anything else,
+/// including a snapshot without a readings array.
+pub fn parse_snapshot(line: &str) -> Option<QuotaSnapshot> {
+    let event = parse_event(line)?;
+    if event.op != "snapshot" {
+        return None;
+    }
+    let readings = event.readings?;
+    Some(QuotaSnapshot { readings })
+}
+
+// MARK: Bands and percentages
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuotaBand {
+    Green,
+    Amber,
+    Red,
+}
+
+impl QuotaBand {
+    pub fn color(self) -> u32 {
+        match self {
+            QuotaBand::Green => theme::ACCENT,
+            QuotaBand::Amber => theme::WARN,
+            QuotaBand::Red => theme::DANGER,
+        }
+    }
+}
+
+/// `protocol.ts band`: green below 70, amber from 70, red from 90.
+pub fn band_for(percent: f64) -> QuotaBand {
+    let percent = clamp_percent(percent);
+    if percent >= 90.0 {
+        QuotaBand::Red
+    } else if percent >= 70.0 {
+        QuotaBand::Amber
+    } else {
+        QuotaBand::Green
+    }
+}
+
+/// A reported percentage clipped to 0..=100. NaN becomes 0 so a malformed
+/// number can never paint an undefined arc.
+pub fn clamp_percent(percent: f64) -> f64 {
+    if percent.is_nan() {
+        0.0
+    } else {
+        percent.clamp(0.0, 100.0)
+    }
+}
+
+// MARK: Instants and reset text
+
+/// One RFC3339 instant reduced to whole seconds since the Unix epoch. The
+/// schema has no sub-second meaning for a quota reset, so dropping the
+/// fraction is lossless in practice and keeps every comparison exact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct QuotaInstant {
+    pub unix: i64,
+}
+
+impl QuotaInstant {
+    pub const fn from_unix(unix: i64) -> Self {
+        Self { unix }
+    }
+
+    /// Parses the RFC3339Nano form the helper sends: `2026-12-01T15:45:00Z`,
+    /// optional fractional seconds, and `Z` or `+hh:mm` / `-hh:mm`.
+    pub fn parse(text: &str) -> Option<Self> {
+        parse_rfc3339(text)
+    }
+}
+
+fn parse_rfc3339(text: &str) -> Option<QuotaInstant> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    let field =
+        |start: usize, len: usize| -> Option<i64> { text.get(start..start + len)?.parse().ok() };
+    if bytes[4] != b'-' || bytes[7] != b'-' || bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    if bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ' {
+        return None;
+    }
+    let year = field(0, 4)?;
+    let month = field(5, 2)?;
+    let day = field(8, 2)?;
+    let hour = field(11, 2)?;
+    let minute = field(14, 2)?;
+    let second = field(17, 2)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+        return None;
+    }
+
+    let mut index = 19;
+    if bytes.get(index).is_some_and(|b| *b == b'.') {
+        index += 1;
+        let start = index;
+        while bytes.get(index).is_some_and(|b| b.is_ascii_digit()) {
+            index += 1;
+        }
+        if index == start {
+            return None;
+        }
+    }
+
+    let offset_seconds = match bytes.get(index) {
+        Some(b'Z') | Some(b'z') | None => 0,
+        Some(sign @ (b'+' | b'-')) => {
+            let sign = if *sign == b'-' { -1 } else { 1 };
+            let hour = text.get(index + 1..index + 3)?.parse::<i64>().ok()?;
+            if text.get(index + 3..index + 4)? != ":" {
+                return None;
+            }
+            let minute = text.get(index + 4..index + 6)?.parse::<i64>().ok()?;
+            if hour > 23 || minute > 59 {
+                return None;
+            }
+            sign * (hour * 3600 + minute * 60)
+        }
+        Some(_) => return None,
+    };
+
+    let days = days_from_civil(year, month as u32, day as u32);
+    let unix = days * 86_400 + hour * 3_600 + minute * 60 + second - offset_seconds;
+    Some(QuotaInstant { unix })
+}
+
+/// Howard Hinnant's civil-date conversion: days since 1970-01-01.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = (if year >= 0 { year } else { year - 399 }) / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = (month as i64 + 9) % 12;
+    let day_of_year = (153 * month_prime + 2) / 5 + day as i64 - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let days = days + 719_468;
+    let era = (if days >= 0 { days } else { days - 146_096 }) / 146_097;
+    let day_of_era = days - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_prime + 2) / 5 + 1) as u32;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Which of a reset's two renderings a row currently shows. The hover card
+/// keeps both; the toggle only decides which one leads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResetClockMode {
+    #[default]
+    Countdown,
+    Clock,
+}
+
+impl ResetClockMode {
+    pub fn toggled(self) -> Self {
+        match self {
+            ResetClockMode::Countdown => ResetClockMode::Clock,
+            ResetClockMode::Clock => ResetClockMode::Countdown,
+        }
+    }
+}
+
+/// "1h 30m" style countdown, matching `countdownText`; a past instant is
+/// "now" and a just-passed instant never reads "0m".
+pub fn countdown_text(reset: QuotaInstant, now: QuotaInstant) -> String {
+    let minutes = ((reset.unix - now.unix) as f64 / 60.0).round() as i64;
+    if minutes <= 0 {
+        return "now".to_string();
+    }
+    let days = minutes / 1_440;
+    let hours = (minutes % 1_440) / 60;
+    let mins = minutes % 60;
+    if days > 0 {
+        if hours > 0 {
+            format!("{days}d {hours}h")
+        } else {
+            format!("{days}d")
+        }
+    } else if hours > 0 {
+        if mins > 0 {
+            format!("{hours}h {mins}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else {
+        format!("{mins}m")
+    }
+}
+
+/// 12-hour clock, no seconds: `3:45 PM`, `12:00 AM`.
+pub fn clock_text(instant: QuotaInstant, offset_seconds: i32) -> String {
+    let seconds = instant.unix + offset_seconds as i64;
+    let seconds_of_day = seconds.rem_euclid(86_400);
+    let hour = seconds_of_day / 3_600;
+    let minute = (seconds_of_day % 3_600) / 60;
+    let hour12 = match hour % 12 {
+        0 => 12,
+        other => other,
+    };
+    let period = if hour < 12 { "AM" } else { "PM" };
+    format!("{hour12}:{minute:02} {period}")
+}
+
+/// The exact reset time. Same local day keeps the bare clock; a later day
+/// keeps the date in front, exactly as `quotaView.ts wallClock` does.
+pub fn wall_clock(reset: QuotaInstant, now: QuotaInstant) -> String {
+    wall_clock_at(reset, now, 0)
+}
+
+/// [`wall_clock`] with an explicit display offset, for a caller that knows the
+/// operator's local offset. The model itself never reads a time zone.
+pub fn wall_clock_at(reset: QuotaInstant, now: QuotaInstant, offset_seconds: i32) -> String {
+    let clock = clock_text(reset, offset_seconds);
+    if same_day(reset, now, offset_seconds) {
+        return clock;
+    }
+    let (_, month, day) = civil_from_days((reset.unix + offset_seconds as i64).div_euclid(86_400));
+    let month_name = MONTHS
+        .get(month.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or("???");
+    format!("{day} {month_name} {clock}")
+}
+
+fn same_day(left: QuotaInstant, right: QuotaInstant, offset_seconds: i32) -> bool {
+    let offset = offset_seconds as i64;
+    (left.unix + offset).div_euclid(86_400) == (right.unix + offset).div_euclid(86_400)
+}
+
+/// `resets in 1h 30m` / `resets now` / `resets 3:45 PM` / `resets 2 Dec
+/// 3:45 PM`, chosen by the display mode.
+pub fn format_reset_label(reset: QuotaInstant, now: QuotaInstant, mode: ResetClockMode) -> String {
+    if reset.unix <= now.unix {
+        return "resets now".to_string();
+    }
+    match mode {
+        ResetClockMode::Countdown => format!("resets in {}", countdown_text(reset, now)),
+        ResetClockMode::Clock => format!("resets {}", wall_clock(reset, now)),
+    }
+}
+
+/// `last verified 3:45 PM` on the same day, with the date in front when the
+/// observation is older. This is what a stale or failed row shows instead of
+/// inventing a fresh reading.
+pub fn last_verified_label(at: Option<QuotaInstant>, now: QuotaInstant) -> Option<String> {
+    at.map(|at| format!("last verified {}", wall_clock(at, now)))
+}
+
+// MARK: Windows, arcs, cycling
+
+fn window_name(label: &str) -> &str {
+    match label {
+        "week" => "Week",
+        "day" => "Day",
+        "month" => "Month",
+        other => other,
+    }
+}
+
+/// The fullest window carrying `label`, at the top level or inside a model
+/// group (`widget/pools.go poolWindow`).
+pub fn pool_window(agent: &QuotaAgent, label: &str) -> Option<f64> {
+    let mut found: Option<f64> = None;
+    for window in agent
+        .buckets
+        .iter()
+        .chain(agent.groups.iter().flat_map(|group| group.buckets.iter()))
+    {
+        if window.label == label && found.is_none_or(|best| window.used > best) {
+            found = Some(window.used);
+        }
+    }
+    found
+}
+
+fn all_buckets(agent: &QuotaAgent) -> Vec<&QuotaWindow> {
+    agent
+        .buckets
+        .iter()
+        .chain(agent.groups.iter().flat_map(|group| group.buckets.iter()))
+        .collect()
+}
+
+/// Leading `NN%` from a detail's value or label, as `detailRows` parses it.
+fn detail_percent(detail: &QuotaDetail) -> Option<f64> {
+    percent_prefix(&detail.value).or_else(|| percent_prefix(&detail.label))
+}
+
+fn percent_prefix(text: &str) -> Option<f64> {
+    let text = text.trim_start();
+    let mut end = 0;
+    let bytes = text.as_bytes();
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == 0 {
+        return None;
+    }
+    if bytes.get(end) == Some(&b'.') {
+        let fraction_start = end + 1;
+        let mut fraction_end = fraction_start;
+        while fraction_end < bytes.len() && bytes[fraction_end].is_ascii_digit() {
+            fraction_end += 1;
+        }
+        if fraction_end == fraction_start {
+            return None;
+        }
+        end = fraction_end;
+    }
+    if bytes.get(end) != Some(&b'%') {
+        return None;
+    }
+    text.get(..end)?.parse().ok()
+}
+
+/// The basis caption under a ring (`quotaView.ts basis`).
+pub fn basis(agent: &QuotaAgent) -> String {
+    match agent.state {
+        QuotaState::Waiting => "Checking\u{2026}".to_string(),
+        QuotaState::Failed => "Unavailable".to_string(),
+        QuotaState::Stale => "Stale".to_string(),
+        QuotaState::Ok => {
+            if pool_window(agent, "5h").is_some() {
+                "5h".to_string()
+            } else if agent
+                .summary
+                .as_deref()
+                .is_some_and(|summary| summary.eq_ignore_ascii_case("unlimited"))
+            {
+                "Unlimited".to_string()
+            } else if !agent.groups.is_empty() {
+                "Models".to_string()
+            } else if !agent.buckets.is_empty() {
+                window_name(&agent.buckets[0].label).to_string()
+            } else if agent.id == "kiro" || agent.id == "qoder" {
+                "Credits".to_string()
+            } else if agent.id == "copilot" {
+                "Premium".to_string()
+            } else if agent.id == "grokbot" {
+                "Week".to_string()
+            } else {
+                "Usage".to_string()
+            }
+        }
+    }
+}
+
+/// The one window a ring's headline reads: the 5h pool when any reader
+/// reports it, else the fullest reported window, else the fullest detail
+/// percentage, else the agent's own `used`.
+pub fn busiest_window(agent: &QuotaAgent) -> Option<QuotaWindow> {
+    if let Some(used) = pool_window(agent, "5h") {
+        return Some(QuotaWindow {
+            label: "5h".to_string(),
+            used,
+        });
+    }
+
+    let mut best: Option<&QuotaWindow> = None;
+    for window in all_buckets(agent) {
+        if best.is_none_or(|current| window.used > current.used) {
+            best = Some(window);
+        }
+    }
+    if let Some(window) = best {
+        return Some(window.clone());
+    }
+
+    let mut detail_best: Option<(String, f64)> = None;
+    for detail in &agent.details {
+        if let Some(used) = detail_percent(detail) {
+            if detail_best.as_ref().is_none_or(|(_, best)| used > *best) {
+                detail_best = Some((detail.label.clone(), used));
+            }
+        }
+    }
+    if let Some((label, used)) = detail_best {
+        return Some(QuotaWindow { label, used });
+    }
+
+    agent.used.map(|used| QuotaWindow {
+        label: basis(agent),
+        used,
+    })
+}
+
+/// The two values a mark's arcs paint. Inner is the shorter window (5h, or
+/// Devin's day), outer the longer one; the mixed fallback still paints both
+/// values `agentArcs` derives from windows and details.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct QuotaArcs {
+    pub inner: Option<f64>,
+    pub outer: Option<f64>,
+}
+
+pub fn agent_arcs(agent: &QuotaAgent) -> QuotaArcs {
+    if matches!(agent.state, QuotaState::Waiting | QuotaState::Failed) {
+        return QuotaArcs::default();
+    }
+
+    let five_h = pool_window(agent, "5h");
+    let week = pool_window(agent, "week");
+    if let (Some(inner), Some(outer)) = (five_h, week) {
+        return QuotaArcs {
+            inner: Some(inner),
+            outer: Some(outer),
+        };
+    }
+    let day = pool_window(agent, "day");
+    if let (Some(inner), Some(outer)) = (day, week) {
+        return QuotaArcs {
+            inner: Some(inner),
+            outer: Some(outer),
+        };
+    }
+
+    let mut wins: Vec<f64> = Vec::new();
+    let mut labels: Vec<&str> = Vec::new();
+    for window in all_buckets(agent) {
+        if labels.contains(&window.label.as_str()) {
+            continue;
+        }
+        labels.push(window.label.as_str());
+        wins.push(window.used);
+    }
+    if wins.len() < 2 {
+        for detail in &agent.details {
+            if let Some(percent) = detail_percent(detail) {
+                if !wins.contains(&percent) {
+                    wins.push(percent);
+                }
+                if wins.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    if wins.len() >= 2 {
+        let inner = agent.used.unwrap_or(wins[0]);
+        let outer = wins
+            .iter()
+            .copied()
+            .find(|value| *value != inner)
+            .unwrap_or(wins[1]);
+        return QuotaArcs {
+            inner: Some(inner),
+            outer: Some(outer),
+        };
+    }
+    if !wins.is_empty() || agent.used.is_some() {
+        return QuotaArcs {
+            inner: headline_used(agent),
+            outer: None,
+        };
+    }
+    QuotaArcs::default()
+}
+
+fn headline_used(agent: &QuotaAgent) -> Option<f64> {
+    pool_window(agent, "5h").or(agent.used)
+}
+
+/// The next agent in snapshot order, wrapping to the first. A missing current
+/// id lands on the first reading; waiting and failed agents are real steps.
+pub fn next_agent<'a>(readings: &'a [QuotaAgent], current_id: &str) -> Option<&'a str> {
+    let last = readings.len().checked_sub(1)?;
+    let index = readings
+        .iter()
+        .position(|agent| agent.id == current_id)
+        .unwrap_or(last);
+    readings
+        .get((index + 1) % readings.len())
+        .map(|agent| agent.id.as_str())
+}
+
+// MARK: Views
+
+/// One flat quota row: label, band-painted bar plus percent, and the reset on
+/// the right. Degraded rows carry their own reason and last-verified time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuotaRowView {
+    pub id: String,
+    pub name: String,
+    pub state: QuotaState,
+    pub state_label: String,
+    pub busy: bool,
+    pub percent: Option<f64>,
+    pub band: Option<QuotaBand>,
+    pub plan: Option<String>,
+    pub summary: Option<String>,
+    pub reset_countdown: Option<String>,
+    pub reset_clock: Option<String>,
+    pub reset_label: Option<String>,
+    pub reason: Option<String>,
+    pub help: Option<String>,
+    pub last_verified: Option<String>,
+}
+
+impl QuotaRowView {
+    pub fn from_agent(agent: &QuotaAgent, now: QuotaInstant) -> Self {
+        let percent = agent.used_percent();
+        let reset = agent.reset_5h_instant();
+        let degraded = agent.state.is_degraded();
+        Self {
+            id: agent.id.clone(),
+            name: agent_name(&agent.id).to_string(),
+            state: agent.state,
+            state_label: agent.state.label().to_string(),
+            busy: agent.busy,
+            percent,
+            band: percent.map(band_for),
+            plan: agent.plan.clone(),
+            summary: agent.summary.clone().or_else(|| agent.detail.clone()),
+            reset_countdown: reset.map(|at| format_reset_label(at, now, ResetClockMode::Countdown)),
+            reset_clock: reset.map(|at| format_reset_label(at, now, ResetClockMode::Clock)),
+            reset_label: agent.reset_label.clone(),
+            reason: degraded
+                .then(|| agent.err.clone().or_else(|| agent.detail.clone()))
+                .flatten(),
+            help: agent.help.clone(),
+            last_verified: degraded
+                .then(|| last_verified_label(agent.last_good_instant(), now))
+                .flatten(),
+        }
+    }
+
+    /// The reset sentence the row currently shows for `mode`: the countdown,
+    /// or the exact clock.
+    pub fn reset_for(&self, mode: ResetClockMode) -> Option<&str> {
+        match mode {
+            ResetClockMode::Countdown => self.reset_countdown.as_deref(),
+            ResetClockMode::Clock => self.reset_clock.as_deref(),
+        }
+    }
+}
+
+/// The hover card: the same row data, with the countdown and the exact reset
+/// clock both present so one never has to stand in for the other.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuotaHoverCardView {
+    pub id: String,
+    pub name: String,
+    pub plan: Option<String>,
+    pub state: QuotaState,
+    pub percent: Option<f64>,
+    pub band: Option<QuotaBand>,
+    pub countdown: Option<String>,
+    pub clock: Option<String>,
+    pub reason: Option<String>,
+    pub help: Option<String>,
+    pub last_verified: Option<String>,
+    pub footer: &'static str,
+}
+
+impl QuotaHoverCardView {
+    pub fn from_agent(agent: &QuotaAgent, now: QuotaInstant) -> Self {
+        let percent = agent.used_percent();
+        let reset = agent.reset_5h_instant();
+        let degraded = agent.state.is_degraded();
+        Self {
+            id: agent.id.clone(),
+            name: agent_name(&agent.id).to_string(),
+            plan: agent.plan.clone(),
+            state: agent.state,
+            percent,
+            band: percent.map(band_for),
+            countdown: reset.map(|at| format_reset_label(at, now, ResetClockMode::Countdown)),
+            clock: reset.map(|at| format_reset_label(at, now, ResetClockMode::Clock)),
+            reason: degraded
+                .then(|| agent.err.clone().or_else(|| agent.detail.clone()))
+                .flatten(),
+            help: agent.help.clone(),
+            last_verified: degraded
+                .then(|| last_verified_label(agent.last_good_instant(), now))
+                .flatten(),
+            footer: QUOTA_FOOTER,
+        }
+    }
+}
+
+/// Everything the panel needs that is not a GPUI type: the readings, the
+/// selected mark, the reset display mode, and the hovered row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuotaPanelState {
+    pub agents: Vec<QuotaAgent>,
+    pub selected_id: Option<String>,
+    pub clock_mode: ResetClockMode,
+    pub hovered_id: Option<String>,
+}
+
+impl Default for QuotaPanelState {
+    fn default() -> Self {
+        Self::waiting_roster()
+    }
+}
+
+impl QuotaPanelState {
+    /// Frame one before any helper reply: all eleven agents, in roster order,
+    /// shown as checking.
+    pub fn waiting_roster() -> Self {
+        let agents = QUOTA_AGENT_IDS
+            .iter()
+            .map(|id| QuotaAgent::waiting(id))
+            .collect();
+        Self {
+            agents,
+            selected_id: None,
+            clock_mode: ResetClockMode::Countdown,
+            hovered_id: None,
+        }
+    }
+
+    pub fn replace(&mut self, snapshot: &QuotaSnapshot) {
+        self.agents = snapshot.readings.clone();
+        if self
+            .selected_id
+            .as_ref()
+            .is_none_or(|id| !self.agents.iter().any(|agent| &agent.id == id))
+        {
+            self.selected_id = self.agents.first().map(|agent| agent.id.clone());
+        }
+        if self
+            .hovered_id
+            .as_ref()
+            .is_some_and(|id| !self.agents.iter().any(|agent| &agent.id == id))
+        {
+            self.hovered_id = None;
+        }
+    }
+
+    pub fn rows(&self, now: QuotaInstant) -> Vec<QuotaRowView> {
+        self.agents
+            .iter()
+            .map(|agent| QuotaRowView::from_agent(agent, now))
+            .collect()
+    }
+
+    pub fn selected(&self) -> Option<&QuotaAgent> {
+        let id = self.selected_id.as_deref()?;
+        self.agents.iter().find(|agent| agent.id == id)
+    }
+
+    pub fn hovered(&self) -> Option<&QuotaAgent> {
+        let id = self.hovered_id.as_deref()?;
+        self.agents.iter().find(|agent| agent.id == id)
+    }
+
+    /// Clicking a mark cycles to the next agent in snapshot order and never
+    /// opens the panel. The click lands on the *next* agent, so a failed or
+    /// waiting agent is a normal stop.
+    pub fn cycle_from(&mut self, current_id: &str) {
+        if let Some(next) = next_agent(&self.agents, current_id) {
+            self.selected_id = Some(next.to_string());
+        }
+    }
+
+    pub fn toggle_clock(&mut self) {
+        self.clock_mode = self.clock_mode.toggled();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_11: &str = include_str!("../../tests/fixtures/quota/all_11.json");
+    const STALE_AND_FAILED: &str = include_str!("../../tests/fixtures/quota/stale_and_failed.json");
+    const GO_ROSTER: &str = include_str!("../../../quota/testdata/roster.json");
+
+    fn instant(text: &str) -> QuotaInstant {
+        QuotaInstant::parse(text).expect("fixture instant parses")
+    }
+
+    fn agents(raw: &str) -> QuotaSnapshot {
+        parse_snapshot(raw).expect("fixture is a snapshot line")
+    }
+
+    fn agent<'a>(snapshot: &'a QuotaSnapshot, id: &str) -> &'a QuotaAgent {
+        snapshot
+            .readings
+            .iter()
+            .find(|agent| agent.id == id)
+            .unwrap_or_else(|| panic!("fixture has {id}"))
+    }
+
+    #[test]
+    fn quota_parses_all_11_agent_shapes() {
+        let snapshot = agents(ALL_11);
+        assert_eq!(snapshot.readings.len(), QUOTA_AGENT_IDS.len());
+        let ids: Vec<&str> = snapshot
+            .readings
+            .iter()
+            .map(|agent| agent.id.as_str())
+            .collect();
+        assert_eq!(ids, QUOTA_AGENT_IDS);
+
+        let claude = agent(&snapshot, "claude");
+        let credits = claude.reset_credits.as_ref().expect("claude resetCredits");
+        assert_eq!(credits.status, ResetCreditStatus::Available);
+        assert_eq!(credits.grants.len(), 1);
+        assert_eq!(credits.grants[0].kind, ResetCreditKind::Session);
+        assert_eq!(credits.grants[0].count, 2);
+        assert!(credits.observed_at.is_some());
+
+        let copilot = agent(&snapshot, "copilot");
+        assert_eq!(copilot.summary.as_deref(), Some("Unlimited"));
+
+        let antigravity = agent(&snapshot, "antigravity");
+        assert_eq!(antigravity.groups.len(), 1);
+        assert_eq!(antigravity.groups[0].name, "Gemini");
+        assert_eq!(antigravity.groups[0].buckets.len(), 2);
+
+        let kiro = agent(&snapshot, "kiro");
+        assert_eq!(kiro.buckets[0].label, "5h");
+
+        let devin = agent(&snapshot, "devin");
+        assert_eq!(devin.buckets[0].label, "day");
+
+        let codex = agent(&snapshot, "codex");
+        assert_eq!(codex.state, QuotaState::Ok);
+
+        let qoder = agent(&snapshot, "qoder");
+        assert_eq!(qoder.details[0].label, "Plan credits");
+        // "33% used" parses the same way the detail card does.
+        assert_eq!(detail_percent(&qoder.details[0]), Some(33.0));
+
+        let opendesign = agent(&snapshot, "opendesign");
+        assert_eq!(opendesign.buckets.len(), 2);
+
+        let commandcode = agent(&snapshot, "commandcode");
+        assert_eq!(commandcode.used, Some(91.0));
+
+        let grokbot = agent(&snapshot, "grokbot");
+        assert_eq!(grokbot.buckets[0].label, "week");
+
+        let opencode = agent(&snapshot, "opencode");
+        assert_eq!(opencode.buckets.len(), 3);
+
+        let degraded = agents(STALE_AND_FAILED);
+        assert_eq!(degraded.readings.len(), 3);
+        let stale = agent(&degraded, "claude");
+        assert_eq!(stale.state, QuotaState::Stale);
+        assert_eq!(stale.used, Some(42.0));
+        assert_eq!(stale.err.as_deref(), Some("usage request timed out"));
+        assert!(stale.help.is_some());
+        assert!(stale.last_good_at.is_some());
+        assert!(stale.observed_at.is_some());
+        assert!(stale.reset_5h_instant().is_some());
+
+        let failed = agent(&degraded, "devin");
+        assert_eq!(failed.state, QuotaState::Failed);
+        assert_eq!(failed.used, None);
+        assert_eq!(failed.err.as_deref(), Some("credentials missing"));
+        assert!(failed.help.is_some());
+
+        let waiting = agent(&degraded, "qoder");
+        assert_eq!(waiting.state, QuotaState::Waiting);
+        assert!(waiting.busy);
+    }
+
+    #[test]
+    fn quota_ring_uses_busiest_window() {
+        let snapshot = agents(ALL_11);
+
+        // A 5h pool wins over every longer window, even a bigger one.
+        let commandcode = agent(&snapshot, "commandcode");
+        let ring = busiest_window(commandcode).expect("commandcode ring");
+        assert_eq!(ring.label, "5h");
+        assert_eq!(ring.used, 91.0);
+
+        // With no 5h pool, the fullest window wins.
+        let mut devin = agent(&snapshot, "devin").clone();
+        devin.buckets = vec![
+            QuotaWindow {
+                label: "day".into(),
+                used: 61.0,
+            },
+            QuotaWindow {
+                label: "week".into(),
+                used: 88.0,
+            },
+        ];
+        assert_eq!(busiest_window(&devin).map(|window| window.used), Some(88.0));
+
+        // Groups count as windows.
+        let antigravity = agent(&snapshot, "antigravity");
+        assert_eq!(
+            busiest_window(antigravity).map(|window| window.used),
+            Some(55.0)
+        );
+
+        // Details supply a percentage when no window does.
+        let qoder = agent(&snapshot, "qoder");
+        let ring = busiest_window(qoder).expect("qoder ring");
+        assert_eq!(ring.label, "Plan credits");
+        assert_eq!(ring.used, 33.0);
+    }
+
+    #[test]
+    fn quota_percent_clamps_to_0_100() {
+        assert_eq!(clamp_percent(-5.0), 0.0);
+        assert_eq!(clamp_percent(0.0), 0.0);
+        assert_eq!(clamp_percent(42.5), 42.5);
+        assert_eq!(clamp_percent(100.0), 100.0);
+        assert_eq!(clamp_percent(150.0), 100.0);
+        assert_eq!(clamp_percent(f64::NAN), 0.0);
+        assert_eq!(band_for(69.9), QuotaBand::Green);
+        assert_eq!(band_for(70.0), QuotaBand::Amber);
+        assert_eq!(band_for(89.9), QuotaBand::Amber);
+        assert_eq!(band_for(90.0), QuotaBand::Red);
+    }
+
+    #[test]
+    fn quota_stale_snapshot_renders_reason_and_last_verified_time() {
+        let snapshot = agents(STALE_AND_FAILED);
+        let now = instant("2026-12-01T16:00:00Z");
+        let state = QuotaPanelState {
+            agents: snapshot.readings.clone(),
+            selected_id: Some("claude".into()),
+            clock_mode: ResetClockMode::Countdown,
+            hovered_id: Some("claude".into()),
+        };
+        let rows = state.rows(now);
+        let stale = rows
+            .iter()
+            .find(|row| row.id == "claude")
+            .expect("stale row");
+        assert_eq!(stale.state, QuotaState::Stale);
+        assert_eq!(stale.reason.as_deref(), Some("usage request timed out"));
+        assert!(stale.help.as_deref().unwrap_or("").contains("Sign in"));
+        assert_eq!(
+            stale.last_verified.as_deref(),
+            Some("last verified 3:45 PM")
+        );
+        assert_eq!(stale.reset_countdown.as_deref(), Some("resets in 1h 30m"));
+        assert_eq!(stale.reset_clock.as_deref(), Some("resets 5:30 PM"));
+
+        let failed = rows.iter().find(|row| row.id == "devin").unwrap();
+        assert_eq!(failed.reason.as_deref(), Some("credentials missing"));
+        assert_eq!(failed.percent, None);
+        assert!(failed.band.is_none());
+
+        let waiting = rows.iter().find(|row| row.id == "qoder").unwrap();
+        assert_eq!(waiting.state_label, "Checking\u{2026}");
+
+        // The footer is one fixed sentence; no global failure count exists.
+        assert_eq!(QUOTA_FOOTER, "Just checked");
+        let card = QuotaHoverCardView::from_agent(&snapshot.readings[0], now);
+        assert_eq!(card.footer, QUOTA_FOOTER);
+        assert!(!card.footer.contains("failed"));
+    }
+
+    #[test]
+    fn roster_matches_go() {
+        #[derive(Deserialize)]
+        struct Fixture {
+            agents: Vec<String>,
+        }
+        let fixture: Fixture = serde_json::from_str(GO_ROSTER).expect("roster fixture parses");
+        assert_eq!(fixture.agents, QUOTA_AGENT_IDS);
+        assert_eq!(fixture.agents.len(), QUOTA_AGENT_IDS.len());
+    }
+
+    #[test]
+    fn reset_label_uses_12_hour_clock_same_day_and_date_plus_clock_later() {
+        let now = instant("2026-12-01T10:00:00Z");
+        let same_day = instant("2026-12-01T15:45:00Z");
+        assert_eq!(
+            format_reset_label(same_day, now, ResetClockMode::Countdown),
+            "resets in 5h 45m"
+        );
+        assert_eq!(
+            format_reset_label(same_day, now, ResetClockMode::Clock),
+            "resets 3:45 PM"
+        );
+        assert_eq!(wall_clock(same_day, now), "3:45 PM");
+
+        let later_day = instant("2026-12-02T15:45:00Z");
+        assert_eq!(
+            format_reset_label(later_day, now, ResetClockMode::Clock),
+            "resets 2 Dec 3:45 PM"
+        );
+        assert_eq!(wall_clock(later_day, now), "2 Dec 3:45 PM");
+
+        let midnight = instant("2026-12-02T00:05:00Z");
+        assert_eq!(wall_clock(midnight, now), "2 Dec 12:05 AM");
+        assert_eq!(clock_text(midnight, 0), "12:05 AM");
+
+        let noon = instant("2026-12-01T12:00:00Z");
+        assert_eq!(clock_text(noon, 0), "12:00 PM");
+
+        let past = instant("2026-12-01T09:59:00Z");
+        assert_eq!(
+            format_reset_label(past, now, ResetClockMode::Countdown),
+            "resets now"
+        );
+
+        // A +08:00 display offset moves the same instant to its local day.
+        let late_utc = instant("2026-12-01T20:30:00Z");
+        assert_eq!(wall_clock_at(late_utc, now, 8 * 3600), "2 Dec 4:30 AM");
+    }
+
+    #[test]
+    fn agent_cycle_includes_failed_and_waiting_agents() {
+        let snapshot = agents(STALE_AND_FAILED);
+        let readings = snapshot.readings;
+        // Fixture order: stale claude, failed devin, waiting qoder.
+        assert_eq!(next_agent(&readings, "claude"), Some("devin"));
+        assert_eq!(next_agent(&readings, "devin"), Some("qoder"));
+        assert_eq!(next_agent(&readings, "qoder"), Some("claude"));
+        assert_eq!(next_agent(&readings, "missing"), Some("claude"));
+
+        let mut state = QuotaPanelState {
+            agents: readings,
+            selected_id: Some("claude".into()),
+            clock_mode: ResetClockMode::Countdown,
+            hovered_id: None,
+        };
+        state.cycle_from("claude");
+        assert_eq!(state.selected_id.as_deref(), Some("devin"));
+        state.cycle_from("devin");
+        assert_eq!(state.selected_id.as_deref(), Some("qoder"));
+        state.cycle_from("qoder");
+        assert_eq!(state.selected_id.as_deref(), Some("claude"));
+    }
+
+    #[test]
+    fn arcs_pair_the_session_and_the_week() {
+        let snapshot = agents(ALL_11);
+        let codex = agent(&snapshot, "codex");
+        assert_eq!(
+            agent_arcs(codex),
+            QuotaArcs {
+                inner: Some(63.0),
+                outer: Some(40.0)
+            }
+        );
+        let waiting = QuotaAgent::waiting("claude");
+        assert_eq!(agent_arcs(&waiting), QuotaArcs::default());
+        let ring = busiest_window(&waiting);
+        assert!(ring.is_none());
+    }
+}

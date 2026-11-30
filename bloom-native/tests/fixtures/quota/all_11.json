@@ -1,0 +1,13 @@
+{"v":1,"op":"snapshot","readings":[
+{"id":"claude","state":"ok","busy":false,"used":42,"plan":"Max","summary":"Weekly used","resetLabel":"Dec 8","reset5h":"2026-12-01T17:30:00Z","observedAt":"2026-12-01T12:29:00Z","lastGoodAt":"2026-12-01T12:29:00Z","windows":[{"label":"week","used":31}],"details":[{"label":"Session","value":"42% used","resetAt":"2026-12-01T17:30:00Z"},{"label":"Weekly","value":"31% used","resetAt":"2026-12-08T00:00:00Z"}],"resetCredits":{"status":"available","observedAt":"2026-12-01T12:29:00Z","grants":[{"kind":"session","count":2,"expiresAt":"2026-12-15T00:00:00Z"}]}},
+{"id":"kiro","state":"ok","busy":false,"used":12.5,"detail":"Credits 87.5 remaining","resetLabel":"2026-12-08","observedAt":"2026-12-01T12:29:30Z","windows":[{"label":"5h","used":12.5}]},
+{"id":"codex","state":"ok","busy":false,"used":63,"plan":"Plus","reset5h":"2026-12-01T16:10:00Z","observedAt":"2026-12-01T12:29:45Z","windows":[{"label":"5h","used":63},{"label":"week","used":40}],"details":[{"label":"Credits","value":"1200"}]},
+{"id":"opendesign","state":"ok","busy":false,"used":18,"reset5h":"2026-12-01T15:00:00Z","observedAt":"2026-12-01T12:30:00Z","windows":[{"label":"5h","used":18},{"label":"week","used":9}]},
+{"id":"copilot","state":"ok","busy":false,"used":0,"summary":"Unlimited","detail":"Unlimited","observedAt":"2026-12-01T12:30:15Z","details":[{"label":"Premium","value":"Unlimited"}]},
+{"id":"devin","state":"ok","busy":false,"used":7.5,"plan":"Core","observedAt":"2026-12-01T12:30:30Z","windows":[{"label":"day","used":7.5},{"label":"week","used":22}]},
+{"id":"antigravity","state":"ok","busy":false,"used":55,"reset5h":"2026-12-01T16:45:00Z","observedAt":"2026-12-01T12:30:45Z","groups":[{"name":"Gemini","windows":[{"label":"5h","used":55},{"label":"week","used":30}]}]},
+{"id":"grokbot","state":"ok","busy":false,"used":74,"observedAt":"2026-12-01T12:31:00Z","windows":[{"label":"week","used":74}]},
+{"id":"commandcode","state":"ok","busy":false,"used":91,"summary":"Credits 240 left","reset5h":"2026-12-01T15:55:00Z","observedAt":"2026-12-01T12:31:15Z","windows":[{"label":"5h","used":91},{"label":"month","used":61}]},
+{"id":"qoder","state":"ok","busy":false,"used":33,"plan":"Pro","observedAt":"2026-12-01T12:31:30Z","details":[{"label":"Plan credits","value":"33% used","resetAt":"2026-12-14T00:00:00Z"},{"label":"Add-on credits","value":"240 left"}]},
+{"id":"opencode","state":"ok","busy":false,"used":88,"plan":"Go","reset5h":"2026-12-01T14:20:00Z","observedAt":"2026-12-01T12:31:45Z","windows":[{"label":"5h","used":88},{"label":"week","used":52},{"label":"month","used":20}]}
+]}
