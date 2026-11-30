@@ -1016,12 +1016,12 @@ P2 is the decision PR. It does not port a product surface. It proves or disprove
 - [ ] A built `agentquota.exe` and a saved `--quota-service` transcript for fixtures.
 
 **Files touched**
-- [ ] `bloom-native/src/services/quota.rs`: embedded helper lifecycle, stdout protocol, last-good snapshot cache.
-- [ ] `bloom-native/src/model/quota.rs`: port of `bloom/src/quota/quotaView.ts` logic, arc geometry, reset formatting.
-- [ ] `bloom-native/src/ui/notch/panels/quotas.rs`: 11 marks, usage arcs, hover card, flat rows.
+- [x] `bloom-native/src/services/quota.rs`: embedded helper lifecycle, stdout protocol, last-good snapshot cache.
+- [x] `bloom-native/src/model/quota.rs`: port of `bloom/src/quota/quotaView.ts` logic, arc geometry, reset formatting.
+- [x] `bloom-native/src/ui/notch/panels/quotas.rs`: 11 marks, usage arcs, hover card, flat rows.
 - [ ] `bloom-native/assets/marks/**`: licensed marks and placeholders.
-- [ ] `bloom-native/tests/fixtures/quota/**`: one snapshot per agent plus failed and stale shapes.
-- [ ] `quota/roster_dump_test.go` and `quota/testdata/roster.json`: generated roster parity fixture.
+- [x] `bloom-native/tests/fixtures/quota/**`: one snapshot per agent plus failed and stale shapes.
+- [x] `quota/roster_dump_test.go` and `quota/testdata/roster.json`: generated roster parity fixture.
 
 **One change built**
 - [ ] The quota surface starts the Go helper before `Application::new`, paints the last-good snapshot on frame one, and marks stale or failed agents without crashing the notch.
@@ -1034,12 +1034,12 @@ P2 is the decision PR. It does not port a product surface. It proves or disprove
 - [ ] A failed reader shows a reason for that agent, not a global failure count.
 
 **Unit verification**
-- [ ] `quota_parses_all_11_agent_shapes` over the fixture set.
-- [ ] `quota_ring_uses_busiest_window` and `quota_percent_clamps_to_0_100`.
-- [ ] `quota_stale_snapshot_renders_reason_and_last_verified_time`.
-- [ ] `roster_matches_go` compares IDs and order against `quota/testdata/roster.json`; the Go test regenerates the fixture and CI fails on a stale diff.
-- [ ] `reset_label_uses_12_hour_clock_same_day_and_date_plus_clock_later`.
-- [ ] `agent_cycle_includes_failed_and_waiting_agents`.
+- [x] `quota_parses_all_11_agent_shapes` over the fixture set.
+- [x] `quota_ring_uses_busiest_window` and `quota_percent_clamps_to_0_100`.
+- [x] `quota_stale_snapshot_renders_reason_and_last_verified_time`.
+- [x] `roster_matches_go` compares IDs and order against `quota/testdata/roster.json`; the Go test regenerates the fixture and CI fails on a stale diff.
+- [x] `reset_label_uses_12_hour_clock_same_day_and_date_plus_clock_later`.
+- [x] `agent_cycle_includes_failed_and_waiting_agents`.
 
 **Live verification**
 - [ ] Launch with a seeded snapshot, then start the helper. Pass: frame one shows the cached snapshot, fresh values replace it when the helper responds, and no row flickers to empty.
@@ -1066,12 +1066,12 @@ P2 is the decision PR. It does not port a product surface. It proves or disprove
 - [ ] Saved connector payloads for deterministic tests.
 
 **Files touched**
-- [ ] `bloom-native/src/services/media.rs`: SMTC sessions and playback state.
-- [ ] `bloom-native/src/services/connector.rs`: existing connector protocol, no connector changes.
-- [ ] `bloom-native/src/services/lyrics.rs`: lyric sheet fetch and cache.
-- [ ] `bloom-native/src/platform/audio.rs`: WASAPI loopback and FFT bins.
-- [ ] `bloom-native/src/ui/notch/panels/music.rs`: compact player, stack, queue drawer, synced lyrics, FFT bars.
-- [ ] `bloom-native/tests/fixtures/media/**`.
+- [x] `bloom-native/src/services/media.rs`: SMTC sessions and playback state.
+- [x] `bloom-native/src/services/connector.rs`: existing connector protocol, no connector changes.
+- [x] `bloom-native/src/services/lyrics.rs`: lyric sheet fetch and cache.
+- [x] `bloom-native/src/platform/audio.rs`: WASAPI loopback and FFT bins.
+- [x] `bloom-native/src/ui/notch/panels/music.rs`: compact player, stack, queue drawer, synced lyrics, FFT bars.
+- [x] `bloom-native/tests/fixtures/media/**`.
 
 **One change built**
 - [ ] One media panel that shows the current track, transport, queue, synced lyrics, and a coalesced 60 Hz FFT visualization from one playback model.
@@ -1083,11 +1083,11 @@ P2 is the decision PR. It does not port a product surface. It proves or disprove
 - [ ] No audio glitch, no dropped track, and no stuck play state after the source changes.
 
 **Unit verification**
-- [ ] `connector_sheet_parses_known_and_unknown_fields`.
-- [ ] `queue_order_survives_track_change` and `lyrics_line_selection_clamps_at_both_ends`.
-- [ ] `fft_bins_map_44100_and_48000` and `audio_notify_coalesces_to_one_per_frame` with 240 injected updates.
-- [ ] `player_state_machine_handles_pause_resume_stop_source_change`.
-- [ ] `lyrics_cache_is_keyed_by_track_identity`, never by title alone.
+- [x] `connector_sheet_parses_known_and_unknown_fields`.
+- [x] `queue_order_survives_track_change` and `lyrics_line_selection_clamps_at_both_ends`.
+- [x] `fft_bins_map_44100_and_48000` and `audio_notify_coalesces_to_one_per_frame` with 240 injected updates.
+- [x] `player_state_machine_handles_pause_resume_stop_source_change`.
+- [x] `lyrics_cache_is_keyed_by_track_identity`, never by title alone.
 
 **Live verification**
 - [ ] Play a Spotify track through the connector. Pass: title, artist, artwork, position, and duration match the source within 250 ms, and the queue drawer reflects the real queue.
@@ -1115,11 +1115,11 @@ P2 is the decision PR. It does not port a product surface. It proves or disprove
 - [ ] A file set for drag tests, including a 10 MB file and a folder.
 
 **Files touched**
-- [ ] `bloom-native/src/platform/ole.rs`: `RevokeDragDrop`, Bloom `IDropTarget`, dedicated STA `DoDragDrop`.
-- [ ] `bloom-native/src/platform/{power,sysinfo,brightness}.rs`.
-- [ ] `bloom-native/src/model/{timer,shelf,host}.rs`.
-- [ ] `bloom-native/src/ui/notch/panels/{status,overview,pet}.rs`.
-- [ ] `bloom-native/tests/fixtures/host/**`.
+- [x] `bloom-native/src/platform/ole.rs`: `RevokeDragDrop`, Bloom `IDropTarget`, dedicated STA `DoDragDrop`.
+- [x] `bloom-native/src/platform/{power,sysinfo,brightness}.rs`.
+- [x] `bloom-native/src/model/{timer,shelf,host}.rs`.
+- [x] `bloom-native/src/ui/notch/panels/{status,overview,pet}.rs`.
+- [x] `bloom-native/tests/fixtures/host/**`.
 
 **One change built**
 - [ ] Bloom owns its drop target and drag source, detects the host surface, and paints the timer, shelf, status, and overview surfaces.
@@ -1133,12 +1133,12 @@ P2 is the decision PR. It does not port a product surface. It proves or disprove
 - [ ] Timer, status, and overview panels match 3.11.
 
 **Unit verification**
-- [ ] `host_priority_is_myfinder_then_taskbar_then_standalone`.
-- [ ] `host_anchor_never_leaves_work_area` at four scales and both bars.
-- [ ] `timer_math_survives_suspend_and_clock_change`.
-- [ ] `shelf_drop_order_is_stable_and_duplicates_are_named`.
-- [ ] `ole_target_state_machine_rejects_drop_after_revoke`.
-- [ ] `brightness_maps_0_100_to_each_monitor_range`.
+- [x] `host_priority_is_myfinder_then_taskbar_then_standalone`.
+- [x] `host_anchor_never_leaves_work_area` at four scales and both bars.
+- [x] `timer_math_survives_suspend_and_clock_change`.
+- [x] `shelf_drop_order_is_stable_and_duplicates_are_named`.
+- [x] `ole_target_state_machine_rejects_drop_after_revoke`.
+- [x] `brightness_maps_0_100_to_each_monitor_range`.
 
 **Live verification**
 - [ ] Drag a 10 MB file from Explorer onto the notch. Pass: the shelf shows it once, the notch never becomes foreground, and Explorer remains responsive.
