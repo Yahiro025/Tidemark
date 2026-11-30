@@ -1,0 +1,23 @@
+=== bloom-native cold startup probe (P7) ===
+exe=C:\Users\Bennett\Documents\PROJECT\agent-quota\bloom-native\target\release\bloom-native.exe
+fixture=C:\Users\Bennett\Documents\PROJECT\agent-quota\bloom-native\tests\fixtures\quota\all_11.json
+
+
+Run MainStartMs AppNewMs WindowOpenMs FirstRenderMs DataCompleteMs PrivateWsMb PrivateCommitMb Handles Threads WebView2 AliveAtSample
+--- ----------- -------- ------------ ------------- -------------- ----------- --------------- ------- ------- -------- -------------
+  1        0.01   284.33       342.25        337.54         338.56       28.68           81.82     390      13        0          True
+  2        0.01   288.29       330.88        327.69         328.29       28.85           81.66     391      13        0          True
+  3           0   244.47       321.25        315.35            317        28.7           81.27     391      13        0          True
+  4           0   272.84       355.15        348.55         350.51       28.71           81.43     391      13        0          True
+  5           0   296.94       341.99        338.38          339.1       28.61           81.15     391      13        0          True
+
+
+
+first_render_ms p50=337.54 p95=348.55 (gate p50<=1000 p95<=1300)
+data_complete_ms p50=338.56 p95=350.51 (gate p50<=1000 p95<=1300)
+private_ws_mb max=28.85 (gate <=40)
+private_commit_mb max=81.82 (gate <=120)
+webview2_children max=0 (gate ==0)
+stray_processes=0 (gate ==0)
+
+RESULT: PASS

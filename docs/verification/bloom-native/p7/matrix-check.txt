@@ -1,0 +1,32 @@
+=== P7 hardening tests ===
+powershell.exe :     Finished `test` profile [unoptimized + debuginfo] target(s) in 1.17s
+At line:1 char:72
++ ... ive; $out = & powershell -NoProfile -ExecutionPolicy Bypass -File scr ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (    Finished `t...get(s) in 1.17s:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 
+v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report 
+future-incompatibilities --id 1`
+     Running tests\p7_hardening.rs (target\debug\deps\p7_hardening-9d21735135c43328.exe)
+
+running 4 tests
+test shot_fallback_uses_desktop_crop_when_printwindow_is_black ... ok
+test matrix_covers_four_scales_and_three_modes ... ok
+test soak_parser_rejects_missing_samples ... ok
+test pixel_diff_reports_every_changed_rect ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+
+=== --shot-all capture ===
+hud.png=323x185 non_black=32.05% bytes=4566
+pill-100.png=450x60 non_black=68.55% bytes=2990
+quotas.png=527x839 non_black=61.9% bytes=66411
+settings-general.png=777x639 non_black=97.85% bytes=70926
+
+stray_processes=0
+
+RESULT: PASS

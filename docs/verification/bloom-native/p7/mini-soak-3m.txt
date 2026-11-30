@@ -1,0 +1,15 @@
+=== bloom-native idle soak (P7) ===
+exe=C:\Users\Bennett\Documents\PROJECT\agent-quota\bloom-native\target\release\bloom-native.exe
+fixture=C:\Users\Bennett\Documents\PROJECT\agent-quota\bloom-native\tests\fixtures\quota\all_11.json
+out=C:\Users\Bennett\Documents\PROJECT\agent-quota\docs\verification\bloom-native\p7\mini-soak-3m.jsonl
+duration_minutes_requested=3 interval_s=10 samples=17
+elapsed_s_first=6.9 elapsed_s_last=176.5
+private_ws_mb first=28.67 last=28.59 min=28.59 max=28.69 drift=-0.08
+private_commit_mb first=55.54 last=55.32 max=55.54
+handles first=381 last=374 drift=-7
+threads first=14 last=7
+cpu_pct avg=0.972 max=2.22
+webview2_children max=0
+stray_processes=0
+
+RESULT: PASS (samples written; validate with the P7 soak parser)

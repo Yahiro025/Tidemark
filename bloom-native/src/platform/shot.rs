@@ -66,11 +66,47 @@ pub fn capture_hwnd(hwnd: HWND, path: &Path) -> anyhow::Result<PathBuf> {
     let height = bounds.h.round() as i32;
     anyhow::ensure!(width > 0 && height > 0, "capture: window has no area");
 
-    let image = capture_print_window(hwnd, width, height)
-        .or_else(|| capture_desktop_crop(bounds, width, height))
-        .ok_or_else(|| anyhow::anyhow!("PrintWindow and desktop crop both failed"))?;
+    // P7: the choice between the two captures is a pure function so the
+    // fallback path is covered by `tests/p7_hardening.rs` without a window.
+    let image = select_capture_frame(
+        capture_print_window(hwnd, width, height),
+        || capture_desktop_crop(bounds, width, height),
+        width,
+        height,
+    )
+    .ok_or_else(|| anyhow::anyhow!("PrintWindow and desktop crop both failed"))?;
     image.save(path)?;
     Ok(path.to_path_buf())
+}
+
+/// True when a raw BGRA buffer carries no pixels at all or every byte is zero.
+/// A layered DirectComposition swapchain can hand back exactly this to
+/// `PrintWindow`, which is why it is treated as a failed capture rather than an
+/// opaque black image.
+pub fn is_all_black_bgra(bits: &[u8]) -> bool {
+    bits.is_empty() || bits.iter().all(|byte| *byte == 0)
+}
+
+/// Picks the frame to save: a non-black `PrintWindow` result wins, otherwise
+/// the desktop crop is taken once. The crop closure is never called when
+/// `PrintWindow` produced usable pixels, so a fallback cannot overwrite a good
+/// capture.
+pub fn select_capture_frame(
+    print_window: Option<Vec<u8>>,
+    desktop_crop: impl FnOnce() -> Option<Vec<u8>>,
+    width: i32,
+    height: i32,
+) -> Option<RgbaImage> {
+    if let Some(bits) = print_window {
+        if !is_all_black_bgra(&bits) {
+            return Some(bgra_to_rgba(&bits, width, height));
+        }
+    }
+    let cropped = desktop_crop()?;
+    if is_all_black_bgra(&cropped) {
+        return None;
+    }
+    Some(bgra_to_rgba(&cropped, width, height))
 }
 
 pub fn capture(dir: &Path) -> anyhow::Result<PathBuf> {
@@ -102,24 +138,20 @@ fn window_bounds(hwnd: HWND) -> Rect {
     }
 }
 
-fn capture_print_window(hwnd: HWND, width: i32, height: i32) -> Option<RgbaImage> {
-    let bits = unsafe {
+fn capture_print_window(hwnd: HWND, width: i32, height: i32) -> Option<Vec<u8>> {
+    unsafe {
         render_bits(width, height, |memory, _screen| {
             PrintWindow(hwnd, memory, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool()
         })
-    }?;
-    if bits.iter().all(|byte| *byte == 0) {
-        return None;
     }
-    Some(bgra_to_rgba(&bits, width, height))
 }
 
-fn capture_desktop_crop(bounds: Rect, width: i32, height: i32) -> Option<RgbaImage> {
+fn capture_desktop_crop(bounds: Rect, width: i32, height: i32) -> Option<Vec<u8>> {
     // A negative source origin makes BitBlt return black, so clamp to the
     // primary desktop origin.
     let source_x = bounds.x.max(0.0) as i32;
     let source_y = bounds.y.max(0.0) as i32;
-    let bits = unsafe {
+    unsafe {
         render_bits(width, height, |memory, screen| {
             BitBlt(
                 memory,
@@ -134,11 +166,7 @@ fn capture_desktop_crop(bounds: Rect, width: i32, height: i32) -> Option<RgbaIma
             )
             .is_ok()
         })
-    }?;
-    if bits.iter().all(|byte| *byte == 0) {
-        return None;
     }
-    Some(bgra_to_rgba(&bits, width, height))
 }
 
 /// Renders into a top-down 32-bit DIB and returns the raw BGRA bytes.
