@@ -378,8 +378,50 @@ img {
    showStatusTooltip in App.tsx). Hangs outside the pill, display-only;
    App.tsx places it below or beside the pill. */
 /* The hover quota badge: the pinned agent's ring tile, 32px inside the 36px
-   row so the mark reads at a glance. position: relative so its status
-   tooltip anchors to the button, like .passive-feature does. */
+   row so the mark reads at a glance. The item wrapper anchors its status
+   tooltip and keeps the card inside the pointer/focus boundary. */
+.notch-quota-item {
+	position: relative;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	flex: none;
+}
+
+.notch-quota-badge-anchor {
+	width: 32px;
+	height: 32px;
+}
+
+.notch-quota-item[data-tooltip-side="below"]::after,
+.notch-quota-item[data-tooltip-side="left"]::after,
+.notch-quota-item[data-tooltip-side="right"]::after {
+	position: absolute;
+	z-index: 19;
+	content: "";
+	pointer-events: auto;
+}
+
+.notch-quota-item[data-tooltip-side="below"]::after {
+	top: 100%;
+	left: 0;
+	width: 100%;
+	height: var(--quota-tooltip-offset, 0px);
+}
+
+.notch-quota-item[data-tooltip-side="left"]::after {
+	top: 8px;
+	right: 100%;
+	width: var(--quota-tooltip-offset, 0px);
+	height: 16px;
+}
+
+.notch-quota-item[data-tooltip-side="right"]::after {
+	top: 8px;
+	left: 100%;
+	width: var(--quota-tooltip-offset, 0px);
+	height: 16px;
+}
 .notch-quota-badge {
 	position: relative;
 	display: inline-flex;
@@ -413,7 +455,10 @@ img {
 	gap: 2px;
 }
 
-.notch-quota-strip button {
+.notch-quota-strip .notch-quota-mark,
+.notch-quota-strip .notch-quota-ctl,
+.notch-quota-strip .quota-dot,
+.notch-quota-strip .quota-seg-more {
 	position: relative;
 	z-index: 1;
 	display: inline-flex;
@@ -429,8 +474,11 @@ img {
 	flex-shrink: 0;
 }
 
-.notch-quota-strip button:hover,
-.notch-quota-strip button.active {
+.notch-quota-strip .notch-quota-mark:hover,
+.notch-quota-strip .notch-quota-ctl:hover,
+.notch-quota-strip .notch-quota-ctl.active,
+.notch-quota-strip .quota-dot:hover,
+.notch-quota-strip .quota-seg-more:hover {
 	color: var(--bloom-text, #f4f2f6);
 }
 
@@ -480,6 +528,13 @@ img {
 	color: var(--bloom-text, #f4f2f6);
 }
 
+.notch-quota-badge:focus-visible,
+.notch-quota-strip button:focus-visible {
+	outline: 2px solid var(--bloom-text, #f4f2f6);
+	outline-offset: 2px;
+	border-radius: 8px;
+}
+
 .status-tooltip {
 	position: absolute;
 	z-index: 20;
@@ -502,8 +557,12 @@ img {
 	box-shadow: none;
 	white-space: normal;
 	font-weight: 400;
+	pointer-events: auto;
 }
 
+.status-tooltip.quota-hover > .qh {
+	pointer-events: auto;
+}
 .passive-feature .label {
 	font-size: 11px;
 	font-weight: 500;
@@ -1128,6 +1187,25 @@ img {
 	gap: 24px;
 }
 
+.classic-lyrics-toggle.is-active {
+	background: color-mix(in srgb, var(--bloom-text, white) 8%, transparent);
+}
+
+/* The non-actionable status stays one short line; only a real sheet claims
+   the reserved 52 px viewport. */
+.classic-lyrics-status {
+	height: 18px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	font-size: 11px;
+	line-height: 18px;
+	color: var(--bloom-text-muted, rgba(255, 255, 255, 0.5));
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
 .sleek-btn {
 	background: none;
 	border: none;
@@ -1600,10 +1678,14 @@ img {
 	align-items: center;
 	justify-content: flex-end;
 }
+.cmp-left-controls {
+	justify-content: flex-start;
+}
 .cmp-side-controls .cmp-btn {
 	width: 27px;
 }
-.cmp-queue-toggle.is-active {
+.cmp-queue-toggle.is-active,
+.cmp-lyrics-toggle.is-active {
 	opacity: 1;
 	background: color-mix(in srgb, var(--bloom-text, white) 8%, transparent);
 }

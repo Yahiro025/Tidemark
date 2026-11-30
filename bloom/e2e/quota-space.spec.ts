@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Locator, type Page } from "@playwright/test";
 import path from "node:path";
 import type { QuotaAgent } from "../src/quota/protocol";
 
@@ -8,7 +8,7 @@ const later = (ms: number) => new Date(Date.now() + ms).toISOString();
 const HOUR = 3600_000;
 
 // The reference photo's snapshot: Claude unavailable, Codex 10% on its 5h
-// window, Cursor 71% on Plan, Devin 56% Day + 28% Week on a Pro plan, and
+// window, Open Design 71% on its 5h window, Devin 56% Day + 28% Week on a Pro plan, and
 // Antigravity idle at 0% on three model groups.
 const fixture = (): QuotaAgent[] => [
 	{
@@ -24,7 +24,7 @@ const fixture = (): QuotaAgent[] => [
 		windows: [{ label: "5h", used: 10 }],
 		reset5h: later(3.4 * HOUR)
 	},
-	{ id: "cursor", state: "ok", used: 71 },
+	{ id: "opendesign", state: "ok", used: 71, windows: [{ label: "5h", used: 71 }, { label: "week", used: 23 }] },
 	{
 		id: "devin",
 		state: "ok",
@@ -59,6 +59,55 @@ const emitSnapshot = (page: Page) => emitReadings(page, fixture());
 
 const invokes = (page: Page): Promise<{ cmd: string; args: any }[]> =>
 	page.evaluate(() => (window as any).__invokes);
+
+const tooltipIsClipped = (tooltip: Locator): Promise<boolean> => tooltip.evaluate((element) => {
+	const box = element.getBoundingClientRect();
+	if (box.left < 0 || box.top < 0 || box.right > innerWidth || box.bottom > innerHeight) return true;
+	for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+		const bounds = parent.getBoundingClientRect();
+		const style = getComputedStyle(parent);
+		if ((style.overflowX === "hidden" || style.overflowX === "clip") &&
+			(box.left < bounds.left - 1 || box.right > bounds.right + 1)) return true;
+		if ((style.overflowY === "hidden" || style.overflowY === "clip") &&
+			(box.top < bounds.top - 1 || box.bottom > bounds.bottom + 1)) return true;
+	}
+	return false;
+});
+
+// The redesigned card is a warm light surface: a pale background with a
+// hairline border and a modest radius, not the old dark glow shell.
+const lightSurface = (card: Locator) =>
+	card.evaluate((element) => {
+		const style = getComputedStyle(element);
+		const rgb = /rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(style.backgroundColor);
+		const [r, g, b] = rgb ? rgb.slice(1).map(Number) : [0, 0, 0];
+		return {
+			light: (r + g + b) / 3,
+			warm: r >= b,
+			radius: parseFloat(style.borderTopLeftRadius),
+			border: parseFloat(style.borderTopWidth)
+		};
+	});
+
+const expectLightSurface = async (card: Locator) => {
+	const surface = await lightSurface(card);
+	expect(surface.light).toBeGreaterThan(200);
+	expect(surface.warm).toBe(true);
+	expect(surface.radius).toBeGreaterThanOrEqual(4);
+	expect(surface.radius).toBeLessThanOrEqual(20);
+	// App scaling (1.25x device scale) renders the 1px hairline as 0.8
+	// subpixels, so the check is that the hairline exists, not its pixel width.
+	expect(surface.border).toBeGreaterThan(0);
+};
+
+// The light card has no decorative loop of its own: any animation it runs
+// must be a one-shot entrance or a value tween, never an infinite glow.
+const infiniteAnimations = (card: Locator) =>
+	card.evaluate((element) =>
+		element
+			.getAnimations({ subtree: true })
+			.filter((animation) => animation.effect?.getTiming().iterations === Infinity).length
+	);
 
 const quotaSpace = (page: Page) => page.getByTestId("quota-space");
 
@@ -99,8 +148,8 @@ test("renders the reference layout", async ({ page }, testInfo) => {
 	);
 	await expect(page.getByTestId("quota-cell-codex").locator(".qs-pct")).toHaveText("10%");
 	await expect(page.getByTestId("quota-cell-codex").locator(".qs-basis")).toHaveText("5h");
-	await expect(page.getByTestId("quota-cell-cursor").locator(".qs-pct")).toHaveText("71%");
-	await expect(page.getByTestId("quota-cell-cursor").locator(".qs-basis")).toHaveText("Plan");
+	await expect(page.getByTestId("quota-cell-opendesign").locator(".qs-pct")).toHaveText("71%");
+	await expect(page.getByTestId("quota-cell-opendesign").locator(".qs-basis")).toHaveText("5h");
 	await expect(page.getByTestId("quota-cell-devin").locator(".qs-pct")).toHaveText("56%");
 	await expect(page.getByTestId("quota-cell-devin").locator(".qs-basis")).toHaveText("Day");
 	await expect(page.getByTestId("quota-cell-antigravity").locator(".qs-pct")).toHaveText("0%");
@@ -231,7 +280,7 @@ test("compact moves the marks into the notch row", async ({ page }) => {
 	const strip = page.getByTestId("notch-quota-strip");
 	await expect(strip).toBeVisible();
 	await expect(strip.locator("[data-testid^='notch-quota-mark-']")).toHaveCount(5);
-	await expect(page.getByTestId("notch-quota-mark-cursor")).toHaveClass(/selected/);
+	await expect(page.getByTestId("notch-quota-mark-opendesign")).toHaveClass(/selected/);
 	await expect(page.getByTestId("notch-quota-expand")).toBeVisible();
 	await expect
 		.poll(async () => (await page.locator("div.bloom").boundingBox())!.height)
@@ -256,6 +305,27 @@ test("compact moves the marks into the notch row", async ({ page }) => {
 	await expect(page.getByTestId("quota-space")).toBeVisible();
 });
 
+test("double-clicking a MyFinder quota mark opens that agent's full detail", async ({ page }) => {
+	await page.evaluate(() => {
+		const mock = window as Window & { __emit: (event: string, payload: unknown) => void };
+		mock.__emit("myfinder-changed", {
+			revision: 1, available: true, hidden: false, height: 24,
+			color: [22, 23, 25], menuRight: 100
+		});
+	});
+	await page.getByTestId("quota-compact").click();
+	const strip = page.getByTestId("notch-quota-strip");
+	const codex = strip.getByTestId("notch-quota-mark-codex");
+	await codex.click();
+	await expect(codex).toHaveClass(/selected/);
+	await expect(quotaSpace(page)).toHaveCount(0);
+
+	await strip.getByTestId("notch-quota-mark-antigravity").dblclick();
+	const panel = quotaSpace(page);
+	await expect(panel.getByTestId("quota-cell-antigravity")).toHaveAttribute("aria-pressed", "true");
+	await expect(panel.getByTestId("quota-detail")).toContainText("Antigravity");
+});
+
 test("hovering a strip mark shows that agent's usage", async ({ page }) => {
 	await page.getByTestId("quota-compact").click();
 	const mark = page.getByTestId("notch-quota-mark-devin");
@@ -264,8 +334,20 @@ test("hovering a strip mark shows that agent's usage", async ({ page }) => {
 	await expect(card).toBeVisible();
 	await expect(card).toContainText("Devin");
 	await expect(card).toContainText("Day");
-	await expect(card).toContainText("56%");
-	await expect(card).toContainText("resets in");
+	await expect(card).toContainText("44%");
+	await expect(card).toContainText("72%");
+	const resetRow = card.locator(".qh-row").first();
+	await resetRow.hover();
+	const resetTooltip = resetRow.locator(".qh-reset-tooltip");
+	await expect(resetTooltip).toBeVisible();
+	await expect(resetTooltip).toContainText("Resets");
+	// The exact reset: a clock today; a later day puts its date in front of the clock.
+	await expect(resetTooltip.locator("strong")).toHaveText(/^(?:\d{1,2} [A-Z][a-z]{2} )?\d{1,2}:\d{2}/);
+	await expect(card.locator(".qh-row").nth(1).locator(".qh-reset-tooltip strong")).toHaveText(/^\d{1,2} [A-Z][a-z]{2} \d{1,2}:\d{2}/);
+	expect(await tooltipIsClipped(resetTooltip)).toBe(false);
+	const resetTipBox = (await resetTooltip.boundingBox())!;
+	const cardBox = (await card.boundingBox())!;
+	expect(resetTipBox.y + resetTipBox.height).toBeLessThanOrEqual(cardBox.y + cardBox.height + 1);
 
 	// Leave the mark: the card goes with it.
 	await page.mouse.move(640, 780);
@@ -290,7 +372,7 @@ test("controls never take focus", async ({ page }) => {
 
 /* The helper reports up to seven readers. With all of them present the
    island must grow to fit the ring row — never the other way round. */
-const SEVEN_IDS = ["claude", "kiro", "codex", "cursor", "copilot", "devin", "antigravity"];
+const SEVEN_IDS = ["claude", "kiro", "codex", "opendesign", "copilot", "devin", "antigravity"];
 
 const sevenFixture = (): QuotaAgent[] => [
 	{
@@ -313,7 +395,7 @@ const sevenFixture = (): QuotaAgent[] => [
 		windows: [{ label: "5h", used: 10 }],
 		reset5h: later(3.4 * HOUR)
 	},
-	{ id: "cursor", state: "ok", used: 71 },
+	{ id: "opendesign", state: "ok", used: 71, windows: [{ label: "5h", used: 71 }, { label: "week", used: 23 }] },
 	{
 		id: "copilot",
 		state: "stale",
@@ -517,7 +599,7 @@ const TEN_IDS = [
 	"claude",
 	"kiro",
 	"codex",
-	"cursor",
+	"opendesign",
 	"copilot",
 	"devin",
 	"antigravity",
@@ -700,12 +782,334 @@ test.describe("hover quota badge", () => {
 		const cpuBox = (await widgets.nth(0).boundingBox())!;
 		expect(badgeBox.x + badgeBox.width).toBeLessThanOrEqual(cpuBox.x + 0.5);
 
-		// Cursor is the fixture's highest-used agent at 71%.
-		await expect(badge).toHaveAttribute("aria-label", "Cursor. Show next agent");
-		// Always both concentric tracks, plus the brand mark — and no text.
-		await expect(badge.locator("circle.qs-ring-track")).toHaveCount(2);
-		await expect(badge.locator("svg[aria-label='Cursor']")).toHaveCount(1);
+		// Open Design is the fixture's highest-used agent at 71%.
+		await expect(badge).toHaveAttribute("aria-label", "Open Design. Show next agent");
+		// Always both arc tracks, plus the brand mark — and no text.
+		await expect(badge.locator("path.qs-ring-track")).toHaveCount(2);
+		await expect(badge.locator("svg[aria-label='Open Design']")).toHaveCount(1);
 		await expect(badge).not.toContainText("%");
+	});
+
+	test("shows the Codex credit balance on the light usage card", async ({ page }, testInfo) => {
+		const readings = fixture().map((a) =>
+			a.id === "codex"
+				? {
+						...a,
+						used: 100,
+						windows: [],
+						details: [
+							{ label: "5h", value: "0% used", resetAt: later(25 * 60_000) },
+							{ label: "Week", value: "100% used", resetAt: later(3 * 24 * HOUR + 8 * HOUR) },
+							{ label: "Credits", value: "1862.7016517500" }
+						]
+					}
+				: a
+		);
+		await emitReadings(page, readings);
+		await hoverCollapsed(page);
+		const badge = page.getByTestId("notch-hover-quota");
+		await expect(badge).toHaveAttribute("aria-label", "Codex. Show next agent");
+		await badge.hover();
+
+		const card = page.getByTestId("quota-hover-card");
+		await expect(card).toBeVisible();
+		await expect(card.locator(".qh-title")).toHaveText("Usage");
+		await expect(card.locator(".qh-heading")).toContainText("Codex");
+		await expectLightSurface(card);
+		const rows = card.locator(".qh-row");
+		await expect(rows).toHaveCount(2);
+		await expect(rows.first().locator(".qh-label")).toHaveText("5-hour");
+		await expect(rows.first().locator(".qh-val")).toHaveText("100% left");
+		await expect(rows.nth(1).locator(".qh-label")).toHaveText("Weekly");
+		const rounded = await page.evaluate(() => (1862.7).toLocaleString(undefined, { useGrouping: false }));
+		const credits = card.locator(".qh-credits");
+		await expect(credits).toHaveText(`Credits remaining: ${rounded}`);
+		expect((await credits.boundingBox())!.y).toBeLessThan((await rows.first().boundingBox())!.y);
+		expect(await card.getByText("Credits remaining", { exact: false }).count()).toBe(1);
+		// The old dark shell's legend, info toggle, edge glow and wrapper are gone.
+		await expect(
+			card.locator(
+				".qh-legend, .qh-info, .qh-edge-light, .qh-edge-ring, .qh-content, .qh-subtitle, .qh-used, .qh-reading"
+			)
+		).toHaveCount(0);
+		expect(await infiniteAnimations(card)).toBe(0);
+		await card.screenshot({ path: testInfo.outputPath("credits-light.png") });
+	});
+
+	test("shows the reference light usage card for Claude", async ({ page }, testInfo) => {
+		await emitReadings(page, [{
+			id: "claude",
+			state: "ok",
+			used: 100,
+			details: [
+				{ label: "5h", value: "100% used", resetAt: later(2 * HOUR + 9 * 60_000) },
+				{ label: "Week", value: "22% used", resetAt: later(5 * 24 * HOUR + 13 * HOUR) }
+			]
+		}]);
+		await hoverCollapsed(page);
+		const badge = page.getByTestId("notch-hover-quota");
+		await expect(badge).toHaveAttribute("aria-label", "Claude. Show next agent");
+		await badge.hover();
+
+		const card = page.getByTestId("quota-hover-card");
+		await expect(card).toBeVisible();
+		await expect(card.locator(".qh-title")).toHaveText("Usage");
+		// The title's icon is decorative; the reset lane carries text only.
+		await expect(card.locator(".qh-title svg")).toHaveAttribute("aria-hidden", "true");
+		await expect(card.locator(".qh-provider")).toHaveText("Claude");
+		await expectLightSurface(card);
+		const rows = card.locator(".qh-row");
+		await expect(rows.locator(".qh-label")).toHaveText(["5-hour", "Weekly"]);
+		await expect(rows.locator(".qh-val")).toHaveText(["0% left", "78% left"]);
+		// The unit is a separate flex item whose leading space trims away, so a
+		// zero gap would weld "0%" to "left" with no pixel between them.
+		const valueGaps = await rows.locator(".qh-val").evaluateAll((values) =>
+			values.map((value) => {
+				const small = value.querySelector("small")!;
+				const number = value.querySelector(":scope > span")!;
+				return small.getBoundingClientRect().left - number.getBoundingClientRect().right;
+			})
+		);
+		expect(valueGaps).toHaveLength(2);
+		for (const gap of valueGaps) expect(gap).toBeGreaterThan(0);
+		await expect(rows.locator(".qh-reset-chip > span:first-child")).toHaveText(["2h 9m", "5d 13h"]);
+		await expect(card.locator(".qh-reset-chip svg")).toHaveCount(0);
+		// The row label keeps the exact reading; the visible lane stays rounded.
+		await expect(rows.nth(0)).toHaveAttribute("aria-label", "5-hour: 0% left, 100% used");
+		await expect(rows.nth(1)).toHaveAttribute("aria-label", "Weekly: 78% left, 22% used");
+		await card.screenshot({ path: testInfo.outputPath("reference-light-hover.png") });
+	});
+
+	test("keeps one light surface while the badge cycles agents", async ({ page }, testInfo) => {
+		await emitReadings(page, [
+			{ id: "codex", state: "ok", used: 100, details: [{ label: "5h", value: "0% used", resetAt: later(HOUR) }] },
+			{ id: "claude", state: "ok", used: 62, details: [{ label: "5h", value: "62% used", resetAt: later(HOUR) }] }
+		]);
+		await hoverCollapsed(page);
+		const badge = page.getByTestId("notch-hover-quota");
+		await expect(badge).toHaveAttribute("aria-label", "Codex. Show next agent");
+		await badge.hover();
+		const card = page.getByTestId("quota-hover-card");
+		await expect(card).toHaveAttribute("aria-label", "Codex usage limits");
+		await expect(card.locator(".qh-layout")).toHaveCount(1);
+		await expect(card.locator(".qh-title")).toHaveText("Usage");
+		await expect(card.locator(".qh-provider")).toHaveText("Codex");
+		await expectLightSurface(card);
+		await card.screenshot({ path: testInfo.outputPath("codex-light.png") });
+
+		await badge.click();
+		await expect(card).toHaveAttribute("aria-label", "Claude usage limits");
+		await expect(card.locator(".qh-layout")).toHaveCount(1);
+		await expect(card.locator(".qh-title")).toHaveText("Usage");
+		await expect(card.locator(".qh-provider")).toHaveText("Claude");
+		await expectLightSurface(card);
+		await card.screenshot({ path: testInfo.outputPath("claude-light.png") });
+	});
+
+	test("does not reveal the selected agent in privacy mode", async ({ page }) => {
+		await page.evaluate(() => (window as any).__emit("settings-changed", {
+			key: "bloom-presentation-enabled", value: true
+		}));
+		const privacy = page.getByTestId("quota-privacy-toggle");
+		await expect(privacy).toBeVisible();
+		await privacy.click();
+		await expect(privacy).toHaveAttribute("aria-pressed", "true");
+		await emitReadings(page, [
+			{ id: "codex", state: "ok", used: 100, details: [{ label: "5h", value: "0% used", resetAt: later(HOUR) }] },
+			{ id: "claude", state: "ok", used: 62, details: [{ label: "5h", value: "62% used", resetAt: later(HOUR) }] }
+		]);
+		await hoverCollapsed(page);
+		const badge = page.getByTestId("notch-hover-quota");
+		await badge.hover();
+		const card = page.getByTestId("quota-hover-card");
+		await expect(card).toHaveAttribute("aria-label", "Protected agent");
+		await expect(card.locator(".qh-provider").first()).toHaveText("Protected agent");
+		// Neither the mark nor the heading names the hidden agent.
+		await expect(card.locator(".qh-mark[data-agent]")).toHaveCount(0);
+		await expect(card).not.toContainText("Codex");
+		await expect(card).not.toContainText("Claude");
+		const firstId = await card.getAttribute("id");
+		await badge.click();
+		await expect(card).not.toHaveAttribute("id", firstId!);
+		await expect(card).toHaveAttribute("aria-label", "Protected agent");
+		await expect(card.locator(".qh-provider").first()).toHaveText("Protected agent");
+	});
+
+	test("plays no perpetual decoration on hover or keyboard focus", async ({ page }) => {
+		await emitReadings(page, [
+			{ id: "codex", state: "ok", used: 30, details: [{ label: "5h", value: "30% used", resetAt: later(HOUR) }] }
+		]);
+		await hoverCollapsed(page);
+		const badge = page.getByTestId("notch-hover-quota");
+		await badge.hover();
+		const card = page.getByTestId("quota-hover-card");
+		await expect(card).toBeVisible();
+		// Settle the one-shot entrance before counting loops.
+		await page.waitForTimeout(800);
+		expect(await infiniteAnimations(card)).toBe(0);
+		await page.mouse.move(0, 500);
+		await expect(card).toHaveCount(0, { timeout: 4000 });
+		await page.keyboard.press("Tab");
+		await badge.focus();
+		await expect(card).toBeVisible();
+		expect(await infiniteAnimations(card)).toBe(0);
+	});
+
+	test("keeps quota updates continuous and synchronizes text, fill, and pace", async ({ page }) => {
+		const resetAt = later(2.5 * HOUR);
+		const reading = (used: number, reset = resetAt): QuotaAgent => ({
+			id: "codex", state: "ok", used,
+			details: [
+				{ label: "5h", value: `${used}% used`, resetAt: reset },
+				{ label: "Week", value: "20% used", resetAt: later(3 * 24 * HOUR) },
+				{ label: "Credits", value: "1862.7" }
+			]
+		});
+		await emitReadings(page, [reading(30)]);
+		await hoverCollapsed(page);
+		await page.getByTestId("notch-hover-quota").hover();
+		const card = page.getByTestId("quota-hover-card");
+		const row = card.locator(".qh-row").first();
+		await expect(row.locator(".qh-val")).toHaveText("70% left");
+		const marker = row.locator(".qh-pace-marker");
+		const markerBefore = (await marker.boundingBox())!;
+		const timerBefore = (await row.locator(".qh-reset-chip").boundingBox())!;
+		const samples = await card.evaluate((element, readings) => {
+			const { promise, resolve } = Promise.withResolvers<{ time: number; fill: number; text: number }[]>();
+			const row = element.querySelector(".qh-row")!;
+			const fill = row.querySelector(".qh-meter-fill")!;
+			const meter = row.querySelector(".qh-meter")!;
+			const text = row.querySelector(".qh-val > span")!;
+			const frames: { time: number; fill: number; text: number }[] = [];
+			const start = performance.now();
+			let changed = false;
+			(window as any).__emit("quota-snapshot", [readings[0]]);
+			const frame = (time: number) => {
+				const elapsed = time - start;
+				frames.push({
+					time: elapsed,
+					fill: 100 * fill.getBoundingClientRect().width / meter.getBoundingClientRect().width,
+					text: Number.parseFloat(text.textContent ?? "")
+				});
+				if (!changed && elapsed >= 100) {
+					changed = true;
+					(window as any).__emit("quota-snapshot", [readings[1]]);
+				}
+				if (elapsed >= 750) resolve(frames);
+				else requestAnimationFrame(frame);
+			};
+			requestAnimationFrame(frame);
+			return promise;
+		}, [reading(70), reading(50)]);
+		const beforeInterrupt = samples.filter((sample) => sample.time < 100).at(-1)!;
+		const afterInterrupt = samples.find((sample) => sample.time >= 100)!;
+		expect(beforeInterrupt.fill).toBeGreaterThan(30);
+		expect(beforeInterrupt.fill).toBeLessThan(70);
+		expect(Math.abs(afterInterrupt.fill - beforeInterrupt.fill)).toBeLessThan(12);
+		expect(samples.every((sample) => Math.abs(sample.fill - sample.text) < 2)).toBe(true);
+		expect(samples.at(-1)!.fill).toBeCloseTo(50, 0);
+		await expect(row.locator(".qh-val")).toHaveText("50% left");
+		expect(Math.abs((await marker.boundingBox())!.x - markerBefore.x)).toBeLessThan(1);
+		const timerAfter = (await row.locator(".qh-reset-chip").boundingBox())!;
+		expect(timerAfter.x + timerAfter.width).toBeCloseTo(timerBefore.x + timerBefore.width, 0);
+		expect(timerAfter.width).toBeCloseTo(timerBefore.width, 0);
+		expect(await row.locator(".qh-reset-chip").evaluate((el) => el.getAnimations().length)).toBe(0);
+
+		await emitReadings(page, [reading(50, later(3.5 * HOUR))]);
+		await page.waitForTimeout(80);
+		const markerDuring = (await marker.boundingBox())!;
+		await page.waitForTimeout(500);
+		const markerAfter = (await marker.boundingBox())!;
+		expect(markerDuring.x).toBeGreaterThan(markerBefore.x);
+		expect(markerDuring.x).toBeLessThan(markerAfter.x);
+
+		const meterBefore = (await row.locator(".qh-meter").boundingBox())!;
+		const rowBefore = (await row.boundingBox())!;
+		const timer = row.locator(".qh-reset-chip");
+		await emitReadings(page, [reading(50, later(2 * HOUR))]);
+		await expect(timer).toContainText("2h");
+		await emitReadings(page, [reading(50, later(2 * HOUR - 60_000))]);
+		await expect(timer).toContainText("1h 59m");
+		const meterAfter = (await row.locator(".qh-meter").boundingBox())!;
+		const rowAfter = (await row.boundingBox())!;
+		expect(meterAfter).toEqual(meterBefore);
+		expect(rowAfter).toEqual(rowBefore);
+		expect(await timer.evaluate((el) => el.getAnimations().length)).toBe(0);
+	});
+
+	test("shows separate reported plan and add-on balances", async ({ page }, testInfo) => {
+		await emitReadings(page, [{
+			id: "qoder", state: "ok", used: 72,
+			details: [
+				{ label: "Plan credits", value: "72% used · 215 / 300 credits" },
+				{ label: "Add-on credits", value: "4% used · 12 / 300 credits" },
+				{ label: "Plan credits remaining", value: "85" },
+				{ label: "Add-on credits remaining", value: "288" }
+			]
+		}]);
+		await hoverCollapsed(page);
+		const badge = page.getByTestId("notch-hover-quota");
+		await expect(badge).toHaveAttribute("aria-label", "Qoder. Show next agent");
+		await badge.hover();
+		const card = page.getByTestId("quota-hover-card");
+		await expect(card).toContainText("Plan credits remaining: 85");
+		await expect(card).toContainText("Add-on credits remaining: 288");
+		await card.screenshot({ path: testInfo.outputPath("credit-balances.png") });
+	});
+
+	test("groups Antigravity windows under model families", async ({ page }) => {
+		const agents = sevenFixture();
+		agents[6] = {
+			id: "antigravity",
+			state: "ok",
+			used: 100,
+			groups: [
+				{ name: "Gemini Models", windows: [{ label: "week", used: 46 }] },
+				{ name: "Claude and GPT models", windows: [{ label: "week", used: 100 }] },
+				{ name: "Gemini 4 Argon", windows: [{ label: "week", used: 29 }] }
+			],
+			details: [
+				{ label: "Gemini Models / Week", value: "46% used", resetAt: later(5 * 24 * HOUR) },
+				{ label: "Gemini Models / 5h", value: "0% used", resetAt: later(2.5 * HOUR) },
+				{
+					label: "Claude and GPT models / Week",
+					value: "100% used",
+					resetAt: later(2 * 24 * HOUR)
+				},
+				{ label: "Claude and GPT models / 5h", value: "0% used", resetAt: later(2.7 * HOUR) },
+				{ label: "Gemini 4 Argon / Week", value: "29% used", resetAt: later(5.8 * 24 * HOUR) }
+			]
+		};
+		await emitReadings(page, agents);
+		await hoverCollapsed(page);
+		const badge = page.getByTestId("notch-hover-quota");
+		await expect(badge).toHaveAttribute("aria-label", "Antigravity. Show next agent");
+		await badge.hover();
+
+		const card = page.getByTestId("quota-hover-card");
+		await expect(card).toBeVisible();
+		await expect(card.locator(".qh-group")).toHaveCount(3);
+		await expect(card.locator(".qh-group-name")).toHaveText([
+			"Gemini Models",
+			"Claude and GPT models",
+			"Gemini 4 Argon"
+		]);
+		const groupBoxes = await card.locator(".qh-group").evaluateAll((groups) =>
+			groups.map((group) => {
+				const box = group.getBoundingClientRect();
+				return { left: box.left, top: box.top, width: box.width };
+			})
+		);
+		expect(groupBoxes[0].top).toBeCloseTo(groupBoxes[1].top, 0);
+		expect(groupBoxes[0].left + groupBoxes[0].width).toBeLessThan(groupBoxes[1].left);
+		await expect(card.locator(".qh-label")).toHaveText([
+			"Weekly",
+			"5-hour",
+			"Weekly",
+			"5-hour",
+			"Weekly"
+		]);
+		await expect(card).not.toContainText("Gemini Models / Week");
 	});
 
 	test("shows every full model name in the hover card", async ({ page }) => {
@@ -717,7 +1121,8 @@ test.describe("hover quota badge", () => {
 
 		const card = page.getByTestId("quota-hover-card");
 		await expect(card).toBeVisible();
-		await expect(card.locator(".qh-place")).toHaveText("7 of 7");
+		await expect(card).toHaveCSS("font-family", /Inter/);
+		await expectLightSurface(card);
 
 		// Every reader-supplied model name is rendered in full, not clipped
 		// with an ellipsis in a narrow first grid track.
@@ -735,18 +1140,19 @@ test.describe("hover quota badge", () => {
 			expect(metrics.textOverflow).not.toBe("ellipsis");
 		}
 
-		// The label owns the first line; bar, percent and reset sit below it
-		// without ever covering the name.
+		// Each row reads label, then meter, then value, then the reset column,
+		// left to right with no overlap.
 		const rows = card.locator(".qh-row");
 		await expect(rows).toHaveCount(HOVER_MODELS.length);
 		for (let i = 0; i < HOVER_MODELS.length; i++) {
 			const row = rows.nth(i);
 			const label = (await row.locator(".qh-label").boundingBox())!;
-			const usage = (await row.locator(".qh-usage").boundingBox())!;
-			const reset = (await row.locator(".qh-reset").boundingBox())!;
-			expect(label.y + label.height).toBeLessThanOrEqual(usage.y + 0.5);
-			expect(label.y + label.height).toBeLessThanOrEqual(reset.y + 0.5);
-			expect(usage.x + usage.width).toBeLessThanOrEqual(reset.x + 0.5);
+			const meter = (await row.locator(".qh-meter-wrap").boundingBox())!;
+			const value = (await row.locator(".qh-val").boundingBox())!;
+			const chips = (await row.locator(".qh-meter-chips").boundingBox())!;
+			expect(label.x + label.width).toBeLessThanOrEqual(meter.x + 0.5);
+			expect(meter.x + meter.width).toBeLessThanOrEqual(value.x + 0.5);
+			expect(value.x + value.width).toBeLessThanOrEqual(chips.x + 2);
 		}
 
 		// The wider content grows downward, never sideways out of the display.
@@ -1073,4 +1479,575 @@ test.describe("motion polish verification", () => {
 			return radius >= 17.5 && radius <= 18.5;
 		}, { timeout: 2000 }).toBe(true);
 	});
+});
+
+test.describe("compact pinned strip tools", () => {
+	for (const integrated of [false, true]) {
+	test(`pinned compact strip opens Camera (${integrated ? "MyFinder" : "standalone"})`, async ({
+		page
+	}) => {
+		await page.evaluate(() => {
+			localStorage.setItem("bloom-quota-pinned", "true");
+			localStorage.setItem("bloom-quota-compact", "true");
+		});
+		await page.reload();
+		await page.waitForTimeout(900);
+		await page.evaluate(() => (window as any).__emit("settings-changed", {
+			key: "bloom-camera-enabled", value: "true"
+		}));
+		await emitSnapshot(page);
+		if (integrated) {
+			await page.evaluate(() => (window as any).__emit("myfinder-changed", {
+				revision: 1, available: true, hidden: false, height: 24,
+				color: [22, 23, 25], menuRight: 100
+			}));
+		}
+
+		const strip = page.getByTestId("notch-quota-strip");
+		await expect(strip).toBeVisible();
+		const toolsBtn = page.getByTestId("notch-quota-tools");
+		await expect(toolsBtn).toBeVisible();
+		if (integrated) {
+			await expect(toolsBtn.locator("..")).toHaveCSS("max-width", "74px");
+			await page.getByTestId("notch-quota-pin").click();
+			await expect(page.getByTestId("notch-quota-pin")).toHaveAttribute("aria-pressed", "false");
+			await page.getByTestId("notch-quota-pin").click();
+		}
+
+		// Agent marks still cycle selection without stealing focus.
+		const active = () =>
+			page.evaluate(() => `${document.activeElement?.tagName}.${document.activeElement?.className}`);
+		const focusBefore = await active();
+		await page.getByTestId("notch-quota-mark-codex").click();
+		await expect(page.getByTestId("notch-quota-mark-codex")).toHaveClass(/selected/);
+		expect(await active()).toBe(focusBefore);
+
+		// Clicking Tools expands from compact strip into the actual FlatToolMenu and Camera panel.
+		await toolsBtn.click();
+		expect(await active()).toBe(focusBefore);
+		await expect(quotaSpace(page)).toBeVisible();
+		const menu = page.getByTestId("flat-tools-menu");
+		await expect(menu).toBeVisible();
+		await menu.getByRole("button", { name: /Camera Check/i }).click();
+		await expect(page.getByTestId("feature-camera-check-C")).toBeVisible();
+	});
+	}
+
+	test("pinned compact strip hides Tools when all features are off", async ({ page }) => {
+		await page.evaluate(() => {
+			localStorage.setItem("bloom-quota-pinned", "true");
+			localStorage.setItem("bloom-quota-compact", "true");
+			localStorage.setItem("bloom-camera-enabled", "false");
+		});
+		await page.reload();
+		await page.waitForTimeout(900);
+		await emitSnapshot(page);
+
+		await expect(page.getByTestId("notch-quota-strip")).toBeVisible();
+		await expect(page.getByTestId("notch-quota-tools")).toHaveCount(0);
+		await expect(page.getByTestId("notch-quota-expand")).toBeVisible();
+	});
+});
+
+test.describe("MyFinder quota hover card", () => {
+	test("pinned compact MyFinder hover card at 1.25x scale sends integer window regions covering full card", async ({
+		browser
+	}, testInfo) => {
+		const context = await browser.newContext({
+			viewport: { width: 1280, height: 800 },
+			deviceScaleFactor: 1.25
+		});
+		const page = await context.newPage();
+		await page.addInitScript({ path: MOCK });
+		await page.goto("/");
+		await expect(page.locator("div.bloom")).toBeVisible();
+		await page.waitForTimeout(900);
+
+		await page.evaluate(() => {
+			localStorage.setItem("bloom-quota-pinned", "true");
+			localStorage.setItem("bloom-quota-compact", "true");
+			localStorage.setItem("bloom-scale", "1.25");
+		});
+		await page.reload();
+		await page.waitForTimeout(900);
+
+		await emitReadings(page, [
+			{
+				id: "codex",
+				state: "ok",
+				used: 0,
+				windows: [
+					{ label: "5h", used: 0 },
+					{ label: "week", used: 100 }
+				],
+				reset5h: later(2 * 60_000),
+				details: [
+					{ label: "5h", value: "0% used", resetAt: later(2 * 60_000) },
+					{ label: "Week", value: "100% used", resetAt: later(1.7 * 24 * HOUR) },
+					{ label: "Credits", value: "2927" },
+					{ label: "Banked resets", value: "3 available" }
+				],
+				resetCredits: { status: "available", grants: [{ kind: "unknown", count: 3 }] }
+			},
+			{ id: "claude", state: "ok", used: 81, reset5h: later(8 * HOUR) },
+			{ id: "opendesign", state: "ok", used: 0 }
+		]);
+		await page.evaluate(() =>
+			(window as any).__emit("myfinder-changed", {
+				revision: 1,
+				available: true,
+				hidden: false,
+				height: 24,
+				color: [22, 23, 25],
+				menuRight: 100
+			})
+		);
+
+		const codexMark = page.getByTestId("notch-quota-mark-codex");
+		await expect(codexMark).toBeVisible();
+		await codexMark.hover();
+
+		const card = page.getByTestId("quota-hover-card");
+		await expect(card).toBeVisible({ timeout: 2000 });
+		// Wait beyond the previous mode's 700ms hold timer to catch stale overwrites.
+		await page.waitForTimeout(1000);
+
+		await expect(card).toHaveAttribute("aria-label", "Codex usage limits");
+		await expect(card.locator(".qh-title")).toHaveText("Usage");
+		await expect(card.locator(".qh-label").nth(0)).toHaveText("5-hour");
+		await expect(card.locator(".qh-val").nth(0)).toHaveText("100% left");
+		await expect(card.locator(".qh-label").nth(1)).toHaveText("Weekly");
+		await expect(card.locator(".qh-val").nth(1)).toHaveText("0% left");
+		await expect(card.getByRole("button", { name: /banked reset 3/i })).toBeVisible();
+		await expect(card.locator(".qh-reset-chip")).toHaveCount(2);
+		const markBox = (await card.locator(".qh-mark").boundingBox())!;
+		const row = card.locator(".qh-row").first();
+		const labelBox = (await row.locator(".qh-label").boundingBox())!;
+		const meterBox = (await row.locator(".qh-meter-wrap").boundingBox())!;
+		const chipsBox = (await row.locator(".qh-meter-chips").boundingBox())!;
+		const resetBox = (await row.locator(".qh-reset-chip").boundingBox())!;
+		const valueBox = (await row.locator(".qh-val").boundingBox())!;
+		expect(markBox.width).toBeGreaterThanOrEqual(18);
+		// Left to right: label, meter, value, then the reset column.
+		expect(labelBox.x + labelBox.width).toBeLessThanOrEqual(meterBox.x + 0.5);
+		expect(meterBox.x + meterBox.width).toBeLessThanOrEqual(valueBox.x + 0.5);
+		expect(valueBox.x + valueBox.width).toBeLessThanOrEqual(chipsBox.x + 2);
+		expect(resetBox.x).toBeGreaterThanOrEqual(chipsBox.x - 0.5);
+		const secondMeter = (await card.locator(".qh-row").nth(1).locator(".qh-meter-wrap").boundingBox())!;
+		expect(Math.abs(meterBox.x - secondMeter.x)).toBeLessThan(1);
+		const firstPace = row.locator(".qh-pace-marker");
+		await firstPace.hover();
+		const paceTooltip = firstPace.locator(".qh-pace-tooltip");
+		await expect(paceTooltip).toBeVisible();
+		expect(await tooltipIsClipped(paceTooltip)).toBe(false);
+		await expect(card).toContainText("Credits remaining");
+		await expect(card).toContainText("2927");
+		const geometry = await row.evaluate((element) => {
+			const meter = getComputedStyle(element.querySelector(".qh-meter")!);
+			const label = getComputedStyle(element.querySelector(".qh-label")!);
+			const reset = getComputedStyle(element.querySelector(".qh-reset-chip")!);
+			return {
+				meterHeight: parseFloat(meter.height),
+				meterRadius: parseFloat(meter.borderTopLeftRadius),
+				labelSize: parseFloat(label.fontSize),
+				resetSize: parseFloat(reset.fontSize)
+			};
+		});
+		// A hairline track with a pill end, and a quiet reset lane under the label.
+		expect(geometry.meterHeight).toBeLessThanOrEqual(6);
+		expect(geometry.meterRadius).toBeGreaterThanOrEqual(geometry.meterHeight / 2);
+		expect(geometry.resetSize).toBeLessThanOrEqual(geometry.labelSize);
+		await expectLightSurface(card);
+		// A flat paper fill, not the old dark gradient shell.
+		await expect(card).toHaveCSS("background-image", "none");
+
+		const qhBox = (await card.boundingBox())!;
+		const lastRegion = (await invokes(page))
+			.filter((i) => i.cmd === "set_window_region")
+			.at(-1)?.args?.rects as { x: number; y: number; width: number; height: number }[];
+		const tipBox = (await paceTooltip.boundingBox())!;
+		expect(lastRegion.some((r) =>
+			r.x <= tipBox.x && r.y <= tipBox.y &&
+			r.x + r.width >= tipBox.x + tipBox.width &&
+			r.y + r.height >= tipBox.y + tipBox.height
+		), JSON.stringify({ tipBox, lastRegion })).toBe(true);
+		expect(lastRegion.length).toBeGreaterThan(0);
+		for (const r of lastRegion) {
+			expect(Number.isInteger(r.x)).toBe(true);
+			expect(Number.isInteger(r.y)).toBe(true);
+			expect(Number.isInteger(r.width)).toBe(true);
+			expect(Number.isInteger(r.height)).toBe(true);
+		}
+		expect(
+			lastRegion.some(
+				(r) =>
+					r.x <= qhBox.x &&
+					r.x + r.width >= qhBox.x + qhBox.width &&
+					r.y <= qhBox.y + 8 &&
+					r.y + r.height >= qhBox.y + qhBox.height
+			)
+		).toBe(true);
+		// MyFinder constrains the native window above the hanging card. The
+		// card's own subtle border must remain in the region, not just its body.
+		for (const point of [
+			{ x: qhBox.x + 20, y: qhBox.y - 3 },
+			{ x: qhBox.x + qhBox.width - 20, y: qhBox.y - 3 },
+			{ x: qhBox.x - 3, y: qhBox.y + qhBox.height / 2 },
+			{ x: qhBox.x + qhBox.width + 3, y: qhBox.y + qhBox.height / 2 },
+			{ x: qhBox.x + qhBox.width / 2, y: qhBox.y + qhBox.height + 3 }
+		]) {
+			expect(lastRegion.some((r) =>
+				r.x <= point.x && r.y <= point.y &&
+				r.x + r.width >= point.x && r.y + r.height >= point.y
+			), JSON.stringify({ point, qhBox, lastRegion })).toBe(true);
+		}
+		expect(qhBox.height).toBeLessThanOrEqual(210);
+		await card.screenshot({ path: testInfo.outputPath("codex-hover.png") });
+		await emitReadings(page, [{
+			id: "codex",
+			state: "ok",
+			used: 0,
+			details: [{ label: "Banked resets", value: "0 available" }],
+			resetCredits: { status: "available", grants: [] }
+		}]);
+		await expect(card.getByRole("button", { name: /banked reset/i })).toHaveCount(0);
+		await emitReadings(page, [{
+			id: "codex",
+			state: "stale",
+			used: 0,
+			err: "Offline",
+			details: [{ label: "Banked resets", value: "0 available" }]
+		}]);
+		await expect(codexMark).toHaveAttribute("data-state", "stale");
+		await page.mouse.move(0, 500);
+		await codexMark.hover();
+		await expect(card).toContainText("Offline");
+		await expect(card.getByRole("button", { name: /banked reset/i })).toHaveCount(0);
+		await emitReadings(page, [{ id: "codex", state: "failed", err: "Offline" }]);
+		await expect(codexMark).toHaveAttribute("data-state", "failed");
+		await page.mouse.move(0, 500);
+		await codexMark.hover();
+		await expect(card).toContainText("Offline");
+		await emitReadings(page, [{ id: "codex", state: "waiting" }]);
+		await expect(codexMark).toHaveAttribute("data-state", "waiting");
+		await page.mouse.move(0, 500);
+		await codexMark.hover();
+		await expect(card).toContainText("Checking");
+
+		await context.close();
+	});
+
+	test("shows reported Fable and opens reset details without redeeming", async ({ browser }, testInfo) => {
+		const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+		const page = await context.newPage();
+		await page.addInitScript({ path: MOCK });
+		await page.goto("/");
+		await page.evaluate(() => {
+			localStorage.setItem("bloom-quota-pinned", "true");
+			localStorage.setItem("bloom-quota-compact", "true");
+		});
+		await page.reload();
+		await expect(page.locator("div.bloom")).toBeVisible();
+		await page.waitForTimeout(900);
+		await emitReadings(page, [{
+			id: "claude",
+			state: "ok",
+			used: 43,
+			details: [
+				{ label: "5h", value: "0% used", resetAt: later(4.9 * HOUR) },
+				{ label: "Week", value: "43% used", resetAt: later(3 * 24 * HOUR) },
+				{ label: "Weekly · Fable", value: "42% used", resetAt: later(3 * 24 * HOUR) }
+			],
+			resetCredits: {
+				status: "available",
+				grants: [
+					{ kind: "weekly", count: 1, expiresAt: later(30 * 24 * HOUR) },
+					{ kind: "fable", count: 1, expiresAt: later(120 * 24 * HOUR) },
+					{ kind: "full", count: 1, expiresAt: later(30 * 24 * HOUR) }
+				]
+			}
+		}]);
+		await page.evaluate(() =>
+			(window as any).__emit("myfinder-changed", {
+				revision: 1, available: true, hidden: false, height: 24,
+				color: [22, 23, 25], menuRight: 100
+			})
+		);
+		await page.getByTestId("notch-quota-mark-claude").hover();
+		const card = page.getByTestId("quota-hover-card");
+		await expect(card).toBeVisible();
+		await expect(card.getByText(/weekly.*fable/i)).toBeVisible();
+		const fableReset = card.getByRole("button", { name: /fable reset 1/i });
+		await expect(fableReset).toBeVisible();
+		await fableReset.hover();
+		const fableTooltip = fableReset.getByRole("tooltip");
+		await expect(fableTooltip).toContainText(/expires/i);
+		expect(await tooltipIsClipped(fableTooltip)).toBe(false);
+		expect((await fableTooltip.boundingBox())!.y + (await fableTooltip.boundingBox())!.height)
+			.toBeLessThanOrEqual((await card.boundingBox())!.y + (await card.boundingBox())!.height);
+		const fullReset = card.getByRole("button", { name: /full reset 1/i });
+		await expect(card.locator(".qh-grants").getByRole("button", { name: /full reset 1/i })).toBeVisible();
+		await fullReset.hover();
+		await expect(fullReset.getByRole("tooltip")).toContainText(/expires/i);
+		const cardBox = (await card.boundingBox())!;
+		const firstRowBox = (await card.locator(".qh-row").first().boundingBox())!;
+		expect(firstRowBox.x - cardBox.x).toBeLessThanOrEqual(16);
+		expect(firstRowBox.width).toBeGreaterThan(cardBox.width - 40);
+		const sessionPace = card.getByRole("button", { name: /pace/i }).first();
+		await sessionPace.hover();
+		const sessionTooltip = sessionPace.locator(".qh-pace-tooltip");
+		await expect(sessionTooltip).toBeVisible();
+		expect(await tooltipIsClipped(sessionTooltip)).toBe(false);
+		const sessionTipBox = (await sessionTooltip.boundingBox())!;
+		const tooltipRegion = (await invokes(page))
+			.filter((i) => i.cmd === "set_window_region")
+			.at(-1)?.args?.rects as { x: number; y: number; width: number; height: number }[];
+		expect(tooltipRegion.some((r) =>
+			r.x <= sessionTipBox.x && r.y <= sessionTipBox.y &&
+			r.x + r.width >= sessionTipBox.x + sessionTipBox.width &&
+			r.y + r.height >= sessionTipBox.y + sessionTipBox.height
+		)).toBe(true);
+		const pace = card.getByRole("button", { name: /pace/i }).nth(1);
+		await pace.hover();
+		await expect(pace.getByRole("tooltip")).toContainText(/even pace/i);
+		await expect(pace.getByRole("tooltip")).toContainText(/actual/i);
+		await expect(card.locator(".qh-row").nth(1).locator(".qh-val")).toHaveText("57% left");
+		await expect(card.locator(".qh-row").nth(1).locator(".qh-val > span")).toHaveText("57%");
+		await expect(card.locator(".qh-row").nth(2).locator(".qh-val")).toHaveText("58% left");
+		await page.screenshot({ path: testInfo.outputPath("reference-pace.png"), clip: (await card.boundingBox())! });
+		const chip = card.getByRole("button", { name: /weekly reset/i });
+		await chip.hover();
+		await expect(chip.getByRole("tooltip")).toContainText(/expires/i);
+		await page.screenshot({ path: testInfo.outputPath("fable-hover.png"), clip: (await card.boundingBox())! });
+		await chip.click();
+		await expect(chip).toHaveAttribute("aria-expanded", "true");
+		await expect(card.locator(".qh-grant-detail:visible")).toContainText(/expires/i);
+		await page.keyboard.press("Escape");
+		await expect(chip).toHaveAttribute("aria-expanded", "false");
+		const weekly = card.locator(".qh-row").nth(1);
+		await expect(weekly.locator(".qh-val")).toHaveText("57% left");
+		const before = await card.boundingBox();
+		await weekly.evaluate((node) => {
+			const changes: number[] = [];
+			(window as any).__weeklyChanges = changes;
+			new MutationObserver(() => {
+				const value = node.querySelector(".qh-val")?.textContent;
+				if (value) changes.push(Number.parseInt(value, 10));
+			}).observe(node, { subtree: true, childList: true, characterData: true });
+		});
+		await emitReadings(page, [{
+			id: "claude", state: "ok", used: 60,
+			details: [
+				{ label: "5h", value: "20% used", resetAt: later(2 * HOUR) },
+				{ label: "Week", value: "60% used", resetAt: later(3 * 24 * HOUR) },
+				{ label: "Weekly · Fable", value: "42% used", resetAt: later(3 * 24 * HOUR) }
+			],
+			resetCredits: { status: "available", grants: [{ kind: "weekly", count: 1, expiresAt: later(30 * 24 * HOUR) }] }
+		}]);
+		await expect(weekly.locator(".qh-val")).toHaveText("40% left");
+		const changes = await page.evaluate(() => (window as any).__weeklyChanges as number[]);
+		expect(changes.length).toBeGreaterThan(0);
+		expect(changes.every((value) => value >= 40 && value <= 57)).toBe(true);
+		const after = await card.boundingBox();
+		expect(after?.height).toBe(before?.height);
+		expect((await invokes(page)).some((call) => /redeem|consume.*reset/i.test(call.cmd))).toBe(false);
+		await emitReadings(page, [{
+			id: "claude",
+			state: "ok",
+			used: 43,
+			details: [
+				{ label: "5h", value: "20% used", resetAt: later(2 * HOUR) },
+				{ label: "Week", value: "43% used", resetAt: later(3 * 24 * HOUR) }
+			],
+			resetCredits: { status: "unavailable", reason: "Claude Code’s sign-in has expired — run claude to renew it." }
+		}]);
+		await page.mouse.move(0, 500);
+		await page.getByTestId("notch-quota-mark-claude").hover();
+		await expect(card).toBeVisible();
+		await expect(card.getByText(/fable/i)).toHaveCount(0);
+		await expect(card.getByRole("button", { name: /weekly reset|fable reset|banked reset/i })).toHaveCount(0);
+		await expect(card).toContainText("Banked resets unavailable");
+		await expect(card).toContainText("sign-in has expired");
+		await page.screenshot({ path: testInfo.outputPath("unavailable-reset.png"), clip: (await card.boundingBox())! });
+		const lastVerified = new Date(Date.now() - HOUR).toISOString();
+		await emitReadings(page, [{
+			id: "claude",
+			state: "ok",
+			used: 43,
+			observedAt: lastVerified,
+			details: [
+				{ label: "5h", value: "20% used", resetAt: later(2 * HOUR) },
+				{ label: "Week", value: "43% used", resetAt: later(3 * 24 * HOUR) }
+			],
+			resetCredits: {
+				status: "stale",
+				observedAt: lastVerified,
+				reason: "Claude Code’s sign-in has expired — run claude to renew it.",
+				grants: [{ kind: "weekly", count: 1, expiresAt: later(30 * 24 * HOUR) }]
+			}
+		}]);
+		await expect(card.locator(".qh-grants").getByRole("button", { name: /weekly reset 1, last verified/i })).toBeVisible();
+		await expect(card).toContainText(/last verified.*current availability unknown/i);
+		await expect(card).toContainText(/usage and resets last verified/i);
+		await expect(card).toContainText(/sign-in has expired/i);
+		await page.screenshot({ path: testInfo.outputPath("historical-reset.png"), clip: (await card.boundingBox())! });
+		await page.getByTestId("notch-quota-mark-claude").focus();
+		await page.keyboard.press("Escape");
+		await expect(card).toBeHidden();
+		await context.close();
+	});
+
+	test("shows final quota immediately with reduced motion", async ({ browser }) => {
+		const context = await browser.newContext({
+			viewport: { width: 1280, height: 800 },
+			reducedMotion: "reduce"
+		});
+		const page = await context.newPage();
+		await page.addInitScript({ path: MOCK });
+		await page.goto("/");
+		await page.evaluate(() => {
+			localStorage.setItem("bloom-quota-pinned", "true");
+			localStorage.setItem("bloom-quota-compact", "true");
+		});
+		await page.reload();
+		await page.waitForTimeout(900);
+		await emitReadings(page, [{
+			id: "claude", state: "ok", used: 20,
+			details: [{ label: "5h", value: "20% used", resetAt: later(2 * HOUR) }]
+		}]);
+		await page.evaluate(() => (window as any).__emit("myfinder-changed", {
+			revision: 1, available: true, hidden: false, height: 24,
+			color: [22, 23, 25], menuRight: 100
+		}));
+		await page.getByTestId("notch-quota-mark-claude").hover();
+		const card = page.getByTestId("quota-hover-card");
+		await expect(card).toBeVisible();
+		await expect(card.locator(".qh-val").first()).toHaveText("80% left");
+		await emitReadings(page, [{
+			id: "claude", state: "ok", used: 60,
+			details: [{ label: "5h", value: "60% used", resetAt: later(2 * HOUR) }]
+		}]);
+		await expect(card.locator(".qh-val").first()).toHaveText("40% left");
+		const fill = await card.locator(".qh-meter-fill").first().evaluate((el) =>
+			100 * el.getBoundingClientRect().width / el.parentElement!.getBoundingClientRect().width
+		);
+		expect(fill).toBeCloseTo(40, 0);
+		const animations = await card.evaluate((el) =>
+			el.getAnimations({ subtree: true }).filter((animation) => animation.playState === "running").length
+		);
+		expect(animations).toBe(0);
+		expect(await infiniteAnimations(card)).toBe(0);
+		await context.close();
+	});
+
+	test("clamps quota hover card inside narrow edge display viewport", async ({ browser }, testInfo) => {
+		const context = await browser.newContext({
+			viewport: { width: 320, height: 600 },
+			deviceScaleFactor: 1
+		});
+		const page = await context.newPage();
+		await page.addInitScript({ path: MOCK });
+		await page.goto("/");
+		await expect(page.locator("div.bloom")).toBeVisible();
+		await page.waitForTimeout(900);
+
+		await page.evaluate(() => {
+			localStorage.setItem("bloom-quota-pinned", "true");
+			localStorage.setItem("bloom-quota-compact", "true");
+		});
+		await page.reload();
+		await page.waitForTimeout(900);
+
+		await emitReadings(page, [
+			{
+				id: "claude",
+				state: "ok",
+				used: 0,
+				plan: "Pro",
+				reset5h: later(1.5 * HOUR),
+				details: [
+					{ label: "Session (5h)", value: "0% used", resetAt: later(1.5 * HOUR) },
+					{ label: "Banked resets", value: "1 available" }
+				],
+				resetCredits: { status: "available", grants: [{ kind: "unknown", count: 1 }] }
+			},
+			{ id: "codex", state: "ok", used: 81, reset5h: later(8 * HOUR) },
+			{ id: "opendesign", state: "ok", used: 0 }
+		]);
+		await page.evaluate(() =>
+			(window as any).__emit("myfinder-changed", {
+				revision: 1,
+				available: true,
+				hidden: false,
+				height: 24,
+				color: [22, 23, 25],
+				menuRight: 10
+			})
+		);
+
+		const claudeMark = page.getByTestId("notch-quota-mark-claude");
+		await expect(claudeMark).toBeVisible();
+		await claudeMark.hover();
+
+		const card = page.getByTestId("quota-hover-card");
+		await expect(card).toBeVisible({ timeout: 2000 });
+		await expect(card).not.toContainText("Pro");
+		await expect(card.locator(".qh-val").first()).toHaveText("100% left");
+		await expect(card.getByRole("button", { name: /banked reset 1/i })).toBeVisible();
+		await expect(card.locator(".qh-reset-chip").first()).toBeVisible();
+		await page.waitForTimeout(300);
+
+		const qhBox = (await card.boundingBox())!;
+		expect(qhBox.x).toBeGreaterThanOrEqual(0);
+		expect(qhBox.x + qhBox.width).toBeLessThanOrEqual(320);
+		const clipped = await card.locator(".qh-label, .qh-val, .qh-reset-chip").evaluateAll((nodes) =>
+			nodes.some((node) => node.scrollWidth > node.clientWidth + 1)
+		);
+		expect(clipped).toBe(false);
+		const marker = card.getByRole("button", { name: /pace/i });
+		await marker.hover();
+		const tooltip = marker.locator(".qh-pace-tooltip");
+		await expect(tooltip).toBeVisible();
+		expect(await tooltipIsClipped(tooltip)).toBe(false);
+		const tip = (await tooltip.boundingBox())!;
+		const regions = (await invokes(page))
+			.filter((i) => i.cmd === "set_window_region")
+			.at(-1)?.args?.rects as { x: number; y: number; width: number; height: number }[];
+		expect(regions.some((r) =>
+			r.x <= tip.x && r.y <= tip.y &&
+			r.x + r.width >= tip.x + tip.width && r.y + r.height >= tip.y + tip.height
+		)).toBe(true);
+		await card.screenshot({ path: testInfo.outputPath("narrow-hover.png") });
+
+		await emitReadings(page, [{
+			id: "qoder", state: "ok", used: 72,
+			details: [
+				{ label: "Plan credits", value: "72% used · 215 / 300 credits" },
+				{ label: "Add-on credits", value: "4% used · 12 / 300 credits" },
+				{ label: "Plan credits remaining", value: "85" },
+				{ label: "Add-on credits remaining", value: "288" }
+			]
+		}]);
+		await page.mouse.move(0, 500);
+		await page.getByTestId("notch-quota-mark-qoder").hover();
+		await expect(card).toContainText("Plan credits remaining: 85");
+		await expect(card).toContainText("Add-on credits remaining: 288");
+		await expect(card.locator(".qh-legend, .qh-info, .qh-edge-light")).toHaveCount(0);
+		const metadataClipped = await card.locator(".qh-credits").evaluateAll((nodes) =>
+			nodes.some((node) => {
+				const box = node.getBoundingClientRect();
+				const parent = node.closest(".qh")!.getBoundingClientRect();
+				return box.left < parent.left || box.right > parent.right || node.scrollWidth > node.clientWidth + 1;
+			})
+		);
+		expect(metadataClipped).toBe(false);
+		await card.screenshot({ path: testInfo.outputPath("narrow-credit-metadata.png") });
+
+		await context.close();
+	});
+});
+
+test("quota header has no token usage control", async ({ page }) => {
+	await expect(page.getByTestId("quota-token-toggle")).toHaveCount(0);
+	await expect(page.getByTestId("quota-cell-codex")).toBeVisible();
 });

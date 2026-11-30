@@ -1,43 +1,61 @@
-// Brand marks for the quota rings, ported from internal/marks/marks.go.
-// Claude, Codex and Cursor are inline copies of the donor vector paths in
-// internal/marks/markpaths.go; Kiro, Copilot, Devin, Antigravity, Command Code
-// and Qoder render the asset files beside this file (see ATTRIBUTION.md).
-// Nothing here is new artwork.
+// Brand marks for the quota rings, mirroring internal/marks/marks.go.
+// Every mark is bare artwork: no tile, no plate, no border. Claude, ChatGPT,
+// Copilot, Devin, Grok and OpenCode are vector paths in markpaths.ts; Kiro, Open
+// Design, Antigravity, Command Code and Qoder ship as PNGs beside this file.
+// Sources and licences are in ATTRIBUTION.md.
 
 import type { JSX } from "react";
+import {
+	markChatGPT,
+	markClaude,
+	markCopilot,
+	markDevin,
+	markGrok,
+	markOpenCodeInner,
+	markOpenCodeOuter
+} from "./markpaths";
 
-const kiroUrl = new URL("./kiro.svg", import.meta.url).href;
-const copilotUrl = new URL("./copilot-24.svg", import.meta.url).href;
-const devinUrl = new URL("./devin.svg", import.meta.url).href;
+const kiroUrl = new URL("./kiro.png", import.meta.url).href;
+const openDesignUrl = new URL("./opendesign.png", import.meta.url).href;
 const antigravityUrl = new URL("./antigravity.png", import.meta.url).href;
 const commandCodeUrl = new URL("./commandcode.png", import.meta.url).href;
-const qoderUrl = new URL("./qoder.svg", import.meta.url).href;
-
-// Verbatim paths from internal/marks/markpaths.go (LobeHub Icons, MIT).
-const markClaude =
-	"M4.709,15.955 L9.429,13.308 L9.509,13.078 L9.429,12.95 L9.2,12.95 L8.41,12.902 L5.712,12.829 L3.373,12.732 L1.107,12.61 L0.536,12.489 L0,11.784 L0.055,11.432 L0.535,11.111 L1.221,11.171 L2.741,11.274 L5.019,11.432 L6.671,11.529 L9.12,11.784 L9.509,11.784 L9.564,11.627 L9.43,11.529 L9.327,11.432 L6.969,9.836 L4.417,8.148 L3.081,7.176 L2.357,6.685 L1.993,6.223 L1.835,5.215 L2.491,4.493 L3.372,4.553 L3.597,4.614 L4.49,5.3 L6.398,6.776 L8.889,8.609 L9.254,8.913 L9.399,8.81 L9.418,8.737 L9.254,8.463 L7.899,6.017 L6.453,3.527 L5.809,2.495 L5.639,1.876 C5.574,1.638 5.539,1.393 5.535,1.147 L6.283,0.134 L6.696,0 L7.692,0.134 L8.112,0.498 L8.732,1.912 L9.734,4.141 L11.289,7.171 L11.745,8.069 L11.988,8.901 L12.079,9.156 L12.237,9.156 L12.237,9.01 L12.365,7.304 L12.602,5.209 L12.832,2.514 L12.912,1.754 L13.288,0.844 L14.035,0.352 L14.619,0.632 L15.099,1.317 L15.032,1.761 L14.746,3.612 L14.187,6.515 L13.823,8.457 L14.035,8.457 L14.278,8.215 L15.263,6.909 L16.915,4.845 L17.645,4.025 L18.495,3.121 L19.042,2.69 L20.075,2.69 L20.835,3.819 L20.495,4.985 L19.431,6.332 L18.55,7.474 L17.286,9.174 L16.496,10.534 L16.569,10.644 L16.757,10.624 L19.613,10.018 L21.156,9.738 L22.997,9.423 L23.83,9.811 L23.921,10.206 L23.593,11.013 L21.624,11.499 L19.315,11.961 L15.876,12.774 L15.834,12.804 L15.883,12.865 L17.432,13.011 L18.094,13.047 L19.716,13.047 L22.736,13.272 L23.526,13.794 L24,14.432 L23.921,14.917 L22.706,15.537 L21.066,15.148 L17.237,14.238 L15.925,13.909 L15.743,13.909 L15.743,14.019 L16.836,15.087 L18.842,16.897 L21.351,19.227 L21.478,19.805 L21.156,20.26 L20.816,20.211 L18.611,18.554 L17.76,17.807 L15.834,16.187 L15.706,16.187 L15.706,16.357 L16.15,17.006 L18.495,20.527 L18.617,21.607 L18.447,21.96 L17.839,22.173 L17.171,22.051 L15.797,20.126 L14.382,17.959 L13.239,16.016 L13.099,16.096 L12.425,23.35 L12.109,23.72 L11.38,24 L10.773,23.539 L10.451,22.792 L10.773,21.316 L11.162,19.392 L11.477,17.862 L11.763,15.962 L11.933,15.33 L11.921,15.288 L11.781,15.306 L10.347,17.273 L8.167,20.218 L6.441,22.063 L6.027,22.227 L5.31,21.857 L5.377,21.195 L5.778,20.606 L8.166,17.57 L9.606,15.688 L10.536,14.602 L10.53,14.444 L10.475,14.444 L4.132,18.56 L3.002,18.706 L2.515,18.25 L2.576,17.504 L2.807,17.261 L4.715,15.949 L4.709,15.955 L4.709,15.955 Z";
-const markCodex =
-	"M9.064,3.344 C9.787,3.047 10.573,2.939 11.349,3.032 C12.349,3.147 13.24,3.572 14.022,4.307 C14.032,4.317 14.046,4.324 14.059,4.328 C14.073,4.331 14.088,4.331 14.102,4.328 C15.119,4.065 16.195,4.163 17.148,4.603 L17.195,4.625 L17.311,4.682 C18.309,5.188 19.087,6.041 19.499,7.081 C19.708,7.591 19.812,8.122 19.814,8.676 C19.829,9.088 19.784,9.5 19.68,9.899 C19.67,9.94 19.681,9.983 19.71,10.014 C20.304,10.621 20.698,11.344 20.893,12.184 C21.182,13.609 20.886,14.894 20.006,16.038 L19.87,16.204 C19.287,16.871 18.522,17.354 17.669,17.592 C17.631,17.603 17.601,17.631 17.588,17.668 C17.397,18.219 17.205,18.691 16.848,19.162 C15.948,20.349 14.626,21.008 13.137,21 C11.95,20.994 10.898,20.56 9.98,19.698 C9.952,19.672 9.912,19.663 9.875,19.674 C9.487,19.799 9.095,19.817 8.671,19.812 C7.996,19.807 7.33,19.647 6.726,19.346 C6.093,19.032 5.542,18.575 5.116,18.011 C4.964,17.809 4.813,17.619 4.702,17.394 C4.55,17.085 4.427,16.764 4.332,16.433 C4.132,15.681 4.127,14.89 4.318,14.135 C4.324,14.117 4.326,14.098 4.324,14.079 C4.321,14.06 4.311,14.044 4.297,14.031 C3.835,13.563 3.482,13 3.263,12.38 C3.117,11.998 3.033,11.596 3.012,11.188 C2.976,10.651 3.023,10.111 3.153,9.588 C3.49,8.476 4.135,7.603 5.086,6.97 C5.298,6.829 5.499,6.719 5.687,6.64 C5.902,6.551 6.117,6.476 6.333,6.413 C6.364,6.403 6.389,6.378 6.398,6.347 C6.562,5.758 6.844,5.209 7.227,4.732 C7.71,4.119 8.342,3.641 9.064,3.344 L9.064,3.344 Z M12.546,13.909 C12.209,13.928 11.945,14.207 11.945,14.545 C11.945,14.883 12.209,15.162 12.546,15.181 L16.182,15.181 C16.418,15.194 16.641,15.076 16.763,14.874 C16.885,14.672 16.885,14.418 16.763,14.216 C16.641,14.014 16.418,13.896 16.182,13.909 L12.546,13.909 Z M8.462,9.23 C8.282,8.937 7.902,8.84 7.603,9.01 C7.305,9.18 7.195,9.557 7.356,9.861 L8.628,12.085 L7.362,14.221 C7.183,14.523 7.283,14.914 7.585,15.093 C7.887,15.272 8.278,15.172 8.457,14.87 L9.911,12.415 C10.028,12.218 10.03,11.974 9.916,11.775 L8.462,9.23 Z";
-const markCodexGlyph =
-	"M12.546,13.909 C12.209,13.928 11.945,14.207 11.945,14.545 C11.945,14.883 12.209,15.162 12.546,15.181 L16.182,15.181 C16.418,15.194 16.641,15.076 16.763,14.874 C16.885,14.672 16.885,14.418 16.763,14.216 C16.641,14.014 16.418,13.896 16.182,13.909 L12.546,13.909 Z M8.462,9.23 C8.282,8.937 7.902,8.84 7.603,9.01 C7.305,9.18 7.195,9.557 7.356,9.861 L8.628,12.085 L7.362,14.221 C7.183,14.523 7.283,14.914 7.585,15.093 C7.887,15.272 8.278,15.172 8.457,14.87 L9.911,12.415 C10.028,12.218 10.03,11.974 9.916,11.775 L8.462,9.23 Z";
-const markCursor =
-	"M22.106,5.68 L12.5,0.135 C12.191,-0.043 11.811,-0.043 11.502,0.135 L1.893,5.68 C1.634,5.83 1.474,6.107 1.474,6.406 L1.474,17.592 C1.474,17.892 1.634,18.169 1.894,18.319 L11.501,23.866 C11.81,24.044 12.19,24.044 12.499,23.866 L22.107,18.319 C22.367,18.169 22.527,17.892 22.527,17.592 L22.527,6.407 C22.526,6.107 22.366,5.831 22.107,5.681 L22.106,5.68 Z M21.503,6.856 L12.228,22.92 C12.165,23.028 12,22.984 12,22.859 L12,12.34 C12,12.13 11.887,11.935 11.705,11.83 L2.595,6.57 C2.488,6.508 2.532,6.342 2.657,6.342 L21.207,6.342 C21.471,6.342 21.635,6.628 21.503,6.856 L21.503,6.856 Z";
-// The official Grok mark, from Grok Bot's own app.asar artwork.
-const markGrok =
-	"M12.3587 20.3785L22.9972 12.481C23.5187 12.0938 24.2642 12.2448 24.5127 12.8462C25.8206 16.0178 25.2363 19.8293 22.634 22.4463C20.0317 25.0633 16.411 25.6372 13.1015 24.3301L9.48614 26.0134C14.6716 29.5777 20.9683 28.6963 24.9032 24.7365C28.0242 21.5978 28.9909 17.3195 28.087 13.4613L28.0952 13.4695C26.7845 7.80173 28.4174 5.53625 31.7624 0.903699C31.8416 0.793857 31.9208 0.684016 32 0.571429L27.5983 4.99803V4.9843L12.356 20.3813Z M10.1633 22.298C6.4415 18.7227 7.0832 13.1894 10.2589 9.99855C12.6072 7.63696 16.4547 6.67311 19.8133 8.09006L23.4204 6.41498C22.7705 5.94266 21.9377 5.43465 20.982 5.07766C16.6622 3.29 11.4904 4.17971 7.97884 7.70836C4.60108 11.1052 3.53887 16.3282 5.36292 20.785C6.72549 24.1159 4.49185 26.472 2.24183 28.85C1.44449 29.6931 0.644424 30.5361 0 31.4286L10.1606 22.3008Z";
+const qoderUrl = new URL("./qoder.png", import.meta.url).href;
 
 const NAMES: Record<string, string> = {
 	claude: "Claude",
 	kiro: "Kiro",
 	codex: "Codex",
-	cursor: "Cursor",
+	opendesign: "Open Design",
 	copilot: "Copilot",
 	devin: "Devin",
 	antigravity: "Antigravity",
 	grokbot: "Grok Bot",
 	commandcode: "Command Code",
-	qoder: "Qoder"
+	qoder: "Qoder",
+	opencode: "OpenCode"
 };
+
+// The hover card's meter identifies the agent; it is not a health band. Each accent
+// is the mark's own ink, so a card and its mark never disagree.
+const BRAND_COLORS: Record<string, string> = {
+	claude: "#D97757",
+	kiro: "#9046FF",
+	codex: "#F2F4F7",
+	opendesign: "#F2F4F7",
+	copilot: "#F2F4F7",
+	devin: "#A8A3AE",
+	antigravity: "#3186FF",
+	grokbot: "#F2F4F7",
+	commandcode: "#A8A3AE",
+	qoder: "#F2F4F7",
+	opencode: "#F2F4F7"
+};
+
+// agentColor is the identity accent for cards that need one: the mark's own
+// brand colour, never the usage threshold.
+export function agentColor(id: string): string {
+	return BRAND_COLORS[id] ?? "#35e8ff";
+}
 
 // Every agent the notch can name, in presentation order. The quota settings
 // list reads this, so a new mark here also gets a visibility toggle.
@@ -50,148 +68,93 @@ export function agentName(id: string): string {
 
 // The initial shown when an agent has no mark, matching marks.Initials.
 export function initials(id: string): string {
-	return id ? id[0].toUpperCase() : "?";
+	return id ? id[0].toLocaleUpperCase("en-US") : "?";
 }
 
 interface MarkSpec {
-	tile: string;
-	edge?: boolean;
-	// Inset of the glyph inside the 24-unit tile, from the Go `pad` fraction.
+	// Inset of the glyph inside the 24-unit box, matching the Go `pad` fraction.
 	pad: number;
+	// The art's own viewBox. PNG marks furnish their own crop box.
+	box?: string;
+	// Ink for monochrome paths. Chromatic marks carry their colour.
+	ink?: string;
+	// PNG marks draw their embedded artwork instead of a path.
+	image?: string;
+	// Monochrome PNG marks receive CSS dark-ink filtering on light surfaces.
+	mono?: boolean;
 }
 
 const SPECS: Record<string, MarkSpec> = {
-	claude: { tile: "#D97757", pad: 0.19 },
-	kiro: { tile: "#9046FF", pad: 0.17 },
-	codex: { tile: "#FFFFFF", pad: 0.1 },
-	cursor: { tile: "#18181C", edge: true, pad: 0.2 },
-	copilot: { tile: "#1F2328", pad: 0.16 },
-	devin: { tile: "#001423", pad: 0.16 },
-	antigravity: { tile: "#1F2328", pad: 0.08 },
-	grokbot: { tile: "#0A0A0A", edge: true, pad: 0.16 },
-	commandcode: { tile: "#000000", pad: 0.02 },
-	qoder: { tile: "#F3F3F3", pad: 0.14 }
+	claude: { pad: 0.1, box: "0 0 248 248", ink: "#D97757" },
+	kiro: { pad: 0.11, box: "0 0 256 256", image: kiroUrl },
+	// The quota readers still report "codex"; OpenAI's blossom replaces the old mark.
+	codex: { pad: 0.09, box: "0 0 180 180", ink: "var(--quota-mark-ink, #18181b)" },
+	opendesign: { pad: 0.13, box: "28 28 200 200", image: openDesignUrl, mono: true },
+	copilot: { pad: 0.11, box: "0 0 24 24", ink: "var(--quota-mark-ink, #18181b)" },
+	devin: { pad: 0.12, box: "70 50.12 286.54 326.04", ink: "var(--quota-mark-muted-ink, #52525b)" },
+	antigravity: { pad: 0.12, box: "46 44 162 162", image: antigravityUrl },
+	grokbot: { pad: 0.13, box: "56 56 400 400", ink: "var(--quota-mark-ink, #18181b)" },
+	commandcode: { pad: 0.12, box: "52 52 152 152", image: commandCodeUrl, mono: true },
+	qoder: { pad: 0.12, box: "38 38 180 180", image: qoderUrl, mono: true },
+	opencode: { pad: 0.14, box: "128 96 256 320", ink: "var(--quota-mark-ink, #18181b)" }
 };
 
-// Copilot and Devin ship dark artwork; the Go painter recolours them white.
-const INVERT = { filter: "invert(1)" } as const;
+const PATHS: Record<string, string> = {
+	claude: markClaude,
+	codex: markChatGPT,
+	copilot: markCopilot,
+	devin: markDevin,
+	grokbot: markGrok
+};
 
 const glyph = (id: string, box: number): JSX.Element => {
 	const at = (24 - box) / 2;
-	switch (id) {
-		case "claude":
-			return (
-				<svg x={at} y={at} width={box} height={box} viewBox="0 0 24 24">
-					<path d={markClaude} fill="#FFFFFF" />
-				</svg>
-			);
-		case "codex":
-			return (
-				<svg x={at} y={at} width={box} height={box} viewBox="3 3 18 18">
-					<defs>
-						<linearGradient id="aq-codex" x1="0" y1="0" x2="0" y2="1">
-							<stop offset="0" stopColor="#B1A7FF" />
-							<stop offset="0.5" stopColor="#7A9DFF" />
-							<stop offset="1" stopColor="#3941FF" />
-						</linearGradient>
-					</defs>
-					<path d={markCodex} fill="url(#aq-codex)" />
-					<path d={markCodexGlyph} fill="#FFFFFF" />
-				</svg>
-			);
-		case "cursor":
-			return (
-				<svg
-					x={at}
-					y={at}
-					width={box}
-					height={box}
-					viewBox="1.474 0.001 21.053 23.998"
-				>
-					<path d={markCursor} fill="#ECECF0" fillRule="evenodd" />
-				</svg>
-			);
-		case "kiro":
-			// The asset's mark sits inside a wider viewBox; crop to the donor
-			// path bounds like the Go offset draw does.
-			return (
-				<svg x={at} y={at} width={box} height={box} viewBox="1.999 0 19.733 24">
-					<image
-						href={kiroUrl}
-						x="0"
-						y="0"
-						width="24"
-						height="24"
-						preserveAspectRatio="none"
-					/>
-				</svg>
-			);
-		case "copilot":
-			return (
-				<svg x={at} y={at} width={box} height={box} viewBox="0 0 24 24">
-					<image
-						href={copilotUrl}
-						x="0"
-						y="0"
-						width="24"
-						height="24"
-						style={INVERT}
-					/>
-				</svg>
-			);
-		case "devin":
-			return (
-				<svg
-					x={at}
-					y={at}
-					width={box}
-					height={box}
-					viewBox="70 50.12 286.54 326.04"
-				>
-					<image
-						href={devinUrl}
-						x="70"
-						y="50.12"
-						width="286.54"
-						height="326.04"
-						style={INVERT}
-					/>
-				</svg>
-			);
-		case "antigravity":
-			return (
-				<svg x={at} y={at} width={box} height={box} viewBox="0 0 32 32">
-					<image
-						href={antigravityUrl}
-						x="0"
-						y="0"
-						width="32"
-						height="32"
-					/>
-				</svg>
-			);
-		case "grokbot":
-			return (
-				<svg x={at} y={at} width={box} height={box} viewBox="0 0 32 32">
-					<path d={markGrok} fill="#F2F4F7" />
-				</svg>
-			);
-		case "commandcode":
-			// Official Command Code app icon; its tile is baked into the art.
-			return (
-				<svg x={at} y={at} width={box} height={box} viewBox="0 0 192 192">
-					<image href={commandCodeUrl} x="0" y="0" width="192" height="192" />
-				</svg>
-			);
-		case "qoder":
-			// Official mark from qoder.com/favIcon.svg, background tile removed.
-			return (
-				<svg x={at} y={at} width={box} height={box} viewBox="0 0 206 206">
-					<image href={qoderUrl} x="0" y="0" width="206" height="206" />
-				</svg>
-			);
-		default:
-			return (
+	const spec = SPECS[id];
+	if (spec.image) {
+		return (
+			<svg x={at} y={at} width={box} height={box} viewBox={spec.box ?? "0 0 256 256"}>
+				<image
+					href={spec.image}
+					x="0"
+					y="0"
+					width="256"
+					height="256"
+					style={spec.mono ? { filter: "var(--quota-mark-mono-filter, brightness(0) opacity(0.92))" } : undefined}
+				/>
+			</svg>
+		);
+	}
+	if (id === "opencode") {
+		return (
+			<svg x={at} y={at} width={box} height={box} viewBox={spec.box}>
+				<path d={markOpenCodeInner} fill="var(--quota-mark-inner-ink, #9A9AA0)" />
+				<path d={markOpenCodeOuter} fill={spec.ink} fillRule="evenodd" clipRule="evenodd" />
+			</svg>
+		);
+	}
+	return (
+		<svg x={at} y={at} width={box} height={box} viewBox={spec.box}>
+			<path d={PATHS[id]} fill={spec.ink} />
+		</svg>
+	);
+};
+
+// The bare agent mark: no tile, no plate, no border. It is 24 units square and
+// scales to whatever size its parent gives it.
+export function AgentMark({ id }: { id: string }): JSX.Element {
+	const spec = SPECS[id];
+	const box = 24 * (1 - 2 * (spec?.pad ?? 0.1));
+	return (
+		<svg
+			viewBox="0 0 24 24"
+			width="100%"
+			height="100%"
+			aria-label={agentName(id)}
+			role="img"
+		>
+			{spec ? (
+				glyph(id, box)
+			) : (
 				<text
 					x="12"
 					y="16.5"
@@ -201,37 +164,7 @@ const glyph = (id: string, box: number): JSX.Element => {
 				>
 					{initials(id)}
 				</text>
-			);
-	}
-};
-
-// The donor-style rounded tile with the agent's mark centred inside. It is
-// 24 units square and scales to whatever size its parent gives it.
-export function AgentMark({ id }: { id: string }): JSX.Element {
-	const spec = SPECS[id] ?? { tile: "#353942", pad: 0.2 };
-	const box = 24 * (1 - 2 * spec.pad);
-	return (
-		<svg
-			viewBox="0 0 24 24"
-			width="100%"
-			height="100%"
-			aria-label={agentName(id)}
-			role="img"
-		>
-			<rect width="24" height="24" rx="7.2" fill={spec.tile} />
-			{spec.edge && (
-				<rect
-					x="0.5"
-					y="0.5"
-					width="23"
-					height="23"
-					rx="7.2"
-					fill="none"
-					stroke="rgba(255,255,255,0.18)"
-					strokeWidth="1"
-				/>
 			)}
-			{glyph(id, box)}
 		</svg>
 	);
 }

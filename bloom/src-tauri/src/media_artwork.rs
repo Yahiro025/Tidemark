@@ -17,14 +17,21 @@ impl NativeArtworkCache {
     /// The first image stored for a track is kept for as long as it plays, so
     /// only art the [`ArtworkGate`] accepted may be passed here.
     pub fn remember(&mut self, title: &str, artist: &str, artwork: Option<&[String]>) {
-        if self.entries.iter().any(|(t,a,_)|t==title && a==artist) { return; }
+        if self
+            .entries
+            .iter()
+            .any(|(t, a, _)| t == title && a == artist)
+        {
+            return;
+        }
         let Some(art) = artwork.filter(|art| !art.is_empty()) else {
             return;
         };
         if self.entries.len() >= ART_CACHE_ENTRIES {
             self.entries.remove(0);
         }
-        self.entries.push((title.into(), artist.into(), art.to_vec()));
+        self.entries
+            .push((title.into(), artist.into(), art.to_vec()));
     }
 }
 
@@ -42,7 +49,11 @@ impl ArtContext {
     /// compilations from different artists share names but not covers.
     fn shares_cover_with(&self, other: &Self) -> bool {
         let owner = |c: &Self| -> String {
-            if c.album_artist.is_empty() { c.artist.clone() } else { c.album_artist.clone() }
+            if c.album_artist.is_empty() {
+                c.artist.clone()
+            } else {
+                c.album_artist.clone()
+            }
         };
         (self.title == other.title && self.artist == other.artist)
             || (!self.album.is_empty() && self.album == other.album && owner(self) == owner(other))
@@ -109,10 +120,19 @@ mod tests {
         Some(vec![s.to_owned()])
     }
     fn video(title: &str) -> ArtContext {
-        ArtContext { title: title.into(), artist: "Channel".into(), ..Default::default() }
+        ArtContext {
+            title: title.into(),
+            artist: "Channel".into(),
+            ..Default::default()
+        }
     }
     fn song(title: &str, artist: &str, album: &str) -> ArtContext {
-        ArtContext { title: title.into(), artist: artist.into(), album: album.into(), ..Default::default() }
+        ArtContext {
+            title: title.into(),
+            artist: artist.into(),
+            album: album.into(),
+            ..Default::default()
+        }
     }
     const WAIT: u64 = UNCONFIRMED_ART_MS;
     /// One media poll, caching exactly as the media worker does.
@@ -133,26 +153,58 @@ mod tests {
     #[test]
     fn previous_cover_is_withheld_until_the_new_one_arrives() {
         let mut gate = ArtworkGate::default();
-        assert_eq!(gate.filter("tab1\nA", &video("A"), art("jazz"), 0), art("jazz"));
+        assert_eq!(
+            gate.filter("tab1\nA", &video("A"), art("jazz"), 0),
+            art("jazz")
+        );
         // Native text has not caught up yet: the caller already passes None.
         assert_eq!(gate.filter("tab2\nB", &video("B"), None, 2000), None);
         // The browser swapped the title first but still serves the old thumbnail.
         assert_eq!(gate.filter("tab2\nB", &video("B"), art("jazz"), 4000), None);
         assert_eq!(gate.filter("tab2\nB", &video("B"), art("jazz"), WAIT), None);
-        assert_eq!(gate.filter("tab2\nB", &video("B"), art("dev"), WAIT + 1000), art("dev"));
+        assert_eq!(
+            gate.filter("tab2\nB", &video("B"), art("dev"), WAIT + 1000),
+            art("dev")
+        );
         assert!(!gate.is_provisional());
-        assert_eq!(gate.filter("tab2\nB", &video("B"), art("dev"), WAIT + 3000), art("dev"));
+        assert_eq!(
+            gate.filter("tab2\nB", &video("B"), art("dev"), WAIT + 3000),
+            art("dev")
+        );
     }
     #[test]
     fn a_thumbnail_later_than_the_wait_still_replaces_the_old_cover() {
         let (mut gate, mut cache) = (ArtworkGate::default(), NativeArtworkCache::default());
         poll(&mut gate, &mut cache, "n\nA", &video("A"), art("jazz"), 0);
-        assert_eq!(poll(&mut gate, &mut cache, "n\nB", &video("B"), art("jazz"), 1), None);
+        assert_eq!(
+            poll(&mut gate, &mut cache, "n\nB", &video("B"), art("jazz"), 1),
+            None
+        );
         // Past the wait the image is shown, but provisionally and uncached.
-        assert_eq!(poll(&mut gate, &mut cache, "n\nB", &video("B"), art("jazz"), WAIT + 1), art("jazz"));
+        assert_eq!(
+            poll(
+                &mut gate,
+                &mut cache,
+                "n\nB",
+                &video("B"),
+                art("jazz"),
+                WAIT + 1
+            ),
+            art("jazz")
+        );
         assert!(gate.is_provisional());
         assert!(cache.get("B", "Channel").is_none());
-        assert_eq!(poll(&mut gate, &mut cache, "n\nB", &video("B"), art("dev"), WAIT + 9000), art("dev"));
+        assert_eq!(
+            poll(
+                &mut gate,
+                &mut cache,
+                "n\nB",
+                &video("B"),
+                art("dev"),
+                WAIT + 9000
+            ),
+            art("dev")
+        );
         assert_eq!(cache.get("B", "Channel"), art("dev"));
     }
     #[test]
@@ -160,7 +212,14 @@ mod tests {
         let (mut gate, mut cache) = (ArtworkGate::default(), NativeArtworkCache::default());
         poll(&mut gate, &mut cache, "n\nA", &video("A"), art("jazz"), 0);
         assert_eq!(cache.get("A", "Channel"), art("jazz"));
-        poll(&mut gate, &mut cache, "n\nB", &video("B"), art("jazz"), 2000);
+        poll(
+            &mut gate,
+            &mut cache,
+            "n\nB",
+            &video("B"),
+            art("jazz"),
+            2000,
+        );
         assert!(cache.get("B", "Channel").is_none());
         poll(&mut gate, &mut cache, "n\nB", &video("B"), art("dev"), 4000);
         assert_eq!(cache.get("B", "Channel"), art("dev"));
@@ -170,26 +229,40 @@ mod tests {
         let mut gate = ArtworkGate::default();
         let zoo = video("Me at the zoo");
         gate.filter("g\n1:jNQXAC9IVRw", &zoo, art("zoo"), 0);
-        assert_eq!(gate.filter("g\n4:jNQXAC9IVRw", &zoo, art("zoo"), 10), art("zoo"));
+        assert_eq!(
+            gate.filter("g\n4:jNQXAC9IVRw", &zoo, art("zoo"), 10),
+            art("zoo")
+        );
         assert!(!gate.is_provisional());
     }
     #[test]
     fn the_next_track_of_one_album_keeps_the_shared_cover() {
         let mut gate = ArtworkGate::default();
         gate.filter("s\n1", &song("One", "Band", "Album"), art("cover"), 0);
-        assert_eq!(gate.filter("s\n2", &song("Two", "Band", "Album"), art("cover"), 10), art("cover"));
+        assert_eq!(
+            gate.filter("s\n2", &song("Two", "Band", "Album"), art("cover"), 10),
+            art("cover")
+        );
         let mut gate = ArtworkGate::default();
         let with_owner = |title: &str, artist: &str| ArtContext {
             album_artist: "Various".into(),
             ..song(title, artist, "Hits")
         };
         gate.filter("s\n1", &with_owner("One", "A"), art("cover"), 0);
-        assert_eq!(gate.filter("s\n2", &with_owner("Two", "B"), art("cover"), 10), art("cover"));
+        assert_eq!(
+            gate.filter("s\n2", &with_owner("Two", "B"), art("cover"), 10),
+            art("cover")
+        );
     }
     #[test]
     fn an_album_name_from_another_artist_does_not_share_a_cover() {
         let mut gate = ArtworkGate::default();
-        gate.filter("s\n1", &song("One", "Queen", "Greatest Hits"), art("queen"), 0);
+        gate.filter(
+            "s\n1",
+            &song("One", "Queen", "Greatest Hits"),
+            art("queen"),
+            0,
+        );
         let abba = song("Two", "ABBA", "Greatest Hits");
         assert_eq!(gate.filter("s\n2", &abba, art("queen"), 10), None);
     }
@@ -198,10 +271,18 @@ mod tests {
         // A single followed by a track from the album that reuses its cover, or
         // podcast episodes without an album.
         let mut gate = ArtworkGate::default();
-        gate.filter("n\nA", &song("Lead", "Band", "Lead - Single"), art("cover"), 0);
+        gate.filter(
+            "n\nA",
+            &song("Lead", "Band", "Lead - Single"),
+            art("cover"),
+            0,
+        );
         let album = song("Other", "Band", "Album");
         assert_eq!(gate.filter("n\nB", &album, art("cover"), 10), None);
-        assert_eq!(gate.filter("n\nB", &album, art("cover"), WAIT + 10), art("cover"));
+        assert_eq!(
+            gate.filter("n\nB", &album, art("cover"), WAIT + 10),
+            art("cover")
+        );
     }
     #[test]
     fn different_cover_after_a_track_change_is_shown_at_once() {
@@ -213,7 +294,10 @@ mod tests {
     fn unchanged_track_keeps_its_cover_across_polls() {
         let mut gate = ArtworkGate::default();
         for t in 0..10 {
-            assert_eq!(gate.filter("s\nA", &video("A"), art("x"), t * WAIT), art("x"));
+            assert_eq!(
+                gate.filter("s\nA", &video("A"), art("x"), t * WAIT),
+                art("x")
+            );
         }
         assert!(!gate.is_provisional());
     }

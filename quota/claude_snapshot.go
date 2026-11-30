@@ -122,23 +122,35 @@ func CaptureClaudeSnapshot(input []byte, now time.Time) bool {
 
 	claudeSnapshotMu.Lock()
 	defer claudeSnapshotMu.Unlock()
-	dir := filepath.Dir(snapshotPath(claudeHash(scope), snap.Session))
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	scopeHash := claudeHash(scope)
+	path := snapshotPath(scopeHash, snap.Session)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return false
 	}
-	path := snapshotPath(claudeHash(scope), snap.Session)
 	if old, err := readClaudeSnapshot(path); err == nil && old.Fingerprint == snap.Fingerprint {
 		return false
 	}
 	_, statErr := os.Lstat(path)
 	newSessionFile := os.IsNotExist(statErr)
-	b, err = json.Marshal(snap)
-	if err != nil {
+	if writeClaudeSnapshot(path, snap) != nil {
 		return false
 	}
-	tmp, err := os.CreateTemp(dir, ".capture-*.tmp")
+	if newSessionFile {
+		pruneClaudeSnapshots(scopeHash)
+	}
+	return true
+}
+
+// writeClaudeSnapshot commits s by renaming a finished temporary file over path, so a
+// reader sees the old snapshot or the new one, never a partial write.
+func writeClaudeSnapshot(path string, s claudeSnapshot) error {
+	b, err := json.Marshal(s)
 	if err != nil {
-		return false
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".capture-*.tmp")
+	if err != nil {
+		return err
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
@@ -151,13 +163,10 @@ func CaptureClaudeSnapshot(input []byte, now time.Time) bool {
 	if closeErr := tmp.Close(); err == nil {
 		err = closeErr
 	}
-	if err != nil || os.Rename(tmpName, path) != nil {
-		return false
+	if err != nil {
+		return err
 	}
-	if newSessionFile {
-		pruneClaudeSnapshots(claudeHash(scope))
-	}
-	return true
+	return os.Rename(tmpName, path)
 }
 
 type claudeSnapshotFile struct {
@@ -267,8 +276,10 @@ func validClaudeSnapshotWindow(w claudeSnapshotWindow, now time.Time) bool {
 	return w.ResetAt > now.Unix() && !reset.After(now.Add(30*24*time.Hour))
 }
 
+// readClaudeSnapshot opens with core.Open so a commit's rename over this file is not refused
+// while a reader holds it.
 func readClaudeSnapshot(path string) (claudeSnapshot, error) {
-	f, err := os.Open(path)
+	f, err := core.Open(path)
 	if err != nil {
 		return claudeSnapshot{}, err
 	}
@@ -436,26 +447,7 @@ func recordClaudeReadingSnapshot(r Reading, now time.Time) bool {
 	}
 	_, statErr := os.Lstat(path)
 	newSessionFile := os.IsNotExist(statErr)
-	b, err = json.Marshal(snap)
-	if err != nil {
-		return false
-	}
-	tmp, err := os.CreateTemp(dir, ".capture-*.tmp")
-	if err != nil {
-		return false
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if err = tmp.Chmod(0o600); err == nil {
-		_, err = tmp.Write(b)
-	}
-	if err == nil {
-		err = tmp.Sync()
-	}
-	if closeErr := tmp.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil || os.Rename(tmpName, path) != nil {
+	if writeClaudeSnapshot(path, snap) != nil {
 		return false
 	}
 	if newSessionFile {
@@ -734,7 +726,10 @@ func claudeConfigCachedReading(now time.Time) (Reading, bool) {
 		if cu.FetchedAtMs <= 0 || len(cu.Utilization) == 0 {
 			continue
 		}
-		if cfg.OAuthAccount != nil && cfg.OAuthAccount.AccountUUID != "" && cu.AccountUUID != "" && cfg.OAuthAccount.AccountUUID != cu.AccountUUID {
+		accountMatched := cfg.OAuthAccount != nil && cfg.OAuthAccount.AccountUUID != "" &&
+			cu.AccountUUID != "" && cfg.OAuthAccount.AccountUUID == cu.AccountUUID
+		if cfg.OAuthAccount != nil && cfg.OAuthAccount.AccountUUID != "" && cu.AccountUUID != "" &&
+			cfg.OAuthAccount.AccountUUID != cu.AccountUUID {
 			continue
 		}
 		observedAt, ok := fromUnixMs(float64(cu.FetchedAtMs))
@@ -749,7 +744,8 @@ func claudeConfigCachedReading(now time.Time) (Reading, bool) {
 		if plan != "" {
 			planPtr = &plan
 		}
-		r := ParseClaudeUsage(string(cu.Utilization), planPtr, now)
+		includeFable := accountMatched && !observedAt.After(now) && now.Sub(observedAt) <= claudeSnapshotFresh
+		r := parseClaudeUsage(string(cu.Utilization), planPtr, now, includeFable)
 		if !r.OK() {
 			continue
 		}

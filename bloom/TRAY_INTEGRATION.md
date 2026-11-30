@@ -58,7 +58,7 @@ Automated checks:
 
 ```powershell
 bun run build
-bun test scripts/dockApps.test.ts
+bun test src scripts connectors
 cd src-tauri
 cargo check --locked
 cargo clippy --locked --all-targets

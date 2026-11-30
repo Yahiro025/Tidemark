@@ -1,5 +1,6 @@
 import { motion, AnimatePresence, useAnimation, useReducedMotion } from "framer-motion";
 import {
+	type CSSProperties,
 	useEffect,
 	useLayoutEffect,
 	useReducer,
@@ -14,17 +15,33 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { getVersion } from "@tauri-apps/api/app";
 import type { UpdateCheckResult } from "./updater";
-import { createRegionSender, measureElements, notchPillBox, type RegionRect } from "./windowRegion";
+import { createRegionSender, constrainEdgeRegions, measureElements, notchPillBox, type RegionRect } from "./windowRegion";
 import "./App.css";
 import "./myfinder.css";
+import "./taskbar.css";
 import { band } from "./quota/protocol";
 import {
 	fitQuotaStrip,
+	fitTaskbarMarks,
+	housingWidth,
+	MORE_WIDTH,
 	stripHeadline,
 	stripSecond,
 	stripShowsValue,
+	TASKBAR_EXPAND_RESERVE,
+	TASKBAR_SEGMENT,
 	worstBand
 } from "./quota/stripFit";
+import {
+	clampToBox,
+	fitTaskbarStack,
+	popupSide as taskbarPopupSide,
+	stripLayout,
+	taskbarIdleHidden,
+	TASKBAR_MORE_HEIGHT,
+	TASKBAR_ROW_HEIGHT,
+	type TaskbarBox
+} from "./taskbar";
 
 // Clear bar between MyFinder's menu and Bloom's strip, in CSS pixels.
 const STRIP_MENU_GAP = 8;
@@ -44,23 +61,44 @@ import {
 } from "./icons";
 import { CompactMediaPlayer } from "./CompactMediaPlayer";
 import { MediaStack } from "./media/MediaStack";
+import {
+	LOAD_LYRICS_LABEL,
+	LYRIC_SLOT_HEIGHT,
+	LYRIC_SLOT_MARGIN,
+	LyricsSlot
+} from "./media/LyricsSection";
+import {
+	bumpedLyricsRevision,
+	canOfferOnlineLyrics,
+	isConnectorGeneration,
+	lyricSlotView,
+	lyricsReplyApplies,
+	onlineLyricsOutcome,
+	ONLINE_LYRICS_SETTING_KEY,
+	sameLyricsTicket,
+	type FetchedLyrics,
+	type LyricsRequestTicket,
+	type LyricsStatusEntry
+} from "./media/lyrics";
+import { lyricsSourceFromInfo } from "./media/mediaList";
 import { useMediaList } from "./media/useMediaList";
 import { useSettingsSync } from "./hooks/useSettingsSync";
 import { useTrailingThrottle } from "./hooks/useTrailingThrottle";
+import { useHostSurface } from "./hooks/useHostSurface";
 import { reloadIfMirrorWasStale } from "./hooks/settingsMirror";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { startDrag } from "@crabnebula/tauri-plugin-drag";
 import type { WidgetConfig } from "./components/StatusWidgetConfig";
 import { EdgeSurface } from "./components/EdgeSurface";
 import { useMyFinder } from "./hooks/useMyFinder";
-import { constrainBarRegions, fittedBarHeight, myfinderIdleHidden, myfinderMaterial } from "./myfinder";
+import { constrainBarRegions, fittedBarHeight, modeHidden, myfinderIdleHidden, myfinderMaterial, normalizeNotchMode } from "./myfinder";
 import { ShelfTypeIcon } from "./components/ShelfTypeIcon";
-import { QuotaChip, QuotaHoverCard, QuotaPanel, QuotaRingMark } from "./quota/QuotaPanel";
+import { QuotaArcCard, QuotaChip, QuotaHoverCard, QuotaPanel, QuotaRingMark } from "./quota/QuotaPanel";
 import { useSlidingPad } from "./quota/useSlidingPad";
 import { QuotaAlert } from "./quota/QuotaAlert";
 import { parseSnapshot, urgent, type QuotaAgent } from "./quota/protocol";
 import { AgentMark, agentName } from "./quota/marks";
-import { alertRows, hoverQuotaAgent, nextAgent, quotaView } from "./quota/quotaView";
+import { agentArcs, alertRows, hoverQuotaAgent, nextAgent, quotaView, taskbarInlineLimits, type QuotaArcSide } from "./quota/quotaView";
 import { reduceAttention } from "./quota/attention";
 import {
 	parseHiddenAgents,
@@ -83,8 +121,26 @@ import {
 	Inbox,
 	Music,
 	Maximize2,
-	Pin
+	Pin,
+	EyeOff,
+	Layers,
+	Mic2,
+	Wrench
 } from "lucide-react";
+import { useAdditionsSettings } from "./additions/useAdditionsSettings";
+import {
+	anyToolsEnabled,
+	type NoticeToast,
+	type QuotaWatchEntry,
+	type ShelfStackGroup,
+	type ToolMenuId
+} from "./additions/additionsTypes";
+import { dismissNotice, enqueueNotice, pruneExpiredNotices } from "./additions/noticeQueue";
+import { redactShelfItemName, redactShelfText } from "./additions/privacy/privacyRedaction";
+import { evaluateQuotaWatches } from "./additions/quota/QuotaWatchSection";
+import { ShelfAdditionsBar } from "./additions/shelf/ShelfAdditionsBar";
+import { FlatToolMenu } from "./additions/tools/FlatToolMenu";
+import "./additions/Additions.css";
 
 /**
  * The notch has two kinds of content:
@@ -411,7 +467,10 @@ interface MediaInfo {
 	duration_ms?: number;
 	seek_enabled?: boolean;
 	position_updated_at?: number;
-	lyrics?: import("./media/lyrics").Lyrics;
+	lyrics?: import("./media/lyrics").Lyrics | null;
+	/** Identity of the entry this exact payload displays. */
+	track_key?: string;
+	lyrics_lookup_eligible?: boolean;
 }
 
 interface AudioSessionInfo {
@@ -521,7 +580,15 @@ const TitleMarquee = ({ title }: { title: string }) => {
 function App() {
 	const reduceMotion = useReducedMotion();
 	const { state: myfinder, dpi: displayDpi } = useMyFinder();
+	const hostSurface = useHostSurface();
 	const integrated = myfinder.available && myfinder.height > 0;
+	// The Windows taskbar surface (phase 3). MyFinder keeps its own path
+	// exactly as before; standalone keeps the floating pill. The strip only
+	// exists with a slot, and never competes with a live MyFinder bar.
+	const taskbarActive =
+		hostSurface.kind === "taskbar" && hostSurface.slot !== null && !integrated;
+	const taskbarEdge = taskbarActive ? hostSurface.edge ?? "bottom" : null;
+	const taskbarVertical = taskbarEdge === "left" || taskbarEdge === "right";
 	const finderMaterial = myfinderMaterial(myfinder.color);
 	const panelHandoff = reduceMotion ? PANEL_HANDOFF_REDUCED : PANEL_HANDOFF;
 	const panelHandoffUnscaled = reduceMotion ? PANEL_HANDOFF_REDUCED : PANEL_HANDOFF_UNSCALED;
@@ -548,10 +615,17 @@ function App() {
 	// from, and the distance from the widget to just past that edge.
 	const [statusTooltip, setStatusTooltip] = useState<{
 		id: string;
-		side: "below" | "left" | "right";
+		side: "below" | "above" | "left" | "right";
 		offset: number;
 	} | null>(null);
 	const statusTooltipTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	// Taskbar marks only: which track the pointer last entered. The card reads
+	// the agent's own arc mapping on every render, so a snapshot cannot leave
+	// a stale percentage under a still-hovered track.
+	const [taskbarArcFocus, setTaskbarArcFocus] = useState<{
+		id: string;
+		arc: QuotaArcSide;
+	} | null>(null);
 	const [clusterWidth, setClusterWidth] = useState(0);
 	// Width of the bar row apart from the quota housing: the clock, gaps and padding.
 	const [stripOther, setStripOther] = useState(120);
@@ -576,11 +650,9 @@ function App() {
 		eventPeekTimeoutRef.current = setTimeout(() => setEventPeek(false), duration);
 	}, []);
 
-	const [notchMode, setNotchMode] = useState(() => {
-		const raw = localStorage.getItem("bloom-notch-mode") || "fixed";
-		if (raw === "auto-hide") return "smart";
-		return raw;
-	});
+	const [notchMode, setNotchMode] = useState(() =>
+		normalizeNotchMode(localStorage.getItem("bloom-notch-mode"))
+	);
 
 	useEffect(() => {
 		if (isReady && prevChargingRef.current !== null && prevChargingRef.current !== isCharging) {
@@ -622,10 +694,136 @@ function App() {
 		is_playing: false,
 		has_media: false
 	});
+	// Session-only lyric slot: never persisted, and never part of mediaLayout.
+	const [lyricsOpen, setLyricsOpen] = useState(false);
+	// Monotonic session counter: every invalidation window gets a new value so a
+	// reply from a closed, reopened, moved, or opted-out surface cannot paint.
+	const [lyricsRevision, setLyricsRevision] = useState(0);
+	const lyricsRevisionRef = useRef(0);
+	const bumpLyricsRevision = useCallback(() => {
+		const next = bumpedLyricsRevision(lyricsRevisionRef.current);
+		lyricsRevisionRef.current = next;
+		setLyricsRevision(next);
+		return next;
+	}, []);
+	// Opt-in online fallback. The Rust command re-reads the persisted setting and
+	// stays the authority; this value only decides whether the UI offers a lookup.
+	const [onlineLyricsEnabled, setOnlineLyricsEnabled] = useState(
+		() => localStorage.getItem(ONLINE_LYRICS_SETTING_KEY) === "true"
+	);
+	const onlineLyricsEnabledRef = useRef(onlineLyricsEnabled);
+	const [fetchedLyrics, setFetchedLyrics] = useState<FetchedLyrics | null>(null);
+	const [lyricsStatus, setLyricsStatus] = useState<LyricsStatusEntry | null>(null);
+	const [lyricsPending, setLyricsPending] = useState<LyricsRequestTicket | null>(null);
+	const clearSingleLyrics = useCallback(() => {
+		setFetchedLyrics(null);
+		setLyricsStatus(null);
+		setLyricsPending(null);
+	}, []);
+	const applyOnlineLyricsEnabled = useCallback(
+		(value: unknown) => {
+			const enabled = value === true || String(value) === "true";
+			if (onlineLyricsEnabledRef.current === enabled) return;
+			onlineLyricsEnabledRef.current = enabled;
+			setOnlineLyricsEnabled(enabled);
+			// Consent off and consent on are both invalidation events.
+			bumpLyricsRevision();
+			clearSingleLyrics();
+		},
+		[bumpLyricsRevision, clearSingleLyrics]
+	);
+	const seekLyric = useCallback(
+		(generation: string, trackKey: string, positionMs: number) => {
+			if (!generation || !trackKey) return;
+			void invoke("media_lyrics_seek", { generation, trackKey, positionMs }).catch(() => {});
+		},
+		[]
+	);
+	// A reply resolves against the payload currently on screen, not the closure
+	// that started the request.
+	const mediaInfoRef = useRef(mediaInfo);
+	mediaInfoRef.current = mediaInfo;
+	const requestSingleLyrics = useCallback((revision: number) => {
+		const source = lyricsSourceFromInfo(mediaInfoRef.current);
+		if (!canOfferOnlineLyrics({ onlineEnabled: onlineLyricsEnabledRef.current, source }))
+			return;
+		const ticket: LyricsRequestTicket = {
+			revision,
+			generation: source.generation,
+			trackKey: source.trackKey
+		};
+		setFetchedLyrics(null);
+		setLyricsStatus(null);
+		setLyricsPending(ticket);
+		invoke<unknown>("media_lyrics_fetch", {
+			generation: ticket.generation,
+			trackKey: ticket.trackKey
+		})
+			.then((reply) => {
+				const current = lyricsSourceFromInfo(mediaInfoRef.current);
+				if (
+					!lyricsReplyApplies({
+						ticket,
+						currentRevision: lyricsRevisionRef.current,
+						onlineEnabled: onlineLyricsEnabledRef.current,
+						current
+					})
+				)
+					return;
+				const outcome = onlineLyricsOutcome(reply);
+				if (outcome.status === "found" && outcome.lyrics) {
+					setFetchedLyrics({ ...ticket, lyrics: outcome.lyrics });
+				} else {
+					setLyricsStatus({
+						...ticket,
+						status: outcome.status === "found" ? "error" : outcome.status
+					});
+				}
+			})
+			.catch(() => {
+				const current = lyricsSourceFromInfo(mediaInfoRef.current);
+				if (
+					lyricsReplyApplies({
+						ticket,
+						currentRevision: lyricsRevisionRef.current,
+						onlineEnabled: onlineLyricsEnabledRef.current,
+						current
+					})
+				) {
+					setLyricsStatus({ ...ticket, status: "error" });
+				}
+			})
+			.finally(() => {
+				setLyricsPending((prev) => (prev && sameLyricsTicket(prev, ticket) ? null : prev));
+			});
+	}, []);
 	// The expanded panel shows a stack only when two or more players are
 	// playing; the pill keeps using the single `media-update` card.
 	const { cards: mediaCards, other_audio: otherAudio } = useMediaList();
 	const [mediaStackHeight, setMediaStackHeight] = useState(0);
+	// Only the displayed payload may supply sheet, key, and eligibility.
+	const singleLyricsSource = lyricsSourceFromInfo(mediaInfo);
+	const singleLyricsView = lyricSlotView({
+		onlineEnabled: onlineLyricsEnabled,
+		source: singleLyricsSource,
+		revision: lyricsRevision,
+		fetched: fetchedLyrics,
+		status: lyricsStatus
+	});
+	const singleLyricsPending =
+		lyricsPending !== null &&
+		lyricsPending.revision === lyricsRevision &&
+		lyricsPending.generation === singleLyricsSource.generation &&
+		lyricsPending.trackKey === singleLyricsSource.trackKey;
+	// A real sheet or the interactive prompt decides whether the slot needs
+	// room; the plain unavailable line fits without growing the island.
+	const hasDisplayedLyrics = singleLyricsView.kind !== "unavailable";
+	// A track identity change invalidates any reply from the previous entry,
+	// even while lyrics are closed; the new entry starts a fresh window.
+	const singleLyricsKey = `${singleLyricsSource.generation}\u0000${singleLyricsSource.trackKey}`;
+	// The listener advances this synchronously so two updates in one React
+	// batch (A -> B -> A) still open distinct revision windows.
+	const lastMediaLyricsKey = useRef(singleLyricsKey);
 	// Stack mode owns its own glow source: the focus card's art and where its
 	// block ends, so the shelf sits on calm black instead of the primary's art.
 	const [stackFocusArt, setStackFocusArt] = useState<string | null>(null);
@@ -718,6 +916,8 @@ function App() {
 	const isVisible = screenFree || interactionState !== "none";
 	const bloomRef = useRef<HTMLDivElement>(null);
 	const finderStripRef = useRef<HTMLDivElement>(null);
+	const taskbarStripRef = useRef<HTMLDivElement>(null);
+	const taskbarPopupRef = useRef<HTMLDivElement>(null);
 	const pillClusterRef = useRef<HTMLDivElement>(null);
 	const timeCenterRef = useRef<HTMLDivElement>(null);
 	const musicBubbleRef = useRef<HTMLButtonElement>(null);
@@ -727,20 +927,43 @@ function App() {
 	// notch window's region (holding earlier regions while it shrinks).
 	const pillTargetRef = useRef<RegionRect | null>(null);
 	const barConstraint = useRef<{ strip: RegionRect; boundary: number } | null>(null);
+	// The taskbar strip's anchored band, in window CSS px, and the edge its
+	// popups open away from. Null outside taskbar mode.
+	const taskbarBand = useRef<{
+		strip: RegionRect;
+		edge: "bottom" | "top" | "left" | "right";
+	} | null>(null);
 	const sendNotchRegion = useMemo(
 		() =>
 			createRegionSender((rects) => {
 				const fit = barConstraint.current;
-				invoke("set_window_region", {
-					rects: fit ? constrainBarRegions(rects, fit.strip, fit.boundary) : rects
-				}).catch(() => {});
+				const tb = taskbarBand.current;
+				const painted = fit
+					? constrainBarRegions(rects, fit.strip, fit.boundary)
+					: tb
+						? constrainEdgeRegions(rects, tb.strip, tb.edge)
+						: rects;
+				if (fit) {
+					for (const card of document.querySelectorAll<HTMLElement>(".status-tooltip.quota-hover > .qh")) {
+						const box = card.getBoundingClientRect();
+						if (!card.offsetWidth) continue;
+						const zoom = box.width / card.offsetWidth;
+						const pad = 6 * zoom;
+						// The card starts in MyFinder's 8px gap. Keep its edge light
+						// visible there without extending the region over the bar.
+						const left = Math.max(0, Math.floor(box.left - pad));
+						const right = Math.min(window.innerWidth, Math.ceil(box.right + pad));
+						const top = Math.max(0, Math.ceil(fit.boundary - 8 * zoom), Math.floor(box.top - pad));
+						const bottom = Math.min(window.innerHeight, Math.ceil(fit.boundary), Math.ceil(box.bottom + pad));
+						if (right > left && bottom > top) {
+							painted.push({ x: left, y: top, width: right - left, height: bottom - top });
+						}
+					}
+				}
+				invoke("set_window_region", { rects: painted }).catch(() => {});
 			}),
 		[]
 	);
-	const sendFittedRegion = useMemo(() => createRegionSender((rects) => {
-		const fit = barConstraint.current;
-		invoke("set_window_region", { rects: fit ? constrainBarRegions(rects, fit.strip, fit.boundary) : rects }).catch(() => {});
-	}, 0), []);
 
 	// Recomputes the notch window's region from the pill's target box and the
 	// floating parts drawn around it, and sends it if it changed. Reads only
@@ -761,6 +984,10 @@ function App() {
 			const r = row.getBoundingClientRect();
 			wanted.push({ x: r.left, y: r.top, width: r.width, height: r.height });
 		}
+		if (taskbarStripRef.current) {
+			const r = taskbarStripRef.current.getBoundingClientRect();
+			wanted.push({ x: r.left, y: r.top, width: r.width, height: r.height });
+		}
 		// Each floating part, padded to cover what it paints outside its box: a
 		// tooltip card's shadow reaches 20px out plus a 6px drop, a bubble's
 		// glow less, and the screen corners nothing.
@@ -768,11 +995,12 @@ function App() {
 			...measureElements([
 				[".activity-bubble", 16],
 				[".status-tooltip", 28],
+				[".taskbar-popup", 12],
 				[".screen-corner", 0]
 			])
 		);
-		if (barConstraint.current) sendFittedRegion(wanted);
-		else sendNotchRegion(wanted);
+		// One sender owns the native region, including timers from the previous mode.
+		sendNotchRegion(wanted, barConstraint.current || taskbarBand.current ? 0 : 700);
 	};
 	const [systemSettingsReady, setSystemSettingsReady] = useState(false);
 	const [waitForStartupSplash, setWaitForStartupSplash] = useState(false);
@@ -787,12 +1015,25 @@ function App() {
 	const [quotaCompact, setQuotaCompact] = useState(
 		() => localStorage.getItem("bloom-quota-compact") === "true"
 	);
+	// The taskbar strip's own expanded space. The notch's open/bloomMode
+	// state belongs to the pill, which taskbar mode does not paint.
+	const [taskbarPanelOpen, setTaskbarPanelOpen] = useState(false);
 
 	const isAnyInteraction = isHovered || isNotchHovered || isEdgeHovered;
 	const isHidden =
 		myfinderIdleHidden(myfinder, isOpen || quotaPinned, isNotchHovered) || (!startupAnimating && !integrated &&
-		((notchMode === "smart" && isOverlapped && interactionState === "none") ||
-			(notchMode === "peek" && interactionState === "none" && !eventPeek && !quotaAlertHold && !quotaPinned)));
+		!taskbarActive &&
+		modeHidden(notchMode, isOverlapped, interactionState, eventPeek, quotaAlertHold, quotaPinned)) ||
+		// Fullscreen or auto-hide taskbars hide the strip while idle, the
+		// same rule smart mode uses for an overlapped notch; the pin keeps
+		// the strip and its controls reachable.
+		(taskbarActive &&
+			taskbarIdleHidden(
+				hostSurface.fullscreen,
+				hostSurface.autoHide,
+				interactionState,
+				quotaPinned
+			));
 
 	useEffect(() => {
 		if (isAnyInteraction) {
@@ -823,7 +1064,7 @@ function App() {
 		const updateRect = () => {
 			if (bloomRef.current && windowLabel === "main") {
 				// Activity bubbles sit beside the pill and must stay clickable too.
-				const rects = [bloomRef.current, finderStripRef.current, musicBubbleRef.current, shelfBubbleRef.current]
+				const rects = [bloomRef.current, finderStripRef.current, taskbarStripRef.current, musicBubbleRef.current, shelfBubbleRef.current]
 					.filter((el): el is NonNullable<typeof el> => el !== null)
 					.map((el) => el.getBoundingClientRect());
 				const left = Math.min(...rects.map((r) => r.left));
@@ -849,12 +1090,16 @@ function App() {
 		const observer = new ResizeObserver(updateRect);
 		if (bloomRef.current) observer.observe(bloomRef.current);
 		if (finderStripRef.current) observer.observe(finderStripRef.current);
+		if (taskbarStripRef.current) observer.observe(taskbarStripRef.current);
+		// The expanded taskbar panel is a second input surface: its first
+		// mount and every content resize must reach the native region.
+		if (taskbarPopupRef.current) observer.observe(taskbarPopupRef.current);
 
 		return () => {
 			window.removeEventListener("resize", updateRect);
 			observer.disconnect();
 		};
-	}, [isExpanded, isHidden, windowLabel, scale, integrated]);
+	}, [isExpanded, isHidden, windowLabel, scale, integrated, taskbarActive, taskbarPanelOpen]);
 
 	useEffect(() => {
 		if (!windowLabel) return;
@@ -934,21 +1179,27 @@ function App() {
 
 		// Has a version key — need async check to know if version changed
 		let interval: any;
+		let cancelled = false;
+		let splashCleanup: (() => void) | undefined;
 		getVersion()
 			.then((currentVersion) => {
+				if (cancelled) return;
 				if (storedVersion !== currentVersion) {
 					// Version changed — splash is coming, wait for it
 					// (splash takes 2800ms so there's plenty of time to register the listener)
-					waitForSplash();
+					splashCleanup = waitForSplash();
 				} else {
 					// Same version — no splash, start immediately
 					interval = proceedWithStartup();
 				}
 			})
 			.catch(() => {
+				if (cancelled) return;
 				interval = proceedWithStartup();
 			});
 		return () => {
+			cancelled = true;
+			splashCleanup?.();
 			if (interval) clearInterval(interval);
 		};
 	}, [windowLabel]);
@@ -1076,11 +1327,8 @@ function App() {
 				const thresholdStr = getVal("bloom-low-battery-threshold", "20");
 				if (thresholdStr) setLowBatteryThreshold(parseInt(thresholdStr as string));
 
-				const nMode = getVal("bloom-notch-mode", "fixed");
-				if (nMode) {
-					const mapped = nMode === "auto-hide" ? "smart" : nMode;
-					setNotchMode(mapped);
-				}
+				const nMode = getVal("bloom-notch-mode");
+				if (nMode) setNotchMode(normalizeNotchMode(nMode));
 
 				if (windowLabel === "main") {
 					const firstRun = localStorage.getItem("bloom-first-run") === null;
@@ -1181,10 +1429,11 @@ function App() {
 			"bloom-media-ambience-enabled": setSettingsAmbienceEnabled,
 			"bloom-media-compact-glow-enabled": setSettingsCompactGlowEnabled,
 			"bloom-media-layout": setMediaLayout,
+			[ONLINE_LYRICS_SETTING_KEY]: applyOnlineLyricsEnabled,
 			"bloom-corners-enabled": setSettingsCornersEnabled,
 			"bloom-scale": setScale,
 			"bloom-low-battery-threshold": setLowBatteryThreshold,
-			"bloom-notch-mode": setNotchMode,
+			"bloom-notch-mode": (v) => setNotchMode(normalizeNotchMode(v)),
 			[QUOTA_HIDDEN_AGENTS_KEY]: (value) => setQuotaHiddenAgents(parseHiddenAgents(value)),
 			"bloom-quota-compact": (value) => setQuotaCompact(String(value) === "true"),
 			"bloom-quota-pinned": (value) => {
@@ -1208,7 +1457,10 @@ function App() {
 			"bloom-time-format-24h": setTimeFormat24h
 		},
         [windowLabel],
-        (key) => { if (key === QUOTA_HIDDEN_AGENTS_KEY) setQuotaHiddenAgents([]); }
+        (key) => {
+			if (key === QUOTA_HIDDEN_AGENTS_KEY) setQuotaHiddenAgents([]);
+			if (key === ONLINE_LYRICS_SETTING_KEY) applyOnlineLyricsEnabled(false);
+		}
     );
 
 	// One owner applies the latest window settings. Superseded splash timers and
@@ -1423,8 +1675,9 @@ function App() {
 		if (e.button !== 0) return;
 		// Text items have no native drag-out; a click copies them.
 		if (item.type !== "file" || !item.path) return;
-		// The remove button must keep receiving its own click; capturing the
-		// pointer on the tile would retarget it.
+		if (shelfSelectMode) return;
+		// The remove/clean buttons must keep receiving their own click; capturing the
+		// pointer on the tile would retarget them.
 		if ((e.target as HTMLElement).closest(".shelf-tile-remove")) return;
 		e.stopPropagation();
 		e.currentTarget.setPointerCapture(e.pointerId);
@@ -1436,8 +1689,14 @@ function App() {
 		if (Math.hypot(e.clientX - st.x, e.clientY - st.y) < 6) return;
 		if (!item.path) return;
 		const path = item.path;
+		const stack = shelfStacks.find((g) => g.memberIds.includes(item.id));
+		const dragPaths = stack
+			? shelfItemsRef.current
+					.filter((s) => stack.memberIds.includes(s.id) && s.type === "file" && s.path)
+					.map((s) => s.path as string)
+			: [path];
 		const icon = shelfThumbs[path]?.thumb ?? shelfDragIcon;
-		if (!icon) return;
+		if (!icon || dragPaths.length === 0) return;
 		st.dragging = true;
 		// Picking an item up is a deliberate act; don't let the post-drop
 		// auto-close fire mid-drag.
@@ -1445,7 +1704,7 @@ function App() {
 		shelfSelfDragRef.current = true;
 		setShelfDragOut(true);
 		const dragStartedAt = Date.now();
-		startDrag({ item: [path], icon })
+		startDrag({ item: dragPaths, icon })
 			.catch((err) => console.error("[shelf] drag out failed:", path, err))
 			.finally(() => {
 				shelfSelfDragRef.current = false;
@@ -1470,6 +1729,12 @@ function App() {
 		// Only this tile's own drag suppresses the click; a stale flag from a
 		// previous tile's drag-out must not swallow it.
 		if (st && st.id === item.id && st.dragging) return;
+		if (shelfSelectMode && item.type === "file") {
+			setSelectedShelfIds((prev) =>
+				prev.includes(item.id) ? prev.filter((id) => id !== item.id) : [...prev, item.id]
+			);
+			return;
+		}
 		openShelfItem(item);
 	};
 
@@ -1623,6 +1888,12 @@ function App() {
 	};
 
 	const removeShelfItem = (id: string) => {
+		setSelectedShelfIds((prev) => prev.filter((x) => x !== id));
+		setShelfStacks((prev) =>
+			prev
+				.map((g) => ({ ...g, memberIds: g.memberIds.filter((m) => m !== id) }))
+				.filter((g) => g.memberIds.length >= 2)
+		);
 		const next = shelfItems.filter((i) => i.id !== id);
 		setShelfItems(next);
 		if (next.length === 0 && bloomMode === "shelf") {
@@ -2042,6 +2313,78 @@ function App() {
 	// sets the selection before opening, and the pin rides the shared notch
 	// pin so pointer-leave release defers exactly like a Wi-Fi password.
 	const [quotaSelected, setQuotaSelected] = useState<string | undefined>(undefined);
+	const additions = useAdditionsSettings();
+	const addVals = additions.values;
+	const [toolsOpen, setToolsOpen] = useState(false);
+	const [activeTool, setActiveTool] = useState<ToolMenuId | null>(null);
+	const [privacyActive, setPrivacyActive] = useState(false);
+	const [wdaApplied, setWdaApplied] = useState(false);
+	const [quotaWatches, setQuotaWatches] = useState<Record<string, QuotaWatchEntry>>({});
+	const [shelfSelectMode, setShelfSelectMode] = useState(false);
+	const [selectedShelfIds, setSelectedShelfIds] = useState<string[]>([]);
+	const [shelfStacks, setShelfStacks] = useState<ShelfStackGroup[]>([]);
+	const [notices, setNotices] = useState<NoticeToast[]>([]);
+
+	useEffect(() => {
+		if (!anyToolsEnabled(addVals)) {
+			setToolsOpen(false);
+			setActiveTool(null);
+		}
+	}, [addVals]);
+
+	useEffect(() => {
+		if (!addVals.presentationEnabled && privacyActive) {
+			setPrivacyActive(false);
+		}
+	}, [addVals.presentationEnabled, privacyActive]);
+
+	useEffect(() => {
+		const active = privacyActive && addVals.presentationEnabled;
+		invoke<boolean>("set_presentation_privacy_state", {
+			presentationActive: active,
+			wdaEnabled: addVals.wdaCaptureExclusion
+		})
+			.then((ok) => setWdaApplied(active && addVals.wdaCaptureExclusion && ok))
+			.catch(() => setWdaApplied(false));
+	}, [privacyActive, addVals.presentationEnabled, addVals.wdaCaptureExclusion]);
+
+	useEffect(() => {
+		if (!addVals.quotaWatchEnabled) return;
+		setQuotaWatches((prev) => {
+			const { next, newlyReadyIds } = evaluateQuotaWatches(prev, quotaReadings, Date.now());
+			if (newlyReadyIds.length > 0) {
+				setNotices((q) => {
+					let updated = q;
+					for (const id of newlyReadyIds) {
+						updated = enqueueNotice(updated, {
+							id: `quota-ready-${id}`,
+							kind: "quota",
+							title: `${privacyActive ? "Agent" : agentName(id)} quota ready (< 100%)`,
+							createdAt: Date.now()
+						});
+					}
+					return updated;
+				});
+			}
+			return next;
+		});
+	}, [addVals.quotaWatchEnabled, quotaReadings, privacyActive]);
+
+	useEffect(() => {
+		if (notices.length === 0) return;
+		const id = window.setInterval(() => {
+			setNotices((q) => pruneExpiredNotices(q, Date.now()));
+		}, 1000);
+		return () => window.clearInterval(id);
+	}, [notices.length]);
+
+	const handleArmQuotaWatch = useCallback((agentId: string) => {
+		setQuotaWatches((prev) => ({ ...prev, [agentId]: { status: "armed" } }));
+	}, []);
+
+	const handleDisarmQuotaWatch = useCallback((agentId: string) => {
+		setQuotaWatches((prev) => ({ ...prev, [agentId]: { status: "idle" } }));
+	}, []);
 	// Measured content height of the quota space, in the pill's own CSS px.
 	// The observer watches `.qs`, not the scroll viewport, so the cap never
 	// feeds back into the requested height.
@@ -2164,6 +2507,9 @@ function App() {
 	// The pinned agent's compact ring badge on the collapsed hover row, or
 	// the busiest reading when nothing is pinned yet.
 	const hoverAgent = hoverQuotaAgent(shownQuotaReadings, quotaSelected);
+	// The agent the strip marks as selected. Declared up here because the
+	// taskbar strip markup is built before the notch block reads it.
+	const stripSelectedId = hoverAgent?.id;
 	useEffect(() => {
 		setQuotaAlertHold(quotaUrgent);
 	}, [quotaUrgent]);
@@ -2319,6 +2665,39 @@ function App() {
 		releaseNotchHover();
 	};
 
+	const openToolFromNotch = useCallback(
+		(tool: ToolMenuId | null) => {
+			setActiveTool(tool);
+			setToolsOpen(true);
+			if (quotaCompact) {
+				handleQuotaCompact(false);
+			}
+			setIsOpen(true);
+			setBloomMode("quotas");
+		},
+		[quotaCompact, handleQuotaCompact]
+	);
+
+	const handleCreateShelfStack = () => {
+		const validIds = selectedShelfIds.filter((id) =>
+			shelfItems.some((item) => item.id === id && item.type === "file")
+		);
+		if (validIds.length < 2) return;
+		const group: ShelfStackGroup = {
+			id: `stack-${Date.now()}`,
+			name: `Stack (${validIds.length} files)`,
+			memberIds: validIds
+		};
+		setShelfStacks((prev) => [
+			...prev
+				.map((g) => ({ ...g, memberIds: g.memberIds.filter((m) => !validIds.includes(m)) }))
+				.filter((g) => g.memberIds.length >= 2),
+			group
+		]);
+		setSelectedShelfIds([]);
+		setShelfSelectMode(false);
+	};
+
 	// In peek mode, briefly show the notch when a new track starts or playback
 	// resumes. The notch itself never switches views for media; the collapsed
 	// pill follows the live-activity rule below.
@@ -2405,58 +2784,90 @@ function App() {
 			.catch(() => {});
 	}, []);
 
-	// Poll system metrics for status widgets
+	// Poll system metrics for status widgets. An unconfigured widget has no
+	// readout to fill, so its IPC command is skipped; a strip with none of them
+	// installs no timer at all.
 	useEffect(() => {
+		const ids = [...statusWidgets.left, ...statusWidgets.right];
+		const wantsCpu = ids.includes("cpu");
+		const wantsDisk = ids.includes("disk");
+		const wantsNet = ids.includes("net");
+		if (!wantsCpu && !wantsDisk && !wantsNet) return;
 		const fetchMetrics = () => {
-			invoke<number>("get_cpu_usage")
-				.then(setCpuUsage)
-				.catch((e) => console.warn("CPU:", e));
-			invoke<number>("get_disk_space")
-				.then(setDiskSpace)
-				.catch((e) => console.warn("Disk:", e));
-			invoke<[number, number]>("get_network_speed")
-				.then(([up, down]) => {
-					setNetUpSpeed(up);
-					setNetDownSpeed(down);
-				})
-				.catch(() => {});
+			if (wantsCpu) {
+				invoke<number>("get_cpu_usage")
+					.then(setCpuUsage)
+					.catch((e) => console.warn("CPU:", e));
+			}
+			if (wantsDisk) {
+				invoke<number>("get_disk_space")
+					.then(setDiskSpace)
+					.catch((e) => console.warn("Disk:", e));
+			}
+			if (wantsNet) {
+				invoke<[number, number]>("get_network_speed")
+					.then(([up, down]) => {
+						setNetUpSpeed(up);
+						setNetDownSpeed(down);
+					})
+					.catch(() => {});
+			}
 		};
 		fetchMetrics();
 		const interval = setInterval(fetchMetrics, 3000);
 		return () => clearInterval(interval);
-	}, []);
+	}, [statusWidgets]);
 
 	// Native Windows Media Controls - Listen for updates from background worker
 	useEffect(() => {
 		const unlisten = listen<MediaInfo>("media-update", (event) => {
 			const info = event.payload;
 			if (!info) return;
+			// A sheet paints only when it belongs to the entry this payload
+			// names. An out-of-order sheet for the previous key is dropped
+			// rather than attached to the track that replaced it.
+			const accepted: MediaInfo =
+				info.lyrics && info.lyrics.track_id !== (info.track_key ?? "")
+					? { ...info, lyrics: null }
+					: info;
+
+			// A track identity change opens a new revision window even while
+			// lyrics are closed. This runs per event, not per render, so a
+			// batched A -> B -> A still invalidates the first A.
+			const nextLyricsKey = `${accepted.target_generation ?? ""}\u0000${accepted.track_key ?? ""}`;
+			if (nextLyricsKey !== lastMediaLyricsKey.current) {
+				lastMediaLyricsKey.current = nextLyricsKey;
+				bumpLyricsRevision();
+				clearSingleLyrics();
+			}
 
 			setMediaInfo((prev) => {
 				// Find if artwork changed by checking the first element
 				const prevArt = prev.artwork?.[0];
-				const nextArt = info.artwork?.[0];
+				const nextArt = accepted.artwork?.[0];
 				const artChanged = prevArt !== nextArt;
 
 				if (
-					prev.title === info.title &&
-					prev.artist === info.artist &&
-					prev.is_playing === info.is_playing &&
-					prev.has_media === info.has_media &&
-					prev.target_generation === info.target_generation &&
-					JSON.stringify(prev.lyrics) === JSON.stringify(info.lyrics) &&
+					prev.title === accepted.title &&
+					prev.artist === accepted.artist &&
+					prev.is_playing === accepted.is_playing &&
+					prev.has_media === accepted.has_media &&
+					prev.target_generation === accepted.target_generation &&
+					prev.track_key === accepted.track_key &&
+					prev.lyrics_lookup_eligible === accepted.lyrics_lookup_eligible &&
+					JSON.stringify(prev.lyrics) === JSON.stringify(accepted.lyrics) &&
 					!artChanged &&
-					prev.position_ms === info.position_ms &&
-					prev.duration_ms === info.duration_ms
+					prev.position_ms === accepted.position_ms &&
+					prev.duration_ms === accepted.duration_ms
 				) {
 					return prev;
 				}
 
 				// Update playing state separately for the hook triggers
-				setIsPlaying(info.is_playing);
+				setIsPlaying(accepted.is_playing);
 
-				if (info.artwork && info.artwork.length > 0) {
-					const newArt = info.artwork[0];
+				if (accepted.artwork && accepted.artwork.length > 0) {
+					const newArt = accepted.artwork[0];
 					setAlbumArtUrl((prev) => {
 						if (prev !== newArt) {
 							setAlbumArtKey((k) => k + 1);
@@ -2468,14 +2879,14 @@ function App() {
 					setAlbumArtUrl(null);
 				}
 
-				return info;
+				return accepted;
 			});
 		});
 
 		return () => {
 			unlisten.then((fn) => fn());
 		};
-	}, []);
+	}, [bumpLyricsRevision, clearSingleLyrics]);
 
 	// Media controls via Tauri commands
 	/* Unused saveAndBroadcast removed to fix TS build error */
@@ -2590,9 +3001,20 @@ function App() {
 	// the widget's side instead, level with the widget. A quota strip mark
 	// passes `under` so its card stays beneath the mark it belongs to.
 	const showStatusTooltip = useCallback(
-		(id: string, widget: HTMLElement, under = false) => {
+		(id: string, widget: HTMLElement, under = false, delay = 400) => {
 			if (statusTooltipTimerRef.current) clearTimeout(statusTooltipTimerRef.current);
-			statusTooltipTimerRef.current = setTimeout(() => {
+			const open = () => {
+				// The taskbar strip has no pill to measure against: the card
+				// simply opens away from the taskbar's own edge.
+				if (taskbarActive) {
+					const away = taskbarPopupSide(taskbarEdge ?? "bottom");
+					setStatusTooltip({
+						id,
+						side: away === "up" ? "above" : away === "down" ? "below" : away,
+						offset: 8
+					});
+					return;
+				}
 				const pill = bloomRef.current?.getBoundingClientRect();
 				const own = widget.getBoundingClientRect();
 				// Client rects are zoomed by the notch scale; offsets are not.
@@ -2608,9 +3030,15 @@ function App() {
 					const gap = (own.left - pill.left) / scale;
 					setStatusTooltip({ id, side: "left", offset: Math.max(0, gap) + 10 });
 				}
-			}, 400);
+			};
+			if (delay <= 0) {
+				statusTooltipTimerRef.current = null;
+				open();
+				return;
+			}
+			statusTooltipTimerRef.current = setTimeout(open, delay);
 		},
-		[scale, isOpen]
+		[scale, isOpen, taskbarActive, taskbarEdge]
 	);
 
 	const hideStatusTooltip = useCallback(() => {
@@ -2618,6 +3046,40 @@ function App() {
 		statusTooltipTimerRef.current = null;
 		setStatusTooltip(null);
 	}, []);
+	const hideStatusTooltipAfterMove = useCallback(() => {
+		if (statusTooltipTimerRef.current) clearTimeout(statusTooltipTimerRef.current);
+		statusTooltipTimerRef.current = setTimeout(() => {
+			statusTooltipTimerRef.current = null;
+			setStatusTooltip(null);
+		}, 300);
+	}, []);
+
+	// The per-arc card belongs to one visible mark. A snapshot that drops the
+	// agent or its two-window association, privacy, an open dropdown, a hidden
+	// strip, or leaving the taskbar host all end it before it can linger.
+	const clearTaskbarArcFocus = useCallback(() => setTaskbarArcFocus(null), []);
+	useEffect(() => {
+		if (!taskbarArcFocus) return;
+		const agent = shownQuotaReadings.find((a) => a.id === taskbarArcFocus.id);
+		if (agent && agentArcs(agent)[taskbarArcFocus.arc]) return;
+		clearTaskbarArcFocus();
+		hideStatusTooltip();
+	}, [taskbarArcFocus, shownQuotaReadings, clearTaskbarArcFocus, hideStatusTooltip]);
+	useEffect(() => {
+		if (!privacyActive) return;
+		clearTaskbarArcFocus();
+		hideStatusTooltip();
+	}, [privacyActive, clearTaskbarArcFocus, hideStatusTooltip]);
+	useEffect(() => {
+		if (!taskbarPanelOpen) return;
+		clearTaskbarArcFocus();
+		hideStatusTooltip();
+	}, [taskbarPanelOpen, clearTaskbarArcFocus, hideStatusTooltip]);
+	// A host edge change moves the marks and flips the card's opening side.
+	useEffect(() => {
+		clearTaskbarArcFocus();
+		hideStatusTooltip();
+	}, [taskbarEdge, clearTaskbarArcFocus, hideStatusTooltip]);
 
 	// Widgets unmount when the notch collapses, without a mouse leave, and an
 	// open card is placed for the notch's shape when it opened. MyFinder's bar
@@ -2625,14 +3087,24 @@ function App() {
 	// is already over a mark, so clearing on every change there swallowed the
 	// first hover and only a move between marks brought a card back.
 	useEffect(() => {
-		if (!integrated) hideStatusTooltip();
-	}, [integrated, isHovered, isOpen, hideStatusTooltip]);
+		if (!integrated && !taskbarActive) {
+			hideStatusTooltip();
+			clearTaskbarArcFocus();
+		}
+	}, [integrated, taskbarActive, isHovered, isOpen, hideStatusTooltip, clearTaskbarArcFocus]);
 
 	// An open panel covers the bar, and a hidden bar takes its marks away, so
 	// neither may keep a card alive without a pointer on the mark.
 	useEffect(() => {
 		if (integrated && (isOpen || isHidden)) hideStatusTooltip();
-	}, [integrated, isOpen, isHidden, hideStatusTooltip]);
+		// The taskbar strip keeps its marks mounted while retracted, so a
+		// card or panel a fullscreen or auto-hide flip stranded must go too.
+		if (taskbarActive && isHidden) {
+			hideStatusTooltip();
+			clearTaskbarArcFocus();
+			setTaskbarPanelOpen(false);
+		}
+	}, [integrated, taskbarActive, isOpen, isHidden, hideStatusTooltip, clearTaskbarArcFocus]);
 
 	useLayoutEffect(() => {
 		const el = pillClusterRef.current;
@@ -2669,11 +3141,19 @@ function App() {
 	};
 
 	// Where a status tooltip card sits and how it slides in, by placement.
-	const statusTooltipMotion = (side: "below" | "left" | "right", offset: number) => {
+	const statusTooltipMotion = (side: "below" | "above" | "left" | "right", offset: number) => {
 		if (side === "below") {
 			return {
 				style: { top: `calc(100% + ${offset}px)`, left: "50%" },
 				hidden: { opacity: 0, x: "-50%", y: -4 },
+				shown: { opacity: 1, x: "-50%", y: 0 }
+			};
+		}
+		if (side === "above") {
+			// A bottom-edge taskbar opens its cards upward, off the strip.
+			return {
+				style: { bottom: `calc(100% + ${offset}px)`, left: "50%" },
+				hidden: { opacity: 0, x: "-50%", y: 4 },
 				shown: { opacity: 1, x: "-50%", y: 0 }
 			};
 		}
@@ -2716,6 +3196,7 @@ function App() {
 								animate={placed.shown}
 								exit={placed.hidden}
 								transition={{ duration: 0.15 }}
+								onUpdate={() => updateNotchRegion()}
 							>
 								{tooltip}
 							</motion.div>
@@ -2783,6 +3264,590 @@ function App() {
 		return `${(bytes / (1024 * 1024)).toFixed(1)}M`;
 	};
 
+	// --- Windows taskbar strip (phase 3) ----------------------------------
+	// All coordinates are the window's own CSS pixels: the strip renders
+	// outside the zoom wrapper, so the slot needs no division by the notch
+	// scale, and the band handed to the region sender is already in window
+	// px. The slot never covers the tray; content that exceeds it clamps
+	// inside (stripLayout), so nothing overflows at any width, 320px
+	// included.
+	const taskbarSlot: TaskbarBox | null =
+		taskbarActive && hostSurface.slot ? hostSurface.slot : null;
+	const taskbarFit =
+		taskbarSlot && !taskbarVertical
+			? fitTaskbarMarks(
+					shownQuotaReadings,
+					Math.max(0, taskbarSlot.w - TASKBAR_EXPAND_RESERVE - 8),
+					TASKBAR_SEGMENT
+				)
+			: null;
+	const taskbarStack =
+		taskbarSlot && taskbarVertical
+			? fitTaskbarStack(shownQuotaReadings.length, taskbarSlot.h)
+			: null;
+	const taskbarContent =
+		taskbarSlot === null
+			? null
+			: taskbarVertical
+				? {
+						w: taskbarSlot.w,
+						h:
+							taskbarStack?.stage === "dot"
+								? TASKBAR_MORE_HEIGHT
+								: (taskbarStack?.shown ?? 0) * TASKBAR_ROW_HEIGHT +
+									(taskbarStack && taskbarStack.hidden > 0 ? TASKBAR_MORE_HEIGHT : 0)
+					}
+				: {
+						w:
+							housingWidth(
+								taskbarFit?.shown ?? [],
+								"marks",
+								0,
+								TASKBAR_SEGMENT
+							) +
+							(taskbarFit && taskbarFit.hidden > 0 ? MORE_WIDTH : 0) +
+							TASKBAR_EXPAND_RESERVE +
+							8,
+						h: taskbarSlot.h
+					};
+	const taskbarLayout =
+		taskbarSlot && taskbarContent
+			? stripLayout(taskbarEdge ?? "bottom", taskbarSlot, taskbarContent)
+			: null;
+	const taskbarBox =
+		taskbarLayout === null
+			? null
+			: (clampToBox(taskbarLayout.box, {
+					x: 0,
+					y: 0,
+					w: window.innerWidth,
+					h: window.innerHeight
+				}) ?? taskbarLayout.box);
+	taskbarBand.current =
+		taskbarActive && taskbarBox !== null
+			? {
+					strip: {
+						x: taskbarBox.x,
+						y: taskbarBox.y,
+						width: taskbarBox.w,
+						height: taskbarBox.h
+					},
+					edge: taskbarEdge ?? "bottom"
+				}
+			: null;
+
+	// Fullscreen and auto-hide retract the strip toward its own edge, so the
+	// animating box leaves the window and the input region follows the paint.
+	const taskbarStripVisible = taskbarActive && !isHidden && shownQuotaReadings.length > 0;
+	const taskbarShift = taskbarActive && isHidden
+		? taskbarEdge === "bottom"
+			? { y: (taskbarBox?.h ?? 0) + 12, x: 0 }
+			: taskbarEdge === "top"
+				? { y: -((taskbarBox?.h ?? 0) + 12), x: 0 }
+				: {
+						x:
+							taskbarEdge === "left"
+								? -((taskbarBox?.w ?? 0) + 12)
+								: (taskbarBox?.w ?? 0) + 12,
+						y: 0
+					}
+		: { x: 0, y: 0 };
+
+	const openTaskbarPanel = () => {
+		setTaskbarArcFocus(null);
+		hideStatusTooltip();
+		setTaskbarPanelOpen(true);
+	};
+	const closeTaskbarPanel = () => {
+		setToolsOpen(false);
+		setActiveTool(null);
+		setTaskbarPanelOpen(false);
+	};
+	useEffect(() => {
+		if (!taskbarActive) setTaskbarPanelOpen(false);
+	}, [taskbarActive]);
+
+	const [petDockState, setPetDockState] = useState<
+		Record<string, { docked: boolean; dropHot: boolean; ringPop: boolean }>
+	>({});
+	const petDragRef = useRef<{ agent: string; startX: number; startY: number; fired: boolean } | null>(null);
+	const suppressMarkClickRef = useRef<string | null>(null);
+
+	useEffect(() => {
+		let disposed = false;
+		let unlisten: (() => void) | undefined;
+		listen<Record<string, { docked: boolean; dropHot: boolean; ringPop: boolean }>>("pet-dock-state", (ev) => {
+			if (!disposed) setPetDockState(ev.payload ?? {});
+		})
+			.then((fn) => {
+				if (disposed) fn();
+				else unlisten = fn;
+			})
+			.catch(() => {});
+		return () => {
+			disposed = true;
+			unlisten?.();
+		};
+	}, []);
+
+	useEffect(() => {
+		const publish = () => {
+			const stripEl = taskbarStripRef.current;
+			if (!taskbarStripVisible || !stripEl) {
+				invoke("publish_pet_dock_slots", { strip: null, slots: {} }).catch(() => {});
+				return;
+			}
+			const toRect = (r: DOMRect) => ({ x: r.left, y: r.top, w: r.width, h: r.height });
+			const slots: Record<string, { x: number; y: number; w: number; h: number }> = {};
+			for (const id of ["claude", "codex"]) {
+				const el = stripEl.querySelector<HTMLElement>(`[data-testid="taskbar-quota-mark-${id}"]`);
+				if (el) slots[id] = toRect(el.getBoundingClientRect());
+			}
+			invoke("publish_pet_dock_slots", { strip: toRect(stripEl.getBoundingClientRect()), slots }).catch(() => {});
+		};
+		const raf = requestAnimationFrame(publish);
+		const timer = taskbarStripVisible ? window.setInterval(publish, 2000) : undefined;
+		return () => {
+			cancelAnimationFrame(raf);
+			if (timer !== undefined) window.clearInterval(timer);
+		};
+	}, [taskbarStripVisible, taskbarBox?.x, taskbarBox?.y, taskbarBox?.w, taskbarBox?.h, shownQuotaReadings]);
+
+	// The panel opens away from the edge and clamps inside the window along
+	// its opening axis. Like the MyDockFinder dropdown, it sizes to the quota
+	// content (up to a cap) instead of a fixed width, so a wide agent row
+	// never overflows its own panel.
+	const taskbarPopupStyle: CSSProperties | undefined = (() => {
+		if (!taskbarActive || taskbarBox === null || taskbarEdge === null) return undefined;
+		const gap = 8;
+		const windowW = window.innerWidth;
+		const windowH = window.innerHeight;
+		const cap = (available: number) => Math.max(240, Math.min(620, available));
+		const content = (maxWidth: number) =>
+			({
+				width: "max-content",
+				maxWidth,
+				// `.qs` keeps its ring row at max-content but wraps or ellipsizes
+				// inside this cap; the panel itself then never scrolls sideways.
+				"--qs-max-w": `${maxWidth - 16}px`
+			}) as CSSProperties;
+		switch (taskbarEdge) {
+			case "bottom":
+			case "top": {
+				const left = Math.max(8, Math.min(taskbarBox.x, windowW - 240));
+				const maxWidth = cap(windowW - left - gap);
+				return {
+					left,
+					...content(maxWidth),
+					...(taskbarEdge === "bottom"
+						? {
+								bottom: windowH - taskbarBox.y + gap,
+								maxHeight: Math.max(120, taskbarBox.y - gap * 2)
+							}
+						: {
+								top: taskbarBox.y + taskbarBox.h + gap,
+								maxHeight: Math.max(
+									120,
+									windowH - (taskbarBox.y + taskbarBox.h) - gap * 2
+								)
+							})
+				};
+			}
+			case "left": {
+				const left = taskbarBox.x + taskbarBox.w + gap;
+				const maxWidth = cap(windowW - left - gap);
+				return {
+					left,
+					top: taskbarBox.y,
+					maxHeight: Math.max(120, windowH - taskbarBox.y - gap * 2),
+					...content(maxWidth)
+				};
+			}
+			case "right": {
+				const right = windowW - taskbarBox.x + gap;
+				const maxWidth = cap(taskbarBox.x - gap * 2);
+				return {
+					right,
+					top: taskbarBox.y,
+					maxHeight: Math.max(120, windowH - taskbarBox.y - gap * 2),
+					...content(maxWidth)
+				};
+			}
+		}
+	})();
+
+	// One mark of the taskbar strip: the ring tile at rest, inline name +
+	// 5h/weekly expansion on hover, and the per-arc card opening away from the edge.
+	const taskbarMark = (a: QuotaAgent, inlineExpand: boolean) => {
+		const inline = taskbarInlineLimits(a);
+		const arcs = agentArcs(a);
+		const arcReady = arcs.upper !== undefined && arcs.lower !== undefined;
+		const focus = taskbarArcFocus?.id === a.id ? taskbarArcFocus.arc : undefined;
+		const focusedArc =
+			focus !== undefined && !privacyActive && !taskbarPanelOpen ? arcs[focus] : undefined;
+		const arcTooltipId =
+			focus !== undefined && focusedArc !== undefined ? `taskbar-arc-${a.id}-${focus}` : undefined;
+		const showArc = (arc: QuotaArcSide, target: SVGPathElement) => {
+			if (privacyActive || taskbarPanelOpen) return;
+			const item = target.closest<HTMLElement>(".notch-quota-item");
+			if (!item) return;
+			setTaskbarArcFocus((current) =>
+				current?.id === a.id && current.arc === arc ? current : { id: a.id, arc }
+			);
+			// Switching tracks is instant once this card is the open one; the
+			// first hover keeps the shared delay so it cannot flash on a pass.
+			showStatusTooltip(
+				`taskbar-arc-${a.id}-${arc}`,
+				item,
+				true,
+				statusTooltip?.id.startsWith("taskbar-arc-") ? 0 : 400
+			);
+		};
+		return (
+			<div
+				key={a.id}
+				className="notch-quota-item"
+				onMouseLeave={(event) => {
+					// The card is a child of this item, so this leave only runs
+					// when the pointer left both. Moving straight to another mark
+					// lets that mark's enter own the next card instead of racing a
+					// hide timer against it.
+					const next = event.relatedTarget;
+					const intoMark = next instanceof Element && next.closest(".notch-quota-item") !== null;
+					if (!intoMark) hideStatusTooltip();
+					if (focus !== undefined) {
+						setTaskbarArcFocus((current) => (current?.id === a.id ? null : current));
+					}
+				}}
+			>
+				{(() => {
+					const petDock = petDockState[a.id];
+					const petStateAttr = petDock
+						? petDock.dropHot
+							? "drop-hot"
+							: !petDock.docked
+								? "out"
+								: petDock.ringPop
+									? "pop"
+									: "docked"
+						: undefined;
+					return (
+				<button
+					type="button"
+					className={`notch-quota-mark${a.id === stripSelectedId ? " selected" : ""}`}
+					data-state={privacyActive ? "protected" : a.state}
+					data-pet-state={petStateAttr}
+					tabIndex={0}
+					onMouseDown={(e) => e.preventDefault()}
+					onPointerDown={(e) => {
+						if (e.button !== 0 || !petDock?.docked) return;
+						petDragRef.current = { agent: a.id, startX: e.clientX, startY: e.clientY, fired: false };
+						try {
+							e.currentTarget.setPointerCapture(e.pointerId);
+						} catch {}
+					}}
+					onPointerMove={(e) => {
+						const d = petDragRef.current;
+						if (!d || d.agent !== a.id || d.fired) return;
+						if (Math.hypot(e.clientX - d.startX, e.clientY - d.startY) > 4) {
+							d.fired = true;
+							suppressMarkClickRef.current = a.id;
+							try {
+								e.currentTarget.releasePointerCapture(e.pointerId);
+							} catch {}
+							invoke("request_pet_undock", {
+								agent: a.id,
+								clientX: e.clientX,
+								clientY: e.clientY
+							}).catch(() => {});
+						}
+					}}
+					onPointerUp={() => {
+						if (petDragRef.current?.agent === a.id) petDragRef.current = null;
+					}}
+					onPointerCancel={() => {
+						if (petDragRef.current?.agent === a.id) petDragRef.current = null;
+					}}
+					// One gesture, like the strip background and the Windows
+					// taskbar: the mark opens, and the same mark closes. A
+					// double click was unreachable from the keyboard and left
+					// the second activation doing nothing.
+					onClick={(e) => {
+						e.stopPropagation();
+						if (suppressMarkClickRef.current === a.id) {
+							suppressMarkClickRef.current = null;
+							return;
+						}
+						if (taskbarPanelOpen && stripSelectedId === a.id) {
+							closeTaskbarPanel();
+							return;
+						}
+						setQuotaSelected(a.id);
+						openTaskbarPanel();
+					}}
+					aria-label={
+						privacyActive
+							? "Protected agent"
+							: inline.items
+								? `${agentName(a.id)}, ${inline.items.map((i) => `${i.label} ${i.used}%`).join(", ")}`
+								: `${agentName(a.id)}, ${inline.text}`
+					}
+					aria-expanded={taskbarPanelOpen && stripSelectedId === a.id}
+					data-testid={`taskbar-quota-mark-${a.id}`}
+				>
+					{privacyActive ? (
+						<EyeOff size={12} aria-hidden="true" />
+					) : (
+						<QuotaRingMark
+							a={a}
+							arcHover={
+								arcReady
+									? {
+											onEnter: showArc,
+											active: focus,
+											testIdPrefix: `taskbar-arc-${a.id}`
+										}
+									: undefined
+							}
+						/>
+					)}
+					{inlineExpand && (
+						<span className="quota-seg-reveal" aria-hidden="true">
+							<span className="quota-seg-reveal-inner">
+								<span className="quota-seg-name">
+									{privacyActive ? "Protected" : agentName(a.id)}
+								</span>
+								<span className="quota-seg-limits">
+									{privacyActive ? (
+										<span className="quota-seg-status">Hidden</span>
+									) : inline.items ? (
+										inline.items.map((item, idx) => (
+											<span key={item.label} className="quota-seg-limit">
+												{idx > 0 && <span className="quota-seg-sep">·</span>}
+												<span className="quota-seg-win">{item.label}</span>
+												<span className="quota-seg-num" data-band={band(item.used)}>
+													{item.used}%
+												</span>
+											</span>
+										))
+									) : (
+										<span className="quota-seg-status" data-state={inline.status}>
+											{inline.text}
+										</span>
+									)}
+								</span>
+							</span>
+						</span>
+					)}
+				</button>
+					);
+				})()}
+				<AnimatePresence>
+					{focusedArc &&
+						arcTooltipId &&
+						statusTooltip?.id === arcTooltipId &&
+						(() => {
+							const placed = statusTooltipMotion(statusTooltip.side, statusTooltip.offset);
+							return (
+								<motion.div
+									className="status-tooltip quota-hover quota-arc-hover"
+									style={placed.style}
+									initial={placed.hidden}
+									animate={placed.shown}
+									// The focused card is replaced between marks: no
+									// exit frame may leave a second window's rows on
+									// screen under the new mark.
+									transition={{ duration: 0.15 }}
+									onUpdate={() => reportNotchRect.current()}
+								>
+									<QuotaArcCard a={a} arc={focusedArc} />
+								</motion.div>
+							);
+						})()}
+				</AnimatePresence>
+			</div>
+		);
+	};
+
+	// The strip's resting surface: the quota marks inside the anchored box,
+	// the housing click opens the panel, and the strip itself owns hover.
+	const taskbarStrip = taskbarSlot === null ? null : (
+		<motion.div
+			ref={taskbarStripRef}
+			className={`taskbar-strip${taskbarVertical ? " vertical" : ""}`}
+			data-stage={taskbarVertical ? taskbarStack?.stage : taskbarFit?.stage}
+			data-testid="taskbar-quota-strip"
+			style={
+				{
+					left: taskbarBox?.x ?? 0,
+					top: taskbarBox?.y ?? 0,
+					width: taskbarBox?.w ?? 0,
+					height: taskbarBox?.h ?? 0
+				} as CSSProperties
+			}
+			initial={false}
+			animate={{ opacity: taskbarStripVisible ? 1 : 0, ...taskbarShift }}
+			transition={{ duration: reduceMotion ? 0 : 0.14 }}
+			onUpdate={() => reportNotchRect.current()}
+			onMouseEnter={() => {
+				releaseDeferredRef.current = false;
+				setIsNotchHovered(true);
+				setIsHovered(true);
+			}}
+			onMouseLeave={releaseFinderHoverSoon}
+			onClick={(e) => {
+				if (
+					e.target !== e.currentTarget &&
+					!(e.target instanceof Element && e.target.classList.contains("taskbar-pill"))
+				) {
+					return;
+				}
+				e.stopPropagation();
+				if (taskbarPanelOpen) closeTaskbarPanel();
+				else openTaskbarPanel();
+			}}
+		>
+			<div className="taskbar-pill">
+			{!taskbarVertical && taskbarFit && taskbarFit.stage === "dot" && (
+				<button
+					type="button"
+					className="quota-dot"
+					data-band={worstBand(shownQuotaReadings)}
+					tabIndex={0}
+					onMouseDown={(e) => e.preventDefault()}
+					onClick={(e) => {
+						e.stopPropagation();
+						openTaskbarPanel();
+					}}
+					aria-label={`Open quota space. ${taskbarFit.hidden} more agents`}
+					data-testid="taskbar-quota-dot"
+				/>
+			)}
+			{!taskbarVertical &&
+				taskbarFit &&
+				taskbarFit.stage !== "dot" &&
+				taskbarFit.shown.map((a) => taskbarMark(a, true))}
+			{!taskbarVertical && taskbarFit && taskbarFit.stage !== "dot" && taskbarFit.hidden > 0 && (
+				<button
+					type="button"
+					className="quota-seg quota-seg-more"
+					tabIndex={-1}
+					onMouseDown={(e) => e.preventDefault()}
+					onClick={(e) => {
+						e.stopPropagation();
+						openTaskbarPanel();
+					}}
+					aria-label={`Open quota space. ${taskbarFit.hidden} more agents`}
+					data-testid="taskbar-quota-more"
+				>
+					+{taskbarFit.hidden}
+				</button>
+			)}
+			{taskbarVertical && taskbarStack && taskbarStack.stage === "dot" && (
+				<button
+					type="button"
+					className="quota-dot"
+					data-band={worstBand(shownQuotaReadings)}
+					tabIndex={0}
+					onMouseDown={(e) => e.preventDefault()}
+					onClick={(e) => {
+						e.stopPropagation();
+						openTaskbarPanel();
+					}}
+					aria-label={`Open quota space. ${taskbarStack.hidden} agents`}
+					data-testid="taskbar-quota-dot"
+				/>
+			)}
+			{taskbarVertical &&
+				taskbarStack &&
+				taskbarStack.stage !== "dot" &&
+				shownQuotaReadings.slice(0, taskbarStack.shown).map((a) => taskbarMark(a, false))}
+			{taskbarVertical && taskbarStack && taskbarStack.stage === "count" && (
+				<button
+					type="button"
+					className="quota-seg quota-seg-more"
+					tabIndex={-1}
+					onMouseDown={(e) => e.preventDefault()}
+					onClick={(e) => {
+						e.stopPropagation();
+						openTaskbarPanel();
+					}}
+					aria-label={`Open quota space. ${taskbarStack.hidden} more agents`}
+					data-testid="taskbar-quota-more"
+				>
+					+{taskbarStack.hidden}
+				</button>
+			)}
+			</div>
+		</motion.div>
+	);
+
+	// The expanded quota space over the taskbar: the host anchors the window,
+	// so the panel never asks it to resize (reportHeight false).
+	const taskbarPanel =
+		taskbarActive && taskbarPanelOpen ? (
+			<div
+				ref={taskbarPopupRef}
+				className="taskbar-popup"
+				data-testid="taskbar-quota-popup"
+				style={taskbarPopupStyle}
+				onClick={(e) => e.stopPropagation()}
+			>
+				<QuotaPanel
+					// The taskbar dropdown is MyDockFinder's quota menu, not
+					// the standalone ring space: same title, flat rows, bars,
+					// resets, and typography.
+					menu
+					readings={shownQuotaReadings}
+					selected={quotaSelected}
+					onSelect={setQuotaSelected}
+					pinned={quotaPinned}
+					onPin={handleQuotaPin}
+					onCompact={closeTaskbarPanel}
+					onClose={closeTaskbarPanel}
+					emptyHint={
+						quotaHiddenAgents.length > 0 && shownQuotaReadings.length === 0
+							? "All agents are hidden in Settings."
+							: undefined
+					}
+					reportHeight={false}
+					privacyActive={privacyActive}
+					presentationEnabled={addVals.presentationEnabled}
+					onTogglePrivacy={() => setPrivacyActive((p) => !p)}
+					quotaWatchEnabled={addVals.quotaWatchEnabled}
+					quotaWatches={quotaWatches}
+					onArmQuotaWatch={handleArmQuotaWatch}
+					onDisarmQuotaWatch={handleDisarmQuotaWatch}
+					toolsAvailable={anyToolsEnabled(addVals)}
+					toolsOpen={toolsOpen}
+					onToggleTools={() => {
+						setToolsOpen((open) => {
+							const next = !open;
+							if (!next) setActiveTool(null);
+							return next;
+						});
+					}}
+					toolsBody={
+						anyToolsEnabled(addVals) ? (
+							<FlatToolMenu
+								settings={addVals}
+								activeTool={activeTool}
+								onSelectTool={setActiveTool}
+								onCloseTools={() => {
+									setActiveTool(null);
+									setToolsOpen(false);
+								}}
+								isVisible={taskbarPanelOpen}
+								privacyActive={privacyActive}
+								wdaApplied={wdaApplied}
+								onTogglePrivacy={() => setPrivacyActive((p) => !p)}
+							/>
+						) : null
+					}
+				/>
+			</div>
+		) : null;
+
 	// Music mode shows any time we have media info (playing or paused) and music mode setting is enabled
 	const isMusicMode = mediaInfo.has_media && bloomMode === "music" && settingsMusicModeEnabled;
 	// A media session stays reachable on hover after its activity fades, or
@@ -2796,49 +3861,74 @@ function App() {
 		mediaInfo.has_media &&
 		(!musicActivityVisible || !settingsMusicCompactNotch);
 	const showCompactMusicIcons = musicActivity || showMusicOnStatusHover;
-	const quotaIndex = hoverAgent ? shownQuotaReadings.findIndex((a) => a.id === hoverAgent.id) : -1;
-	const quotaPlace =
-		hoverAgent && shownQuotaReadings.length > 1 && quotaIndex >= 0
-			? `${quotaIndex + 1} of ${shownQuotaReadings.length}`
-			: undefined;
 	const quotaBadge =
 		hoverAgent !== undefined ? (
-			<button
+			<div
 				key="quota-badge"
-				type="button"
-				className="notch-quota-badge"
-				data-testid="notch-hover-quota"
-				aria-label={`${agentName(hoverAgent.id)}. Show next agent`}
-				tabIndex={-1}
-				onMouseDown={(e) => e.preventDefault()}
-				onClick={(e) => {
-					e.stopPropagation();
-					const next = nextAgent(shownQuotaReadings, hoverAgent.id);
-					if (next !== undefined) setQuotaSelected(next);
+				className="notch-quota-item notch-quota-badge-anchor"
+				data-tooltip-side={statusTooltip?.id === "quota-hover" ? statusTooltip.side : undefined}
+				style={
+					statusTooltip?.id === "quota-hover"
+						? { "--quota-tooltip-offset": `${statusTooltip.offset}px` } as CSSProperties
+						: undefined
+				}
+				onMouseEnter={(e) => {
+					if (!integrated) showStatusTooltip("quota-hover", e.currentTarget);
 				}}
-				onMouseEnter={(e) => !integrated && showStatusTooltip("quota-hover", e.currentTarget)}
-				onMouseLeave={hideStatusTooltip}
+				onMouseLeave={hideStatusTooltipAfterMove}
+				onFocus={(e) => {
+					if (!integrated) showStatusTooltip("quota-hover", e.currentTarget);
+				}}
+				onBlur={(e) => {
+					if (!e.currentTarget.contains(e.relatedTarget as Node | null)) hideStatusTooltip();
+				}}
+				onKeyDown={(e) => {
+					if (e.key === "Escape" && statusTooltip?.id === "quota-hover") {
+						e.preventDefault();
+						e.stopPropagation();
+						e.currentTarget.querySelector("button")?.focus();
+						hideStatusTooltip();
+					}
+				}}
 			>
-				<AnimatePresence mode="popLayout" initial={false}>
-					<motion.span
-						key={hoverAgent.id}
-						className="notch-quota-mark"
-						initial={{ opacity: 0, scale: 0.92 }}
-						animate={{ opacity: 1, scale: 1 }}
-						exit={{ opacity: 0, scale: 0.92 }}
-						transition={
-							reduceMotion ? { duration: 0 } : { duration: 0.22, ease: [0.16, 1, 0.3, 1] }
-						}
-					>
-						{integrated ? (
-							<span className="quota-chip-mark">
-								<AgentMark id={hoverAgent.id} />
-							</span>
-						) : (
-							<QuotaRingMark a={hoverAgent} />
-						)}
-					</motion.span>
-				</AnimatePresence>
+				<button
+					type="button"
+					className="notch-quota-badge"
+					data-testid="notch-hover-quota"
+					aria-label={`${privacyActive ? "Protected agent" : agentName(hoverAgent.id)}. Show next agent`}
+					aria-expanded={statusTooltip?.id === "quota-hover"}
+					aria-describedby={statusTooltip?.id === "quota-hover" ? `quota-hover-card-${hoverAgent.id}` : undefined}
+					tabIndex={0}
+					onMouseDown={(e) => e.preventDefault()}
+					onClick={(e) => {
+						e.stopPropagation();
+						const next = nextAgent(shownQuotaReadings, hoverAgent.id);
+						if (next !== undefined) setQuotaSelected(next);
+					}}
+				>
+					<AnimatePresence mode="popLayout" initial={false}>
+						<motion.span
+							key={hoverAgent.id}
+							className="notch-quota-mark"
+							initial={{ opacity: 0, scale: 0.92 }}
+							animate={{ opacity: 1, scale: 1 }}
+							exit={{ opacity: 0, scale: 0.92 }}
+							transition={
+								reduceMotion ? { duration: 0 } : { duration: 0.22, ease: [0.16, 1, 0.3, 1] }
+							}
+						>
+							{privacyActive ? (
+								<EyeOff size={12} aria-hidden="true" />
+							) : integrated ? (
+								<span className="quota-chip-mark">
+									<AgentMark id={hoverAgent.id} />
+								</span>
+							) : (
+								<QuotaRingMark a={hoverAgent} />
+							)}
+						</motion.span>
+					</AnimatePresence>
+				</button>
 				<AnimatePresence>
 					{!integrated && statusTooltip?.id === "quota-hover" &&
 						(() => {
@@ -2851,13 +3941,14 @@ function App() {
 									animate={placed.shown}
 									exit={placed.hidden}
 									transition={{ duration: 0.15 }}
+									onUpdate={() => updateNotchRegion()}
 								>
-									<QuotaHoverCard a={hoverAgent} place={quotaPlace} />
+									<QuotaHoverCard a={hoverAgent} privacyActive={privacyActive} />
 								</motion.div>
 							);
 						})()}
 				</AnimatePresence>
-			</button>
+			</div>
 		) : null;
 
 	// The compact quota space is the notch row itself: the agent marks take the
@@ -2870,7 +3961,6 @@ function App() {
 			(quotaPinned && (quotaCompact || bloomMode !== "quotas")));
 	// The strip and the collapsed badge share hoverQuotaAgent, which also
 	// drops a selection that is no longer shown, so both highlight one agent.
-	const stripSelectedId = hoverAgent?.id;
 	const stripRef = useRef<HTMLDivElement>(null);
 	const stripPad = useSlidingPad(stripRef, stripSelectedId, [
 		shownQuotaReadings.length,
@@ -2889,13 +3979,16 @@ function App() {
 		integrated && myfinder.menuRight > 0
 			? (myfinder.menuRight / displayDpi - (window.screen.width - window.innerWidth) / 2) / scale
 			: 0;
+	const stripControlsWidth = anyToolsEnabled(addVals)
+		? STRIP_CONTROLS_WIDTH + 26
+		: STRIP_CONTROLS_WIDTH;
 	const stripRoom =
 		stripMenuRight > 0
 			? (window.innerWidth / scale + restingStripWidthRef.current) / 2 -
 				stripMenuRight -
 				STRIP_MENU_GAP -
 				stripOther -
-				STRIP_CONTROLS_WIDTH
+				stripControlsWidth
 			: Infinity;
 	const stripFit = useMemo(
 		() => fitQuotaStrip(shownQuotaReadings, stripRoom),
@@ -2908,7 +4001,30 @@ function App() {
 		handleQuotaCompact(false);
 	};
 	const quotaStripControls = quotaStripActive ? (
-		<span className="notch-quota-controls">
+		<span
+			className="notch-quota-controls"
+			style={
+				anyToolsEnabled(addVals)
+					? ({ "--quota-controls-width": `${stripControlsWidth}px` } as React.CSSProperties)
+					: undefined
+			}
+		>
+			{anyToolsEnabled(addVals) && (
+				<button
+					type="button"
+					className="notch-quota-ctl"
+					tabIndex={-1}
+					onMouseDown={(e) => e.preventDefault()}
+					onClick={(e) => {
+						e.stopPropagation();
+						openToolFromNotch(null);
+					}}
+					aria-label="Open tools"
+					data-testid="notch-quota-tools"
+				>
+					<Wrench size={12} />
+				</button>
+			)}
 			<button
 				type="button"
 				className="notch-quota-ctl"
@@ -2960,57 +4076,98 @@ function App() {
 		>
 			{!integrated && <div className="qs-pad" {...stripPad.padProps} />}
 			{integrated && stripFit.stage !== "dot" && quotaStripControls}
-			{stripAgents.map((a) => (
-				<button
-					key={a.id}
-					type="button"
-					className={`notch-quota-mark${integrated ? " quota-seg" : ""}${a.id === stripSelectedId ? " selected" : ""}`}
-					data-state={a.state}
-					tabIndex={-1}
-					onMouseDown={(e) => e.preventDefault()}
-					onClick={(e) => {
-						e.stopPropagation();
-						setQuotaSelected(a.id);
-					}}
-					onMouseEnter={(e) => showStatusTooltip(a.id, e.currentTarget, true)}
-					onMouseLeave={hideStatusTooltip}
-					aria-label={agentName(a.id)}
-					data-testid={`notch-quota-mark-${a.id}`}
-				>
-					<QuotaRingMark a={a} />
-					{integrated && stripShowsValue(a, stripFit.stage) && (
-						<span
-							className="quota-seg-value"
-							data-band={stripHeadline(a) === undefined ? undefined : band(stripHeadline(a)!)}
+			{stripAgents.map((a, index) => {
+				const activeTooltip = statusTooltip?.id === a.id ? statusTooltip : null;
+				const tooltipOpen = activeTooltip !== null;
+				return (
+					<div
+						key={a.id}
+						className="notch-quota-item"
+						data-tooltip-side={activeTooltip?.side}
+						style={
+							activeTooltip
+								? { "--quota-tooltip-offset": `${activeTooltip.offset}px` } as CSSProperties
+								: undefined
+						}
+						onMouseEnter={(e) => showStatusTooltip(a.id, e.currentTarget, true)}
+						onMouseLeave={hideStatusTooltipAfterMove}
+						onFocus={(e) => showStatusTooltip(a.id, e.currentTarget, true)}
+						onBlur={(e) => {
+							if (!e.currentTarget.contains(e.relatedTarget as Node | null)) hideStatusTooltip();
+						}}
+						onKeyDown={(e) => {
+							if (e.key === "Escape" && tooltipOpen) {
+								e.preventDefault();
+								e.stopPropagation();
+								e.currentTarget.querySelector("button")?.focus();
+								hideStatusTooltip();
+							}
+						}}
+					>
+						<button
+							type="button"
+							className={`notch-quota-mark${integrated ? " quota-seg" : ""}${a.id === stripSelectedId ? " selected" : ""}`}
+							data-state={privacyActive ? "protected" : a.state}
+							tabIndex={0}
+							onMouseDown={(e) => e.preventDefault()}
+							onClick={(e) => {
+								e.stopPropagation();
+								setQuotaSelected(a.id);
+							}}
+							onDoubleClick={(e) => {
+								e.stopPropagation();
+								setQuotaSelected(a.id);
+								setActiveTool(null);
+								setToolsOpen(false);
+								openQuotaPanel();
+							}}
+							aria-label={privacyActive ? "Protected agent" : agentName(a.id)}
+							aria-expanded={tooltipOpen}
+							aria-describedby={tooltipOpen ? `quota-hover-card-${a.id}` : undefined}
+							data-testid={privacyActive ? `notch-quota-mark-protected-${index}` : `notch-quota-mark-${a.id}`}
 						>
-							{stripHeadline(a) ?? "—"}
-							{stripHeadline(a) !== undefined && <span className="unit">%</span>}
-						</span>
-					)}
-					{integrated && stripFit.stage === "full" && stripSecond(a) !== undefined && (
-						<span className="quota-seg-second">{stripSecond(a)}</span>
-					)}
-					<AnimatePresence>
-						{statusTooltip?.id === a.id &&
-							(() => {
-								const placed = statusTooltipMotion(statusTooltip.side, statusTooltip.offset);
-								return (
-									<motion.div
-										className="status-tooltip quota-hover"
-										style={placed.style}
-										initial={placed.hidden}
-										animate={placed.shown}
-										exit={placed.hidden}
-										transition={{ duration: 0.15 }}
-										onUpdate={integrated ? () => reportNotchRect.current() : undefined}
-									>
-										<QuotaHoverCard a={a} />
-									</motion.div>
-								);
-							})()}
-					</AnimatePresence>
-				</button>
-			))}
+							{privacyActive ? <EyeOff size={12} aria-hidden="true" /> : <QuotaRingMark a={a} />}
+							{integrated && stripShowsValue(a, stripFit.stage) && (
+								<span
+									className="quota-seg-value"
+									data-band={
+										privacyActive || stripHeadline(a) === undefined
+											? undefined
+											: band(stripHeadline(a)!)
+									}
+								>
+									{privacyActive ? "••" : (stripHeadline(a) ?? "—")}
+									{!privacyActive && stripHeadline(a) !== undefined && (
+										<span className="unit">%</span>
+									)}
+								</span>
+							)}
+							{integrated && !privacyActive && stripFit.stage === "full" && stripSecond(a) !== undefined && (
+								<span className="quota-seg-second">{stripSecond(a)}</span>
+							)}
+						</button>
+						<AnimatePresence>
+							{activeTooltip &&
+								(() => {
+									const placed = statusTooltipMotion(activeTooltip.side, activeTooltip.offset);
+									return (
+										<motion.div
+											className="status-tooltip quota-hover"
+											style={placed.style}
+											initial={placed.hidden}
+											animate={placed.shown}
+											exit={placed.hidden}
+											transition={{ duration: 0.15 }}
+											onUpdate={() => reportNotchRect.current()}
+										>
+											<QuotaHoverCard a={a} privacyActive={privacyActive} />
+										</motion.div>
+									);
+								})()}
+						</AnimatePresence>
+					</div>
+				);
+			})}
 			{integrated && stripFit.hidden > 0 && (
 				<button
 					type="button"
@@ -3065,7 +4222,8 @@ function App() {
 		// plus room for the scrollbar once the tiles overflow it.
 		if (bloomMode === "shelf") {
 			if (shelfItems.length === 0) return 130;
-			return shelfOverflowing ? 190 : 176;
+			const hasShelfBar = addVals.shelfBatchEnabled;
+			return (shelfOverflowing ? 190 : 176) + (hasShelfBar ? 28 : 0);
 		}
 		// A compact strip lives in the notch row and never grows below it. With
 		// no readings to draw the full panel, empty hint included, takes over
@@ -3082,8 +4240,8 @@ function App() {
 			const hasProgressBar = (mediaInfo.duration_ms ?? 0) > 0;
 			let h = mediaLayout === "compact" ? (hasProgressBar ? 132 : 116) : 120;
 			if (mediaLayout === "compact") {
-				// A lyric sheet grows the island once, to its fixed 52 px viewport.
-				if ((mediaInfo.lyrics?.lines.length ?? 0) > 0) h += 58;
+				// The slot grows the island once, only while the user has it open.
+				if (lyricsOpen && hasDisplayedLyrics) h += LYRIC_SLOT_HEIGHT + LYRIC_SLOT_MARGIN;
 				if (compactVolumeExpanded) h += 36;
 				// The stack reports its own whole height (cards plus any open
 				// drawer), so it replaces the single card's drawer growth.
@@ -3098,6 +4256,11 @@ function App() {
 							mediaAvailableHeight - 24
 						)
 					);
+			} else if (lyricsOpen && hasDisplayedLyrics) {
+				// Classic has no scrubber; the slot sits under the transport row.
+				// Cap it against the real work area so a short viewport keeps the
+				// transport and the close control on screen.
+				h = Math.min(h + LYRIC_SLOT_HEIGHT + LYRIC_SLOT_MARGIN, Math.max(h, mediaAvailableHeight - 24));
 			}
 			if (integrated) h += 76;
 			return h;
@@ -3123,6 +4286,29 @@ function App() {
 	const isTimerMode = bloomMode === "timer";
 	// The stack replaces the single card only for two or more playing players.
 	const isStackMode = mediaCards.length >= 2 && mediaLayout === "compact";
+	// One explicit open owns at most one lookup. The stack asks its own focused
+	// card on the open transition; single-card surfaces ask the displayed info.
+	const toggleLyrics = useCallback(() => {
+		if (lyricsOpen) {
+			bumpLyricsRevision();
+			setLyricsOpen(false);
+			clearSingleLyrics();
+			return;
+		}
+		const revision = bumpLyricsRevision();
+		setLyricsOpen(true);
+		if (!isStackMode) requestSingleLyrics(revision);
+	}, [
+		lyricsOpen,
+		isStackMode,
+		bumpLyricsRevision,
+		clearSingleLyrics,
+		requestSingleLyrics
+	]);
+	const loadSingleLyrics = useCallback(() => {
+		const revision = bumpLyricsRevision();
+		requestSingleLyrics(revision);
+	}, [bumpLyricsRevision, requestSingleLyrics]);
 	const glowArt = isStackMode ? stackFocusArt : albumArtUrl;
 
 	// Close compact media player expansions when notch is unhovered or mode changes
@@ -3149,12 +4335,18 @@ function App() {
 	}, [mediaCards.length]);
 
 	useEffect(() => {
-		if (!isOpen || !isMusicMode || mediaLayout !== "compact" || !compactQueueExpanded) return;
+		const lyricsNeedRoom = lyricsOpen && hasDisplayedLyrics;
+		const queueNeedsRoom = mediaLayout === "compact" && compactQueueExpanded;
+		if (!isOpen || !isMusicMode || (!queueNeedsRoom && !lyricsNeedRoom)) return;
 		let disposed = false;
 		const resize = () => {
-			void invoke<number>("media_panel_bounds", {
-				height: ((mediaInfo.duration_ms ?? 0) > 0 ? 132 : 116) + QUEUE_MAX_HEIGHT + 24
-			})
+			const base =
+				mediaLayout === "compact" ? ((mediaInfo.duration_ms ?? 0) > 0 ? 132 : 116) : 120;
+			const queue = queueNeedsRoom ? QUEUE_MAX_HEIGHT : 0;
+			// The lyric slot needs the real work area even when Up next is shut,
+			// so a short viewport clamps instead of clipping the transport.
+			const lyrics = lyricsNeedRoom ? LYRIC_SLOT_HEIGHT + LYRIC_SLOT_MARGIN : 0;
+			void invoke<number>("media_panel_bounds", { height: base + queue + lyrics + 24 })
 				.then((height) => {
 					if (!disposed && Number.isFinite(height)) setMediaAvailableHeight(height);
 				})
@@ -3167,7 +4359,7 @@ function App() {
 			window.removeEventListener("resize", resize);
 			void invoke("media_panel_bounds", { height: 0 }).catch(() => {});
 		};
-	}, [isOpen, isMusicMode, mediaLayout, compactQueueExpanded, mediaInfo.duration_ms]);
+	}, [isOpen, isMusicMode, mediaLayout, compactQueueExpanded, lyricsOpen, mediaInfo.duration_ms, hasDisplayedLyrics]);
 
 	const canRecordRestingWidth =
 		integrated &&
@@ -3212,7 +4404,7 @@ function App() {
 		// menu's side.
 		integrated && quotaStripActive ? (stripWidth - restingStripWidthRef.current) / 2 : 0;
 	const stripShiftLeft = Math.min(desiredStripShiftLeft, Math.max(0, centeredStripLeft - 8));
-	const pillTargetY = !isReady ? 250 : isVisible ? (isHidden ? -100 : integrated ? bodyTop : 0) : -150;
+	const pillTargetY = !isReady ? 250 : taskbarActive ? -150 : isVisible ? (isHidden ? -100 : integrated ? bodyTop : 0) : -150;
 	const standaloneWidth = !isReady
 		? 34
 		: isExpanded && isVisible && !isHidden
@@ -3247,6 +4439,9 @@ function App() {
 		integrated ? 16 : 24
 	);
 	if (integrated && !finderPanelOpen) pillTargetRef.current = null;
+	// Taskbar mode owns the window: the notch pill paints nothing, so it
+	// claims no input region either.
+	if (taskbarActive) pillTargetRef.current = null;
 
 	// Clip the notch window to what it draws (see window_region.rs): outside
 	// these rectangles the window takes no clicks, whatever its click-through
@@ -3447,6 +4642,37 @@ function App() {
 			<div className="qs-header">
 				<span className="qs-menu-title">{title}</span>
 				<span className="qs-header-actions">
+					{addVals.presentationEnabled && (
+						<button
+							type="button"
+							className={`qs-icon-btn${privacyActive ? " active" : ""}`}
+							tabIndex={-1}
+							onMouseDown={(e) => e.preventDefault()}
+							onClick={(e) => {
+								e.stopPropagation();
+								setPrivacyActive((p) => !p);
+							}}
+							aria-label={privacyActive ? "Disable presentation privacy" : "Enable presentation privacy"}
+							aria-pressed={privacyActive}
+						>
+							<EyeOff size={12} />
+						</button>
+					)}
+					{anyToolsEnabled(addVals) && (
+						<button
+							type="button"
+							className={`qs-icon-btn${toolsOpen ? " active" : ""}`}
+							tabIndex={-1}
+							onMouseDown={(e) => e.preventDefault()}
+							onClick={(e) => {
+								e.stopPropagation();
+								openToolFromNotch(null);
+							}}
+							aria-label="Open tools"
+						>
+							<Wrench size={12} />
+						</button>
+					)}
 					<button
 						type="button"
 						className="qs-icon-btn"
@@ -3587,13 +4813,13 @@ function App() {
 						y: pillTargetY,
 						width: pillTargetWidth,
 						height: pillTargetHeight,
-						opacity: isVisible && (!integrated || finderPanelOpen) ? 1 : 0,
+						opacity: isVisible && !taskbarActive && (!integrated || finderPanelOpen) ? 1 : 0,
 						borderTopLeftRadius: isImpacted ? 0 : 18,
 						borderTopRightRadius: isImpacted ? 0 : 18,
 						borderBottomLeftRadius: isTimerMode ? 28 : (isOpen && !quotaDropdownSuppressed ? 24 : 18),
 						borderBottomRightRadius: isTimerMode ? 28 : (isOpen && !quotaDropdownSuppressed ? 24 : 18),
 						filter: isVisible ? "blur(0px)" : "blur(8px)",
-						pointerEvents: isVisible && (!integrated || finderPanelOpen) ? "auto" : "none"
+						pointerEvents: isVisible && !taskbarActive && (!integrated || finderPanelOpen) ? "auto" : "none"
 					}}
 					onClick={(e) => {
 						e.stopPropagation();
@@ -3607,7 +4833,10 @@ function App() {
 					}}
 					onHoverEnd={integrated ? undefined : releaseNotchHover}
 					style={{ originY: 0, ...(integrated ? { overflow: "auto" } : {}) }}
-					onUpdate={() => { if (integrated) reportNotchRect.current(); }}
+					// Every animation frame re-reports the pill: the window region
+					// must follow the spring while it travels, or click-through
+					// flips under the moving pill.
+					onUpdate={() => reportNotchRect.current()}
 					transition={integrated ? { duration: reduceMotion ? 0 : 0.2, ease: [0.22, 1, 0.36, 1] } : {
 						width: { type: "spring", stiffness: 400, damping: 31 },
 						height:
@@ -3699,6 +4928,12 @@ function App() {
 														otherAudio={otherAudio}
 														queueExpanded={compactQueueExpanded}
 														onQueueExpandedChange={setCompactQueueExpanded}
+														lyricsOpen={lyricsOpen}
+														onToggleLyrics={toggleLyrics}
+														onSeekLyric={seekLyric}
+														onlineLyricsEnabled={onlineLyricsEnabled}
+														lyricsRevision={lyricsRevision}
+														onLyricsInvalidate={bumpLyricsRevision}
 														onHeightChange={setMediaStackHeight}
 														maxHeight={mediaAvailableHeight - 24}
 														volume={displayVolume}
@@ -3726,6 +4961,11 @@ function App() {
 															if (expanded) setCompactVolumeExpanded(false);
 														}}
 														onQueueHeightChange={reportQueueIslandHeight}
+														lyricsOpen={lyricsOpen}
+														onToggleLyrics={toggleLyrics}
+														lyricsView={singleLyricsView}
+														lyricsPending={singleLyricsPending}
+														onLoadLyrics={loadSingleLyrics}
 														onVolumeExpandedChange={(expanded) => {
 															setCompactVolumeExpanded(expanded);
 															if (expanded) setCompactQueueExpanded(false);
@@ -3948,7 +5188,47 @@ function App() {
 																	</motion.div>
 																</div>
 															</motion.button>
+															<button
+																className={`sleek-btn classic-lyrics-toggle${lyricsOpen ? " is-active" : ""}`}
+																aria-label={lyricsOpen ? "Hide lyrics" : LOAD_LYRICS_LABEL}
+																title={lyricsOpen ? "Hide lyrics" : LOAD_LYRICS_LABEL}
+																aria-expanded={lyricsOpen}
+																onClick={(e) => {
+																	e.stopPropagation();
+																	toggleLyrics();
+																}}
+															>
+																<Mic2 size={20} aria-hidden="true" />
+															</button>
 														</div>
+
+														{lyricsOpen && (
+															<LyricsSlot
+																view={singleLyricsView}
+																positionMs={Math.min(
+																	(mediaInfo.position_ms ?? 0) +
+																		(mediaInfo.is_playing
+																			? Date.now() - (mediaInfo.position_updated_at ?? 0)
+																			: 0),
+																	mediaInfo.duration_ms || Number.POSITIVE_INFINITY
+																)}
+																onSeek={
+																	mediaInfo.seek_enabled === true &&
+																	isConnectorGeneration(mediaInfo.target_generation) &&
+																	mediaInfo.track_key
+																		? (positionMs) =>
+																				seekLyric(
+																					mediaInfo.target_generation ?? "",
+																					mediaInfo.track_key as string,
+																					positionMs
+																				)
+																		: undefined
+																}
+																onLoad={loadSingleLyrics}
+																pending={singleLyricsPending}
+																statusClassName="classic-lyrics-status"
+															/>
+														)}
 
 														<div className="volume-slider-container">
 															<VolumeLowIcon size={12} style={{ opacity: 0.5 }} />
@@ -4018,12 +5298,54 @@ function App() {
 													onCompact={() => handleQuotaCompact(true)}
 													onExpand={() => handleQuotaCompact(false)}
 													onClose={closeQuotaSpace}
-													onModeChange={(mode) => setBloomMode(mode)}
+													onModeChange={(mode) => {
+														setToolsOpen(false);
+														setBloomMode(mode);
+													}}
 													musicAvailable={settingsMusicModeEnabled && mediaInfo.has_media}
 													emptyHint={
 														quotaHiddenAgents.length > 0 && shownQuotaReadings.length === 0
 															? "All agents are hidden in Settings."
 															: undefined
+													}
+													quotaWatchEnabled={addVals.quotaWatchEnabled}
+													quotaWatches={quotaWatches}
+													onArmQuotaWatch={handleArmQuotaWatch}
+													onDisarmQuotaWatch={handleDisarmQuotaWatch}
+													privacyActive={privacyActive}
+													presentationEnabled={addVals.presentationEnabled}
+													onTogglePrivacy={() => setPrivacyActive((p) => !p)}
+													toolsAvailable={anyToolsEnabled(addVals)}
+													toolsOpen={toolsOpen}
+													onToggleTools={() => {
+														setToolsOpen((open) => {
+															const next = !open;
+															if (!next) setActiveTool(null);
+															return next;
+														});
+													}}
+													toolsBody={
+														anyToolsEnabled(addVals) ? (
+															<FlatToolMenu
+																settings={addVals}
+																activeTool={activeTool}
+																onSelectTool={setActiveTool}
+																onCloseTools={() => {
+																	setActiveTool(null);
+																	setToolsOpen(false);
+																}}
+																isVisible={
+																	bloomMode === "quotas" &&
+																	!quotaStripActive &&
+																	!suppressEmptyPinnedDropdown &&
+																	isVisible &&
+																	!isHidden
+																}
+																privacyActive={privacyActive}
+																wdaApplied={wdaApplied}
+																onTogglePrivacy={() => setPrivacyActive((p) => !p)}
+															/>
+														) : null
 													}
 												/>
 											</div>
@@ -4183,6 +5505,21 @@ function App() {
 											transition={{ type: "spring", stiffness: 400, damping: 30 }}
 										>
 											{shelfNotice && <div className="shelf-notice">{shelfNotice}</div>}
+											<ShelfAdditionsBar
+												totalUnderlyingRefs={shelfItems.length}
+												selectMode={shelfSelectMode}
+												selectedFileCount={selectedShelfIds.length}
+												hasAnyStack={shelfStacks.length > 0}
+												batchEnabled={addVals.shelfBatchEnabled}
+												onToggleSelectMode={() => {
+													setShelfSelectMode((prev) => {
+														if (prev) setSelectedShelfIds([]);
+														return !prev;
+													});
+												}}
+												onCreateStack={handleCreateShelfStack}
+												onUngroupAll={() => setShelfStacks([])}
+											/>
 											{shelfItems.length === 0 ? (
 												<div className="shelf-empty">
 													<span>Drop files or selected text here</span>
@@ -4193,94 +5530,132 @@ function App() {
 													ref={shelfGridRef}
 												>
 													<AnimatePresence mode="popLayout" onExitComplete={measureShelfOverflow}>
-														{shelfItems.map((item) => {
-															const preview = item.path ? shelfThumbs[item.path] : undefined;
-															const thumb = preview?.thumb;
-															return (
-																<motion.div
-																	key={item.id}
-																	layout
-																	initial={
-																		shelfNewIdsRef.current.has(item.id)
-																			? { opacity: 0, scale: 0.82 }
-																			: false
-																	}
-																	animate={{ opacity: 1, scale: 1 }}
-																	exit={{
-																		opacity: 0,
-																		scale: 0.82,
-																		transition: { duration: 0.16, ease: "easeOut" }
-																	}}
-																	transition={{
-																		type: "spring",
-																		stiffness: 520,
-																		damping: 38,
-																		mass: 0.7
-																	}}
-																	className={`shelf-tile ${item.type === "text" || (!thumb && preview?.text) ? "is-text" : ""}`}
-																	title={
-																		item.type === "text" ? item.text?.slice(0, 1000) : item.path
-																	}
-																	onPointerDown={(e) => handleShelfPointerDown(e, item)}
-																	onPointerMove={(e) => handleShelfPointerMove(e, item)}
-																	onClick={(e) => handleShelfTileClick(e, item)}
-																>
-																	<div className="shelf-tile-preview">
-																		{item.type === "text" ? (
-																			<div className="shelf-tile-text">
-																				<Type
-																					size={11}
-																					strokeWidth={2}
-																					className="shelf-tile-text-icon"
-																				/>
-																				<span className="shelf-tile-text-body">{item.text}</span>
-																			</div>
-																		) : !thumb && preview?.text ? (
-																			// A document or text file: its opening text,
-																			// marked with its type's icon.
-																			<div className="shelf-tile-text">
-																				<ShelfTypeIcon
-																					name={item.name}
-																					folder={false}
-																					size={11}
-																					className="shelf-tile-text-icon"
-																				/>
-																				<span className="shelf-tile-text-body">{preview.text}</span>
-																			</div>
-																		) : (
-																			<>
-																				<div className="shelf-tile-placeholder">
-																					{preview && !thumb ? (
-																						<ShelfTypeIcon
-																							name={item.name}
-																							folder={preview.folder}
-																						/>
-																					) : null}
-																				</div>
-																				{thumb ? (
-																					<img src={thumb} alt="" draggable={false} />
-																				) : null}
-																			</>
-																		)}
-																	</div>
-																	<span className="shelf-tile-name">
-																		{item.type === "text"
-																			? `Text · ${item.text?.length ?? 0} chars`
-																			: item.name}
-																	</span>
-																	<button
-																		className="shelf-tile-remove"
-																		title="Remove from shelf"
-																		onClick={(e) => {
-																			e.stopPropagation();
-																			removeShelfItem(item.id);
+														{(() => {
+															const renderedStackIds = new Set<string>();
+															return shelfItems.map((item) => {
+																const itemStack = addVals.shelfBatchEnabled
+																	? shelfStacks.find((g) => g.memberIds.includes(item.id))
+																	: undefined;
+																if (itemStack) {
+																	if (renderedStackIds.has(itemStack.id)) return null;
+																	renderedStackIds.add(itemStack.id);
+																}
+																const preview = item.path ? shelfThumbs[item.path] : undefined;
+																const thumb = preview?.thumb;
+																const isSelected = selectedShelfIds.includes(item.id);
+																const displayName = itemStack
+																	? privacyActive
+																		? `Hidden stack (${itemStack.memberIds.length})`
+																		: itemStack.name
+																	: item.type === "text"
+																		? privacyActive
+																			? "Hidden text clip"
+																			: `Text · ${item.text?.length ?? 0} chars`
+																		: redactShelfItemName(item.name, item.type, privacyActive);
+																const tooltipText = itemStack
+																	? displayName
+																	: item.type === "text"
+																		? redactShelfText(item.text?.slice(0, 1000) ?? "", privacyActive)
+																		: privacyActive
+																			? "Hidden file"
+																			: item.path;
+																return (
+																	<motion.div
+																		key={itemStack ? itemStack.id : item.id}
+																		layout
+																		initial={
+																			shelfNewIdsRef.current.has(item.id)
+																				? { opacity: 0, scale: 0.82 }
+																				: false
+																		}
+																		animate={{ opacity: 1, scale: 1 }}
+																		exit={{
+																			opacity: 0,
+																			scale: 0.82,
+																			transition: { duration: 0.16, ease: "easeOut" }
 																		}}
+																		transition={{
+																			type: "spring",
+																			stiffness: 520,
+																			damping: 38,
+																			mass: 0.7
+																		}}
+																		className={`shelf-tile ${item.type === "text" || (!thumb && preview?.text) ? "is-text" : ""}${isSelected ? " is-selected" : ""}`}
+																		title={tooltipText}
+																		onPointerDown={(e) => handleShelfPointerDown(e, item)}
+																		onPointerMove={(e) => handleShelfPointerMove(e, item)}
+																		onClick={(e) => handleShelfTileClick(e, item)}
 																	>
-																		<X size={11} strokeWidth={2.5} />
-																	</button>
-																</motion.div>
-															);
-														})}
+																		<div className="shelf-tile-preview">
+																			{itemStack ? (
+																				<div className="shelf-tile-text" style={{ alignItems: "center", justifyContent: "center" }}>
+																					<Layers size={18} strokeWidth={1.8} />
+																					<span className="additions-muted additions-tabular">
+																						{itemStack.memberIds.length} files
+																					</span>
+																				</div>
+																			) : item.type === "text" ? (
+																				<div className="shelf-tile-text">
+																					<Type
+																						size={11}
+																						strokeWidth={2}
+																						className="shelf-tile-text-icon"
+																					/>
+																					<span className="shelf-tile-text-body">
+																						{redactShelfText(item.text ?? "", privacyActive)}
+																					</span>
+																				</div>
+																			) : !thumb && preview?.text ? (
+																				// A document or text file: its opening text,
+																				// marked with its type's icon.
+																				<div className="shelf-tile-text">
+																					<ShelfTypeIcon
+																						name={item.name}
+																						folder={false}
+																						size={11}
+																						className="shelf-tile-text-icon"
+																					/>
+																					<span className="shelf-tile-text-body">
+																						{redactShelfText(preview.text, privacyActive)}
+																					</span>
+																				</div>
+																			) : (
+																				<>
+																					<div className="shelf-tile-placeholder">
+																						{preview && !thumb ? (
+																							<ShelfTypeIcon
+																								name={item.name}
+																								folder={preview.folder}
+																							/>
+																						) : null}
+																					</div>
+																					{thumb && !privacyActive ? (
+																						<img src={thumb} alt="" draggable={false} />
+																					) : null}
+																				</>
+																			)}
+																		</div>
+																		<span className="shelf-tile-name">{displayName}</span>
+																		<button
+																			className="shelf-tile-remove"
+																			title={itemStack ? "Ungroup stack" : "Remove from shelf"}
+																			onClick={(e) => {
+																				e.stopPropagation();
+																				if (itemStack) {
+																					setShelfStacks((prev) =>
+																						prev.filter((g) => g.id !== itemStack.id)
+																					);
+																				} else {
+																					removeShelfItem(item.id);
+																				}
+																			}}
+																		>
+																			<X size={11} strokeWidth={2.5} />
+																		</button>
+																	</motion.div>
+																);
+															});
+														})()}
 													</AnimatePresence>
 												</div>
 											)}
@@ -4320,6 +5695,26 @@ function App() {
 							</motion.div>
 						)}
 					</AnimatePresence>
+					{notices.length > 0 && (
+						<div className="additions-notice-stack" onClick={(e) => e.stopPropagation()}>
+							{notices.map((n) => (
+								<div key={n.id} className="additions-notice-toast" role="status">
+									<span>{n.title}</span>
+									<button
+										type="button"
+										className="qs-icon-btn"
+										style={{ width: 18, height: 18 }}
+										tabIndex={-1}
+										onMouseDown={(e) => e.preventDefault()}
+										aria-label="Dismiss notice"
+										onClick={() => setNotices((q) => dismissNotice(q, n.id))}
+									>
+										<X size={11} />
+									</button>
+								</div>
+							))}
+						</div>
+					)}
 				</motion.div>
 				{/* The shelf's items, as a bubble on the left of the collapsed pill */}
 				<AnimatePresence onExitComplete={() => reportNotchRect.current()}>
@@ -4342,6 +5737,7 @@ function App() {
 								opacity: { duration: 0.15 }
 							}}
 							onAnimationComplete={() => reportNotchRect.current()}
+							onUpdate={() => reportNotchRect.current()}
 							onClick={(e) => {
 								e.stopPropagation();
 								setIsHovered(true);
@@ -4374,6 +5770,7 @@ function App() {
 								opacity: { duration: 0.15 }
 							}}
 							onAnimationComplete={() => reportNotchRect.current()}
+							onUpdate={() => reportNotchRect.current()}
 							onClick={(e) => {
 								e.stopPropagation();
 								setIsHovered(true);
@@ -4389,6 +5786,12 @@ function App() {
 					)}
 				</AnimatePresence>
 			</div>
+			{taskbarActive && (
+				<div className={`taskbar-root taskbar-${hostSurface.light ? "light" : "dark"}`}>
+					{taskbarStrip}
+					{taskbarPanel}
+				</div>
+			)}
 		</div>
 	);
 }

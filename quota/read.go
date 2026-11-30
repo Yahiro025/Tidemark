@@ -1,12 +1,14 @@
 package quota
 
-// read.rs: the readers, Quota.Kiro, Codex, Cursor and Claude, which touch kiro-cli, the
-// disk and the network. Each blocks; OwlApp ran them off the UI thread, and so does the
+// read.rs: the readers, Quota.Kiro, Codex, Open Design and Claude, which touch kiro-cli,
+// the disk and the network. Each blocks; OwlApp ran them off the UI thread, and so does the
 // poller (schedule.go). The Windows locations are the C#'s; the Linux ones are where the
-// same tools keep the same files there; on a Mac Cursor's and Codex's files are where
-// Electron and Codex put them, and Claude Code's sign-in is in the login Keychain.
+// same tools keep the same files there; on a Mac Codex's files are where Codex puts them,
+// and Claude Code's sign-in is in the login Keychain.
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -124,7 +126,76 @@ func CodexHome() string {
 	return filepath.Join(proc.Home(), ".codex")
 }
 
-func Codex(now time.Time) Reading { return CodexIn(CodexHome(), now) }
+// CodexUsageURL is the account usage endpoint the Codex CLI itself renders.
+const CodexUsageURL = "https://chatgpt.com/backend-api/wham/usage"
+
+// Codex prefers the live account usage the CLI shows and falls back to the rollout
+// snapshot for offline or signed-out machines.
+func Codex(now time.Time) Reading { return CodexAt(CodexHome(), CodexUsageURL, now) }
+
+// CodexAt reads Codex's own sign-in (read-only, never refreshed or logged) and asks the
+// same usage endpoint the CLI does. The log fallback stays because the endpoint needs a
+// signed-in ChatGPT account and a working connection.
+func CodexAt(home, url string, now time.Time) Reading {
+	if r, ok := codexLive(home, url, now); ok {
+		return r
+	}
+	return CodexIn(home, now)
+}
+
+func codexLive(home, url string, now time.Time) (Reading, bool) {
+	b, err := core.ReadFile(filepath.Join(home, "auth.json"))
+	if err != nil {
+		return Reading{}, false
+	}
+	root, ok := parse(core.Lossy(b))
+	if !ok {
+		return Reading{}, false
+	}
+	tokens, ok := objOf(root, "tokens")
+	if !ok {
+		return Reading{}, false
+	}
+	token := strOf(tokens, "access_token")
+	if token == nil || *token == "" {
+		return Reading{}, false
+	}
+	account := ""
+	if id := strOf(tokens, "account_id"); id != nil {
+		account = *id
+	}
+	headers := [][2]string{
+		{"Authorization", "Bearer " + *token},
+		{"chatgpt-account-id", account},
+		{"Accept", "application/json"},
+		{"User-Agent", "agent-quota"},
+	}
+	status, _, body, ok := httpGet(url, headers)
+	if !ok || status != 200 {
+		return Reading{}, false
+	}
+	r, parsed := ParseCodexUsage(body, now)
+	if !parsed {
+		return Reading{}, false
+	}
+	r.ResetCredits = &ResetCredits{Status: ResetCreditsUnavailable}
+	if n, ok := codexResetCredits(strings.TrimSuffix(url, "/usage")+"/rate-limit-reset-credits", headers); ok {
+		r.ResetCredits = &ResetCredits{Status: ResetCreditsAvailable}
+		if n > 0 {
+			r.ResetCredits.Grants = []ResetCreditGrant{{Kind: ResetCreditUnknown, Count: n}}
+		}
+		r.Details = append(r.Details, Detail{Label: "Banked resets", Value: fmt.Sprintf("%d available", n)})
+	}
+	return r, true
+}
+
+func codexResetCredits(url string, headers [][2]string) (int, bool) {
+	status, _, body, ok := httpGet(url, headers)
+	if !ok || status != 200 {
+		return 0, false
+	}
+	return ParseCodexResetCredits(body)
+}
 
 // lastEvent is Quota.LastEvent: when a Codex session log last had an event, the
 // "timestamp" that starts its last line, read from the file's last 8 KB. False when it
@@ -245,112 +316,6 @@ func httpGet(url string, headers [][2]string) (int, http.Header, string, bool) {
 	return res.StatusCode, res.Header, core.Lossy(body), true
 }
 
-// MARK: Cursor
-
-// CursorDB is where Cursor (an Electron app) keeps its state: %APPDATA%\Cursor on Windows,
-// ~/Library/Application Support/Cursor on a Mac, $XDG_CONFIG_HOME/Cursor (~/.config/Cursor)
-// on Linux. "" when there is no home to look in.
-func CursorDB() string {
-	var base string
-	switch runtime.GOOS {
-	case "windows":
-		base = core.AppData()
-	case "darwin":
-		base = core.AppData()
-	default:
-		base = core.ConfigDir()
-	}
-	if base == "" {
-		return ""
-	}
-	return CursorDBUnder(base)
-}
-
-// CursorDBUnder is Cursor's state database under the folder its Electron shell keeps
-// settings in.
-func CursorDBUnder(base string) string {
-	return filepath.Join(base, "Cursor", "User", "globalStorage", "state.vscdb")
-}
-
-const CursorURL = "https://cursor.com/api/usage-summary"
-
-func Cursor(now time.Time) Reading {
-	if db := CursorDB(); db != "" {
-		return CursorAt(db, CursorURL, now)
-	}
-	return Fail("Cursor isn’t installed, or hasn’t been signed in to.")
-}
-
-// CursorToken is the token Cursor keeps in its database, as CursorToken reads it: text, or
-// a blob in UTF-16 when its second byte is zero, else UTF-8. A value Cursor sealed at rest
-// is opened first. Nil for none.
-func CursorToken(db string) (*string, error) {
-	v, err := scalar(db, "SELECT value FROM ItemTable WHERE key = 'cursorAuth/accessToken'")
-	if err != nil {
-		return nil, err
-	}
-	var text string
-	switch v.Kind {
-	case ScalarText:
-		text = v.Text
-	case ScalarBlob:
-		b := v.Blob
-		if len(b) > 1 && b[1] == 0 {
-			units := make([]uint16, len(b)/2)
-			for i := range units {
-				units[i] = uint16(b[2*i]) | uint16(b[2*i+1])<<8
-			}
-			text = utf16Lossy(units)
-			// An odd last byte is a broken unit, as Encoding.Unicode reads it.
-			if len(b)%2 == 1 {
-				text += "\uFFFD"
-			}
-		} else {
-			text = core.Lossy(b)
-		}
-	default:
-		return nil, nil
-	}
-	if strings.HasPrefix(text, cursorSafeStoragePrefix) {
-		plain, err := decodeCursorSafeStorage(text, db)
-		if err != nil {
-			return nil, err
-		}
-		text = plain
-	}
-	if t, ok := CleanToken(text); ok {
-		return &t, nil
-	}
-	return nil, nil
-}
-
-func CursorAt(db, url string, now time.Time) Reading {
-	if st, err := os.Stat(db); err != nil || !st.Mode().IsRegular() {
-		return Fail("Cursor isn’t installed, or hasn’t been signed in to.")
-	}
-	token, err := CursorToken(db)
-	if err != nil {
-		return Fail(fmt.Sprintf("Couldn’t read Cursor’s sign-in: %v", err))
-	}
-	if token == nil {
-		return Fail("Sign in to Cursor first.")
-	}
-	cookie, ok := CursorCookie(*token, now)
-	if !ok {
-		return Fail("Cursor’s sign-in has expired — open Cursor to renew it.")
-	}
-	status, _, body, ok := httpGet(url, [][2]string{{"Cookie", cookie}, {"Accept", "application/json"}, {"User-Agent", "Hover"}})
-	switch {
-	case !ok:
-		return Fail("Couldn’t reach cursor.com.")
-	case status == 401 || status == 403:
-		return Fail("cursor.com refused Cursor’s sign-in — open Cursor to renew it.")
-	case status < 200 || status >= 300:
-		return Fail(fmt.Sprintf("cursor.com answered %d.", status))
-	}
-	return ParseCursorSummary(body)
-}
-
 // MARK: Claude Code
 
 // ClaudeHome is CLAUDE_CONFIG_DIR, else ~/.claude (the same on Windows, Linux and macOS).
@@ -376,49 +341,128 @@ const ClaudeKeychainService = "Claude Code-credentials"
 
 // Claude: on a Mac Claude Code keeps its sign-in in the Keychain, and the file is the
 // fallback; elsewhere it is the file.
-// Claude uses a recent status-line observation before consulting credentials.
-// When OAuth fails, check again because Claude Code may have written a snapshot while
-// the request was in flight.
+// Claude prefers live account usage. Status-line and cached readings remain
+// available when the authenticated request fails.
 func Claude(now time.Time) Reading {
-	if r, ok := claudeSnapshotReading(now); ok {
-		return r
+	r, identity := claudeOAuth(now)
+	if identity != "" {
+		current, _ := claudeCredentials()
+		if currentIdentity := claudeCredentialIdentity(current); currentIdentity != identity {
+			r = Fail("Claude Code’s sign-in changed during the quota check.")
+			identity = currentIdentity
+		}
 	}
-	r := claudeOAuth(now)
+	history, hasHistory := claudeResetHistory(identity, now)
 	if r.OK() {
+		r.ObservedAt = now.UTC()
+	}
+	if identity != "" && r.ResetCredits != nil &&
+		(r.ResetCredits.Status == ResetCreditsAvailable || r.ResetCredits.Status == ResetCreditsUnsupported) {
+		r.ResetCredits.ObservedAt = now.UTC()
+		if !recordClaudeResetHistory(identity, r, now) {
+			core.Logf("claude: could not save verified reset history")
+		}
+	}
+	if r.OK() {
+		if r.ResetCredits != nil && r.ResetCredits.Status == ResetCreditsUnavailable && hasHistory && history.ResetCredits != nil {
+			history.ResetCredits.Reason = r.ResetCredits.Reason
+			r.ResetCredits = history.ResetCredits
+		}
 		recordClaudeReadingSnapshot(r, now)
 		return r
 	}
+	if hasHistory && history.OK() && history.ResetCredits != nil {
+		history.ResetCredits.Reason = r.Detail
+		return history
+	}
 	if fresh, ok := claudeSnapshotReading(now); ok {
-		return fresh
+		return withoutClaudeResetCredits(fresh, r.Detail)
 	}
 	if cached, ok := claudeCachedReading(now); ok {
-		return cached
+		return withoutClaudeResetCredits(cached, r.Detail)
 	}
 	if strings.Contains(r.Detail, "sign-in has expired") {
 		r.Detail = "Claude Code’s sign-in has expired — Claude quota updates next time Claude Code runs."
 	}
+	return withoutClaudeResetCredits(r, r.Detail)
+}
+
+const claudeLiveUsageURL = ClaudeURL + "?cedar_ember=1"
+const claudeResetUserAgent = "claude-cli/2.1.280 (external, cli)"
+
+func withoutClaudeResetCredits(r Reading, reason string) Reading {
+	r.ResetCredits = &ResetCredits{Status: ResetCreditsUnavailable, Reason: reason}
 	return r
 }
 
-func claudeOAuth(now time.Time) Reading {
+func withClaudeReset(r Reading, credits ResetCredits) Reading {
+	r.ResetCredits = &credits
+	if credits.Status == ResetCreditsAvailable {
+		count := 0
+		for _, grant := range credits.Grants {
+			count += grant.Count
+		}
+		r.Details = append(r.Details, Detail{Label: "Banked resets", Value: fmt.Sprintf("%d available", count)})
+	}
+	return r
+}
+
+func claudeOAuth(now time.Time) (Reading, string) {
+	credentials, reason := claudeCredentials()
+	if reason != "" {
+		return Fail(reason), ""
+	}
+	identity := claudeCredentialIdentity(credentials)
+	return claudeWithRequest(credentials, claudeLiveUsageURL, ClaudeURL, now, claudeResetUserAgent, true), identity
+}
+
+func claudeCredentials() (string, string) {
 	file := filepath.Join(ClaudeHome(), ".credentials.json")
 	text, err := claudeKeychain()
 	if err != nil {
 		core.Logf("claude: the Keychain wouldn't give Claude Code's sign-in - %v", err)
 	}
 	if text != nil {
-		return ClaudeWith(*text, ClaudeURL, now)
+		return *text, ""
 	}
-	if st, err := os.Stat(file); runtime.GOOS == "darwin" && (err != nil || !st.Mode().IsRegular()) {
-		return Fail(ClaudeKeychainMissing)
+	if st, err := os.Stat(file); err != nil || !st.Mode().IsRegular() {
+		if runtime.GOOS == "darwin" {
+			return "", ClaudeKeychainMissing
+		}
+		return "", claudeSignIn
 	}
-	return ClaudeAt(file, ClaudeURL, now)
+	b, err := core.ReadFile(file)
+	if err != nil {
+		return "", fmt.Sprintf("Couldn’t read Claude Code’s sign-in: %v", err)
+	}
+	return core.TextOf(b), ""
+}
+
+func claudeCredentialIdentity(credentials string) string {
+	sign := ClaudeSignIn(credentials)
+	scope := claudeScope()
+	if sign.Token == nil || scope == "" {
+		return ""
+	}
+	h := sha256.New()
+	_, _ = io.WriteString(h, scope)
+	_, _ = h.Write([]byte{0})
+	_, _ = io.WriteString(h, *sign.Token)
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // ClaudeAt is Claude Code's plan limits, as its /usage shows them, asked of
 // api.anthropic.com with its own sign-in, read-only: the sign-in is never refreshed, which
 // would rotate Claude Code's tokens underneath it.
 func ClaudeAt(file, url string, now time.Time) Reading {
+	return claudeAt(file, url, now)
+}
+
+func claudeAt(file, url string, now time.Time) Reading {
+	return claudeAtRequest(file, url, url, now, "Hover", false)
+}
+
+func claudeAtRequest(file, requestURL, backoffURL string, now time.Time, userAgent string, includeReset bool) Reading {
 	if st, err := os.Stat(file); err != nil || !st.Mode().IsRegular() {
 		return Fail(claudeSignIn)
 	}
@@ -426,12 +470,20 @@ func ClaudeAt(file, url string, now time.Time) Reading {
 	if err != nil {
 		return Fail(fmt.Sprintf("Couldn’t read Claude Code’s sign-in: %v", err))
 	}
-	return ClaudeWith(core.TextOf(b), url, now)
+	return claudeWithRequest(core.TextOf(b), requestURL, backoffURL, now, userAgent, includeReset)
 }
 
 // ClaudeWith is ClaudeAt, with the sign-in's JSON already in hand (from the file or the
 // Keychain).
 func ClaudeWith(credentials, url string, now time.Time) Reading {
+	return claudeWith(credentials, url, now)
+}
+
+func claudeWith(credentials, url string, now time.Time) Reading {
+	return claudeWithRequest(credentials, url, url, now, "Hover", false)
+}
+
+func claudeWithRequest(credentials, requestURL, backoffURL string, now time.Time, userAgent string, includeReset bool) Reading {
 	sign := ClaudeSignIn(credentials)
 	if sign.Token == nil {
 		return Fail(claudeSignIn)
@@ -439,11 +491,11 @@ func ClaudeWith(credentials, url string, now time.Time) Reading {
 	if sign.Expires != nil && !sign.Expires.After(now.Add(60*time.Second)) {
 		return Fail("Claude Code’s sign-in has expired — run claude to renew it.")
 	}
-	if r, blocked := checkBackoff(url, now); blocked {
+	if r, blocked := checkBackoff(backoffURL, now); blocked {
 		return r
 	}
-	status, header, body, ok := httpGet(url, [][2]string{{"Authorization", "Bearer " + *sign.Token}, {"anthropic-beta", "oauth-2025-04-20"},
-		{"Accept", "application/json"}, {"User-Agent", "Hover"}})
+	status, header, body, ok := httpGet(requestURL, [][2]string{{"Authorization", "Bearer " + *sign.Token}, {"anthropic-beta", "oauth-2025-04-20"},
+		{"Accept", "application/json"}, {"User-Agent", userAgent}})
 	switch {
 	case !ok:
 		return Fail("Couldn’t reach api.anthropic.com.")
@@ -452,11 +504,18 @@ func ClaudeWith(credentials, url string, now time.Time) Reading {
 	case status == 403:
 		return Fail("This sign-in can’t read plan usage — run claude and sign in again.")
 	case status == 429:
-		return recordBackoff(url, "Anthropic", header.Get("Retry-After"), now)
+		return recordBackoff(backoffURL, "Anthropic", header.Get("Retry-After"), now)
 	case status < 200 || status >= 300:
 		return Fail(fmt.Sprintf("api.anthropic.com answered %d.", status))
 	}
-	clearBackoff(url)
+	clearBackoff(backoffURL)
+	if includeReset {
+		r, credits := parseClaudeUsageAndReset(body, sign.Plan, now)
+		if credits.Status == ResetCreditsAvailable || credits.Status == ResetCreditsUnsupported {
+			credits.ObservedAt = now.UTC()
+		}
+		return withClaudeReset(r, credits)
+	}
 	return ParseClaudeUsage(body, sign.Plan, now)
 }
 
@@ -467,8 +526,8 @@ func Present(id string) bool {
 		return presentFile(ClaudeHome())
 	case ItemCodex:
 		return presentDir(CodexHome() + "/sessions")
-	case ItemCursor:
-		return CursorDB() != "" && presentFile(CursorDB())
+	case ItemOpenDesign:
+		return OpenDesignVela() != ""
 	case ItemKiro:
 		return proc.Find("kiro-cli") != ""
 	case ItemCopilot:
@@ -483,6 +542,8 @@ func Present(id string) bool {
 		return CommandCodePresent()
 	case ItemQoder:
 		return QoderPresent()
+	case ItemOpenCode:
+		return proc.Find("opencode") != ""
 	}
 	return false
 }
@@ -519,6 +580,10 @@ func ByID(id string) Reading {
 		return CommandCode(now)
 	case ItemQoder:
 		return Qoder(now)
+	case ItemOpenCode:
+		return OpenCode(now)
+	case ItemOpenDesign:
+		return OpenDesign(now)
 	}
-	return Cursor(now)
+	return Fail("Unknown quota agent.")
 }

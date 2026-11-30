@@ -90,3 +90,56 @@ func TestSnapshotCarriesHelpNotSecrets(t *testing.T) {
 		}
 	}
 }
+func TestEncodeSnapshotCarriesResetCreditsContract(t *testing.T) {
+	expires := time.Date(2026, 10, 23, 2, 0, 0, 0, time.FixedZone("UTC+2", 2*60*60))
+	ev := ServiceEvent{V: ServiceVersion, Op: "snapshot", Readings: []ServiceAgent{{
+		ID: "claude",
+		ResetCredits: &ResetCredits{
+			Status: ResetCreditsAvailable,
+			Grants: []ResetCreditGrant{{Kind: ResetCreditWeekly, Count: 2, ExpiresAt: expires}},
+		},
+	}}}
+	raw, err := EncodeEvent(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `"resetCredits":{"status":"available","grants":[{"kind":"weekly","count":2,"expiresAt":"2026-10-23T00:00:00Z"}]}`
+	if !strings.Contains(string(raw), want) {
+		t.Fatalf("reset credits wire value missing: %s", raw)
+	}
+}
+
+func TestEncodeSnapshotNormalizesResetObservationTime(t *testing.T) {
+	observed := time.Date(2026, 10, 23, 2, 0, 0, 0, time.FixedZone("UTC+2", 2*60*60))
+	ev := ServiceEvent{V: ServiceVersion, Op: "snapshot", Readings: []ServiceAgent{{
+		ID: "claude", ResetCredits: &ResetCredits{Status: ResetCreditsStale, ObservedAt: observed},
+	}}}
+	raw, err := EncodeEvent(ev)
+	if err != nil || !strings.Contains(string(raw), `"observedAt":"2026-10-23T00:00:00Z"`) {
+		t.Fatalf("reset observation time is not UTC: %s, %v", raw, err)
+	}
+}
+func TestStaleClaudeSnapshotDoesNotExposeAccountScopedCredits(t *testing.T) {
+	now := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
+	used := 10.0
+	p := NewPoller(func(string) Reading { return Fail("offline") }, func(string) bool { return true }, func() {})
+	p.book.Finished("claude", Reading{
+		Used:    &used,
+		Details: []Detail{{Label: "5h", Value: "10% used"}, {Label: "Banked resets", Value: "1 available"}},
+		ResetCredits: &ResetCredits{
+			Status: ResetCreditsAvailable,
+			Grants: []ResetCreditGrant{{Kind: ResetCreditWeekly, Count: 1}},
+		},
+	}, true, now)
+	p.book.Finished("claude", Fail("offline"), true, now.Add(time.Minute))
+	s := NewService(p)
+	got := findAgent(t, s.Snapshot(), "claude")
+	if got.State != "stale" || got.ResetCredits == nil || got.ResetCredits.Status != ResetCreditsUnavailable {
+		t.Fatalf("stale Claude reset credits = %#v", got.ResetCredits)
+	}
+	for _, detail := range got.Details {
+		if detail.Label == "Banked resets" {
+			t.Fatalf("stale Claude response leaked previous account's reset detail: %#v", got.Details)
+		}
+	}
+}

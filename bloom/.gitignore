@@ -38,3 +38,8 @@ skills-lock.json
 
 #agents
 .mimocode
+
+# Stray tsc output from the vite.config typecheck project
+vite.config.js
+vite.config.d.ts
+*.tsbuildinfo

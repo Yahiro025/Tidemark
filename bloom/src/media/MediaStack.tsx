@@ -13,6 +13,7 @@ import {
 	Clapperboard,
 	Globe,
 	ListMusic,
+	Mic2,
 	MonitorPlay,
 	Music2,
 	Volume2,
@@ -21,8 +22,20 @@ import {
 import { PauseIcon, PlayIcon, SkipBackIcon, SkipForwardIcon } from "../icons";
 import { TitleMarquee } from "../CompactMediaPlayer";
 import { QueueDrawer } from "./QueueDrawer";
-import { pickFocus, progressPercent, type MediaCard } from "./mediaList";
+import { lyricsSourceFromCard, pickFocus, progressPercent, type MediaCard } from "./mediaList";
 import { formatRemaining, formatTime } from "./time";
+import {
+	canOfferOnlineLyrics,
+	isConnectorGeneration,
+	lyricSlotView,
+	lyricsReplyApplies,
+	onlineLyricsOutcome,
+	sameLyricsTicket,
+	type FetchedLyrics,
+	type LyricsRequestTicket,
+	type LyricsStatusEntry
+} from "./lyrics";
+import { LOAD_LYRICS_LABEL, LyricsSlot } from "./LyricsSection";
 import "./MediaStack.css";
 
 type Op = "playPause" | "next" | "previous" | "show";
@@ -33,6 +46,14 @@ interface MediaStackProps {
 	/** True while the focus block's drawer is open; the island grows for it. */
 	queueExpanded: boolean;
 	onQueueExpandedChange: (expanded: boolean) => void;
+	/** Session-only lyric slot; the focused card alone supplies its sheet. */
+	lyricsOpen: boolean;
+	onToggleLyrics?: () => void;
+	onSeekLyric?: (generation: string, trackKey: string, positionMs: number) => void;
+	onlineLyricsEnabled: boolean;
+	lyricsRevision: number;
+	/** Returns the next monotonic revision after an invalidation. */
+	onLyricsInvalidate: () => number;
 	/** Height the island must have to fit the whole stack, in island px. */
 	onHeightChange: (height: number) => void;
 	maxHeight: number;
@@ -128,6 +149,12 @@ export function MediaStack({
 	otherAudio,
 	queueExpanded,
 	onQueueExpandedChange,
+	lyricsOpen,
+	onToggleLyrics,
+	onSeekLyric,
+	onlineLyricsEnabled,
+	lyricsRevision,
+	onLyricsInvalidate,
 	onHeightChange,
 	maxHeight,
 	volume,
@@ -153,6 +180,128 @@ export function MediaStack({
 	const focusGeneration = focus?.generation ?? null;
 	const playing = focus?.is_playing ?? false;
 	const duration = focus?.duration_ms ?? 0;
+
+	// Online sheets live in component memory only; the backend cache makes a
+	// remount cheap. Every entry carries the window and identity that asked.
+	const [fetchedLyrics, setFetchedLyrics] = useState<FetchedLyrics | null>(null);
+	const [lyricsStatus, setLyricsStatus] = useState<LyricsStatusEntry | null>(null);
+	const [lyricsPending, setLyricsPending] = useState<LyricsRequestTicket | null>(null);
+	const revisionRef = useRef(lyricsRevision);
+	revisionRef.current = lyricsRevision;
+	const enabledRef = useRef(onlineLyricsEnabled);
+	enabledRef.current = onlineLyricsEnabled;
+	const focusedCardRef = useRef(focus);
+	focusedCardRef.current = focus;
+	const clearFocusedLyrics = useCallback(() => {
+		setFetchedLyrics(null);
+		setLyricsStatus(null);
+		setLyricsPending(null);
+	}, []);
+	const requestFocusedLyrics = useCallback((revision: number) => {
+		const card = focusedCardRef.current;
+		if (!card) return;
+		const source = lyricsSourceFromCard(card);
+		if (!canOfferOnlineLyrics({ onlineEnabled: enabledRef.current, source })) return;
+		const ticket: LyricsRequestTicket = {
+			revision,
+			generation: source.generation,
+			trackKey: source.trackKey
+		};
+		setFetchedLyrics(null);
+		setLyricsStatus(null);
+		setLyricsPending(ticket);
+		invoke<unknown>("media_lyrics_fetch", {
+			generation: ticket.generation,
+			trackKey: ticket.trackKey
+		})
+			.then((reply) => {
+				const currentCard = focusedCardRef.current;
+				const current = currentCard ? lyricsSourceFromCard(currentCard) : null;
+				if (
+					!lyricsReplyApplies({
+						ticket,
+						currentRevision: revisionRef.current,
+						onlineEnabled: enabledRef.current,
+						current
+					})
+				)
+					return;
+				const outcome = onlineLyricsOutcome(reply);
+				if (outcome.status === "found" && outcome.lyrics) {
+					setFetchedLyrics({ ...ticket, lyrics: outcome.lyrics });
+				} else {
+					setLyricsStatus({
+						...ticket,
+						status: outcome.status === "found" ? "error" : outcome.status
+					});
+				}
+			})
+			.catch(() => {
+				const currentCard = focusedCardRef.current;
+				const current = currentCard ? lyricsSourceFromCard(currentCard) : null;
+				if (
+					lyricsReplyApplies({
+						ticket,
+						currentRevision: revisionRef.current,
+						onlineEnabled: enabledRef.current,
+						current
+					})
+				) {
+					setLyricsStatus({ ...ticket, status: "error" });
+				}
+			})
+			.finally(() => {
+				setLyricsPending((prev) => (prev && sameLyricsTicket(prev, ticket) ? null : prev));
+			});
+	}, []);
+	// An explicit open is the only automatic request: one per user action.
+	const lyricsOpenTransition = useRef(lyricsOpen);
+	useEffect(() => {
+		if (lyricsOpenTransition.current === lyricsOpen) return;
+		lyricsOpenTransition.current = lyricsOpen;
+		if (!lyricsOpen) {
+			clearFocusedLyrics();
+			return;
+		}
+		requestFocusedLyrics(revisionRef.current);
+	}, [lyricsOpen, clearFocusedLyrics, requestFocusedLyrics]);
+	// A focus or track change is an invalidation window. No request starts here;
+	// the next visible slot is the closed-state prompt.
+	const focusLyricsKey = `${focus?.generation ?? ""}\u0000${focus?.track_key ?? ""}`;
+	const lastFocusLyricsKey = useRef(focusLyricsKey);
+	useEffect(() => {
+		if (lastFocusLyricsKey.current === focusLyricsKey) return;
+		lastFocusLyricsKey.current = focusLyricsKey;
+		revisionRef.current = onLyricsInvalidate();
+		clearFocusedLyrics();
+	}, [focusLyricsKey, onLyricsInvalidate, clearFocusedLyrics]);
+	// Consent changes are invalidated by the parent; drop local requests too.
+	const lastOnlineLyricsEnabled = useRef(onlineLyricsEnabled);
+	useEffect(() => {
+		if (lastOnlineLyricsEnabled.current === onlineLyricsEnabled) return;
+		lastOnlineLyricsEnabled.current = onlineLyricsEnabled;
+		clearFocusedLyrics();
+	}, [onlineLyricsEnabled, clearFocusedLyrics]);
+	const focusLyricsSource = focus
+		? lyricsSourceFromCard(focus)
+		: { generation: "", trackKey: "", sheet: null, eligible: false };
+	const focusLyricsView = lyricSlotView({
+		onlineEnabled: onlineLyricsEnabled,
+		source: focusLyricsSource,
+		revision: lyricsRevision,
+		fetched: fetchedLyrics,
+		status: lyricsStatus
+	});
+	const focusLyricsPending =
+		lyricsPending !== null &&
+		lyricsPending.revision === lyricsRevision &&
+		lyricsPending.generation === focusLyricsSource.generation &&
+		lyricsPending.trackKey === focusLyricsSource.trackKey;
+	const loadFocusedLyrics = useCallback(() => {
+		const revision = onLyricsInvalidate();
+		revisionRef.current = revision;
+		requestFocusedLyrics(revision);
+	}, [onLyricsInvalidate, requestFocusedLyrics]);
 
 	// Mute is one click away from what the last list said, so the button flips
 	// before the round trip. An override lives until a list agrees with it or
@@ -228,6 +377,35 @@ export function MediaStack({
 		if (queueExpanded) onQueueExpandedChange(false);
 	}, [focusGeneration, queueExpanded, onQueueExpandedChange]);
 
+	// The lyric slot takes the lower region from the queue and the shelf.
+	// Remember the drawer's state for this focus so closing lyrics restores it;
+	// a focus change drops the memory instead of opening a different queue.
+	const queueBeforeLyrics = useRef<boolean | null>(null);
+	// Starts false so a stack that mounts with lyrics already open still
+	// closes the drawer and remembers it for the close.
+	const lyricsWasOpen = useRef(false);
+	const lyricsFocus = useRef(focusGeneration);
+	useEffect(() => {
+		if (lyricsFocus.current === focusGeneration) return;
+		lyricsFocus.current = focusGeneration;
+		queueBeforeLyrics.current = null;
+	}, [focusGeneration]);
+	useEffect(() => {
+		if (lyricsOpen === lyricsWasOpen.current) return;
+		lyricsWasOpen.current = lyricsOpen;
+		if (lyricsOpen) {
+			queueBeforeLyrics.current = queueExpanded && !!focus?.queue;
+			if (queueExpanded) onQueueExpandedChange(false);
+		} else {
+			if (queueBeforeLyrics.current) onQueueExpandedChange(true);
+			queueBeforeLyrics.current = null;
+		}
+	}, [lyricsOpen, focus?.queue, queueExpanded, onQueueExpandedChange]);
+	// A tab has no sheet; leaving lyrics open there would strand the toggle.
+	useEffect(() => {
+		if (lyricsOpen && focus?.kind === "tab") onToggleLyrics?.();
+	}, [focus?.kind, lyricsOpen, onToggleLyrics]);
+
 	const art = focus?.artwork?.[0] ?? null;
 	useEffect(() => {
 		onFocusArtworkChange(art);
@@ -260,7 +438,7 @@ export function MediaStack({
 		// A card that grows under the stack's cap leaves the root's box unchanged.
 		for (const card of Array.from(root.children)) observer.observe(card);
 		return () => observer.disconnect();
-	}, [measure, cards.length, queueExpanded, focusGeneration]);
+	}, [measure, cards.length, queueExpanded, lyricsOpen, focusGeneration]);
 
 	let elapsed = 0;
 	if (focus && duration > 0) elapsed = (progressPercent(focus, now) / 100) * duration;
@@ -295,6 +473,17 @@ export function MediaStack({
 
 	const others = cards.filter((card) => card.generation !== focusGeneration);
 	const queueOpen = queueExpanded && !!focus?.queue;
+	// Sheet, key, clock, and seek all come from the focused card. Native and
+	// online sheets get no seek; tabs never reach this branch.
+	const lyricSeek =
+		focus &&
+		onSeekLyric &&
+		focus.seek_enabled &&
+		focus.track_key &&
+		isConnectorGeneration(focus.generation) &&
+		(focus.source === "Spotify" || focus.source === "YouTube")
+			? (positionMs: number) => onSeekLyric(focus.generation, focus.track_key, positionMs)
+			: undefined;
 
 	return (
 		<LayoutGroup>
@@ -380,6 +569,17 @@ export function MediaStack({
 							</div>
 						)}
 
+						{lyricsOpen && (
+							<LyricsSlot
+								view={focusLyricsView}
+								positionMs={shown}
+								onSeek={lyricSeek}
+								onLoad={loadFocusedLyrics}
+								pending={focusLyricsPending}
+								statusClassName="msf-lyrics-status"
+							/>
+						)}
+
 						<div className="msf-transport">
 							<div className="msf-transport-main">
 								<button
@@ -407,17 +607,30 @@ export function MediaStack({
 									<SkipForwardIcon size={22} />
 								</button>
 							</div>
-							{focus.queue && (
-								<button
-									className={`cmp-btn cmp-btn-side cmp-queue-toggle msf-queue-toggle${queueOpen ? " is-active" : ""}`}
-									aria-label="Up next"
-									title="Up next"
-									aria-expanded={queueOpen}
-									onClick={() => onQueueExpandedChange(!queueExpanded)}
-								>
-									<ListMusic size={17} aria-hidden="true" />
-								</button>
-							)}
+							<div className="msf-transport-side">
+								{onToggleLyrics && (
+									<button
+										className={`cmp-btn cmp-btn-side cmp-lyrics-toggle msf-lyrics-toggle${lyricsOpen ? " is-active" : ""}`}
+										aria-label={lyricsOpen ? "Hide lyrics" : LOAD_LYRICS_LABEL}
+										title={lyricsOpen ? "Hide lyrics" : LOAD_LYRICS_LABEL}
+										aria-expanded={lyricsOpen}
+										onClick={() => onToggleLyrics()}
+									>
+										<Mic2 size={17} aria-hidden="true" />
+									</button>
+								)}
+								{focus.queue && (
+									<button
+										className={`cmp-btn cmp-btn-side cmp-queue-toggle msf-queue-toggle${queueOpen ? " is-active" : ""}`}
+										aria-label="Up next"
+										title="Up next"
+										aria-expanded={queueOpen}
+										onClick={() => onQueueExpandedChange(!queueExpanded)}
+									>
+										<ListMusic size={17} aria-hidden="true" />
+									</button>
+								)}
+							</div>
 						</div>
 							</>
 						)}
@@ -484,7 +697,7 @@ export function MediaStack({
 					transition={reduce ? { duration: 0 } : LAYOUT}
 				>
 				<AnimatePresence initial={false}>
-					{others.length > 0 && (
+					{others.length > 0 && !lyricsOpen && (
 						<motion.div
 							key="shelf"
 							className="msf-shelf"

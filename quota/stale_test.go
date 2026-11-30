@@ -38,8 +38,8 @@ func TestBookStale(t *testing.T) {
 func TestBookFailed(t *testing.T) {
 	b := NewBook()
 	now := time.Now()
-	b.Finished("cursor", Fail("nope"), true, now)
-	if st, _, _, _ := b.StateOf("cursor"); st != Failed {
+	b.Finished("opendesign", Fail("nope"), true, now)
+	if st, _, _, _ := b.StateOf("opendesign"); st != Failed {
 		t.Fatalf("state=%v, want Failed", st)
 	}
 }

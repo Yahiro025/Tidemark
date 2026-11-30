@@ -37,12 +37,25 @@
 	   --qs-max-w caps that need at the pill's interior edge so the island
 	   never outgrows the display: capped children wrap or ellipsize
 	   inside it rather than pushing cells offscreen. */
+	--bloom-text: #1c1917;
+	--bloom-text-muted: #57534e;
+	--bloom-bg-expanded: #faf8f5;
+	--bloom-border: rgba(28, 25, 23, 0.1);
+	--quota-mark-ink: #18181b;
+	--quota-mark-muted-ink: #52525b;
+	--quota-mark-inner-ink: #9ca3af;
+	--quota-mark-mono-filter: brightness(0) opacity(0.92);
+	--usage-normal-text: #15803d;
+	--usage-warning-text: #b45309;
+	--usage-critical-text: #dc2626;
 	width: max-content;
 	min-width: 386px;
 	max-width: var(--qs-max-w, calc(100vw - 24px));
 	padding-bottom: 8px;
 	box-sizing: border-box;
-	color: var(--bloom-text, #f4f2f6);
+	background: #faf8f5;
+	border-radius: 12px;
+	color: var(--bloom-text);
 	user-select: none;
 	-webkit-user-select: none;
 }
@@ -199,13 +212,36 @@
 .qs-ring-track {
 	fill: none;
 	stroke: color-mix(in srgb, var(--bloom-text, white) 14%, transparent);
-	stroke-width: 2.5;
+	stroke-width: 2.2;
+	stroke-linecap: round;
 }
 
 .qs-ring-fill {
 	fill: none;
-	stroke-width: 2.5;
+	stroke-width: 2.2;
 	stroke-linecap: round;
+}
+
+.qs .qs-ring-fill[data-band="green"] {
+	stroke: #10b981;
+}
+
+.qs .qs-ring-fill[data-band="amber"] {
+	stroke: #f97316;
+}
+
+.qs .qs-ring-fill[data-band="red"] {
+	stroke: #dc2626;
+}
+
+/* Invisible taskbar hit strokes: each spans its whole track, so a true zero
+   still answers, and the visible arc geometry is untouched. */
+.qs-ring-hit {
+	fill: none;
+	stroke: transparent;
+	stroke-width: 5.5;
+	stroke-linecap: butt;
+	pointer-events: stroke;
 }
 
 .qs-ring-fill.qs-ring-animated {
@@ -223,17 +259,17 @@
 
 .qs-mark {
 	position: absolute;
-	inset: 8px;
+	inset: 4px;
 	display: flex;
 	align-items: center;
 	justify-content: center;
 }
 
+/* Marks are bare glyphs: no tile to round, nothing to clip. */
 .qs-mark svg,
 .qs-mark img {
 	width: 100%;
 	height: 100%;
-	border-radius: 4px;
 }
 
 .qs-pct {
@@ -569,138 +605,590 @@
 	}
 }
 
+/* --- Usage hover card: compact light popover ---
+   The notch's hover card reads as a small paper card, not a glowing panel:
+   one flat row per window, a hairline meter, the remaining share, and the
+   reset or grant lane on the right. Only the tooltips stay dark. */
+
 .qh {
-	min-width: 228px;
-	max-width: 320px;
-	padding: 10px 12px 11px;
-	border-radius: 12px;
-	background: #000;
-	color: #f4f2f6;
-	box-shadow:
-		0 10px 28px rgba(0, 0, 0, 0.45),
-		inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+	--qh-ink: #1f1f1d;
+	--qh-label-ink: #5d5a54;
+	--qh-muted: #6f6d68;
+	--qh-border: #e4e2de;
+	--qh-surface: #faf9f7;
+	--qh-hover: #f0eeea;
+	--qh-track: #e7e5e1;
+	--qh-fill: #3a3a37;
+	--qh-danger: #c0342a;
+	--qh-stale: #8a5a00;
+	--qh-tip-surface: #232320;
+	--qh-tip-border: #3a3a36;
+	--quota-mark-ink: #18181b;
+	--quota-mark-muted-ink: #52525b;
+	--quota-mark-inner-ink: #9ca3af;
+	--quota-mark-mono-filter: brightness(0) opacity(0.92);
+	position: relative;
+	width: 384px;
+	max-width: calc(100vw - 24px);
 	box-sizing: border-box;
+	/* Pace and grant tooltips hang above/below the row they belong to. Clipping
+	   here cut off the first line of a pace tooltip on the first row. The card's
+	   own background and radius need no clipping: its padding keeps content in. */
+	overflow: visible;
+	font-family: "Inter", "Segoe UI", sans-serif;
+	font-size: 12px;
+	line-height: 1.4;
+	color: var(--qh-ink);
+	background: var(--qh-surface);
+	border: 1px solid var(--qh-border);
+	border-radius: 12px;
+	box-shadow: 0 10px 28px rgba(28, 25, 20, 0.14);
+}
+
+/* The taskbar's focused arc card: one known window row, not the full limit
+   list. Its fixed width keeps the pointer target and the card edge stable
+   while the countdown ticks. */
+.qh.qh-arc {
+	width: 360px;
+}
+
+.qh-layout {
+	display: flex;
+	flex-direction: column;
+	padding: 12px 14px;
 }
 
 .qh-title {
 	display: flex;
-	align-items: baseline;
-	gap: 8px;
-	font-size: 12px;
+	align-items: center;
+	gap: 6px;
+	color: var(--qh-ink);
+	font-size: 13px;
 	font-weight: 600;
-	line-height: 1.2;
-	margin-bottom: 8px;
+	line-height: 16px;
 }
 
-.qh-place {
-	margin-left: auto;
-	font-size: 10px;
-	font-weight: 500;
-	color: #a19aa9;
+.qh-title svg {
+	flex: none;
+	color: var(--qh-muted);
+}
+
+.qh-heading {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-width: 0;
+	margin-top: 8px;
+	padding: 0;
+	border: 0;
+}
+
+.qh-provider {
+	min-width: 0;
+	color: var(--qh-ink);
+	font-size: 14px;
+	font-weight: 600;
+	line-height: 18px;
+	overflow-wrap: anywhere;
+}
+
+.qh-mark {
+	display: grid;
+	place-items: center;
+	flex: none;
+	width: 20px;
+	height: 20px;
+}
+
+/* The mark is bare artwork now, so the box holds a glyph with no plate to round. */
+.qh-mark > svg {
+	display: block;
+	width: 100%;
+	height: 100%;
+}
+
+.qh-meta {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: 2px 10px;
+	margin-top: 6px;
+	color: var(--qh-muted);
+	font-size: 11px;
+	line-height: 15px;
 	font-variant-numeric: tabular-nums;
 }
 
-.qh-plan {
-	font-weight: 500;
-	color: #b9b3c1;
+.qh-credits {
+	min-width: 0;
+	overflow-wrap: anywhere;
 }
 
 .qh-rows {
-	display: flex;
-	flex-direction: column;
+	display: grid;
 	gap: 8px;
+	min-width: 0;
+	margin-top: 10px;
 }
 
-/* Antigravity names a model per row ("Claude Sonnet 4.5 (Thinking) / 5h").
-   A single line cannot hold that name once the auto-sized usage and reset
-   columns take their share of the 320px cap, so the label gets the full
-   row width (and may wrap) while the bar, percent and reset keep their own
-   lane underneath. Row order, click behaviour and the 320px width cap are
-   unchanged, so the popover stays inside the same display bounds. */
+.qh-rows:not(.is-grouped) {
+	grid-template-columns: minmax(0, 1fr);
+}
+
+/* Antigravity reports several model families. Each family keeps its own
+   readable column, and the column floor stays above the row's own minimum so
+   a group never squeezes its meter; the viewport still caps the card. */
+.qh-rows.is-grouped {
+	grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+	column-gap: 16px;
+	row-gap: 12px;
+	align-items: start;
+}
+
+.qh-group {
+	display: grid;
+	align-content: start;
+	gap: 8px;
+	min-width: 0;
+}
+
+.qh-group-name {
+	color: var(--qh-muted);
+	font-size: 11px;
+	font-weight: 600;
+	line-height: 14px;
+	overflow-wrap: anywhere;
+}
+
+/* Keep each quota's label, meter, value and reset in one flat row. */
 .qh-row {
 	display: grid;
-	grid-template-columns: minmax(0, 1fr) auto;
-	grid-template-areas:
-		"label label"
-		"usage reset";
+	grid-template-columns: minmax(56px, 0.8fr) minmax(48px, 1.2fr) 62px 52px;
+	grid-template-areas: "label meter value reset";
 	align-items: center;
-	row-gap: 3px;
-	column-gap: 8px;
+	gap: 8px;
 	min-width: 0;
+	padding: 0;
+	border: 0;
+	border-radius: 0;
+	background: none;
+}
+
+.qh-row:hover,
+.qh-row:focus-within {
+	position: relative;
+	z-index: 10;
 }
 
 .qh-label {
 	grid-area: label;
-	font-size: 11px;
+	min-width: 0;
+	color: var(--qh-label-ink);
+	font-size: 12.5px;
 	font-weight: 500;
-	line-height: 1.25;
+	line-height: 16px;
 	overflow-wrap: anywhere;
+	white-space: normal;
+	text-overflow: clip;
 }
 
-.qh-usage {
-	grid-area: usage;
-	display: flex;
-	align-items: center;
-	gap: 6px;
+.qh-meter-wrap {
+	grid-area: meter;
+	position: relative;
+	min-width: 0;
+	height: 20px;
 }
 
-.qh-bar {
-	display: inline-block;
-	width: 36px;
-	height: 3px;
-	border-radius: 999px;
-	background: rgba(255, 255, 255, 0.1);
+.qh-meter {
+	position: absolute;
+	top: 50%;
+	right: 0;
+	left: 0;
+	height: 4px;
 	overflow: hidden;
+	border-radius: 999px;
+	background: var(--qh-track);
+	transform: translateY(-50%);
 }
 
-.qh-fill {
+.qh-rows[data-stale] .qh-meter {
+	opacity: 0.55;
+}
+
+.qh-meter-fill {
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	left: 0;
 	display: block;
-	height: 100%;
 	border-radius: 999px;
+	background: var(--qh-fill);
 }
 
 .qh-val {
-	font-size: 11px;
-	font-weight: 600;
-	font-variant-numeric: tabular-nums;
-}
-
-.qh-reset {
-	grid-area: reset;
-	justify-self: end;
+	grid-area: value;
 	display: flex;
-	flex-direction: column;
-	align-items: flex-end;
-	gap: 2px;
-	font-size: 10.5px;
-	font-weight: 400;
-	line-height: 1.15;
-	color: #a19aa9;
+	align-items: baseline;
+	/* The unit is its own flex item, so the leading space in " left" trims
+	   away; the gap is the only thing keeping "0%" and "left" apart. */
+	gap: 3px;
+	color: var(--qh-ink);
+	font-size: 12.5px;
+	font-weight: 600;
+	line-height: 16px;
 	font-variant-numeric: tabular-nums;
 	white-space: nowrap;
 }
 
-.qh-reset-at {
+.qh-val small {
+	color: inherit;
 	font-size: 11px;
 	font-weight: 500;
-	letter-spacing: -0.01em;
-	color: #f4f2f6;
+	letter-spacing: 0;
+}
+
+.qh-row[data-band="red"] .qh-val {
+	color: var(--qh-danger);
+}
+
+.qh-val.is-text {
+	font-size: 12px;
+	font-weight: 500;
+	line-height: 16px;
+	white-space: normal;
+	overflow-wrap: anywhere;
+}
+
+.qh-row.is-text {
+	grid-template-areas: "label value value reset";
+}
+
+/* The reset/grant lane is a real column, never an overlay on the meter. */
+.qh-meter-chips {
+	grid-area: reset;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 2px 6px;
+	min-width: 0;
+}
+
+.qh-reset-chip {
+	position: relative;
+	display: inline-flex;
+	align-items: center;
+	color: var(--qh-muted);
+	font-size: 11px;
+	font-weight: 500;
+	line-height: 16px;
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+
+/* Text-only rows keep their reset text in the same right-hand lane. */
+.qh-reset {
+	grid-area: reset;
+	justify-self: end;
+	color: var(--qh-muted);
+	font-size: 11px;
+	font-weight: 500;
+	line-height: 16px;
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+
+.qh-grant-chip {
+	position: relative;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 3px;
+	height: 20px;
+	padding: 0 4px;
+	border: 0;
+	border-radius: 5px;
+	background: transparent;
+	color: var(--qh-muted);
+	font: 500 11px/1 "Inter", "Segoe UI", sans-serif;
+	font-variant-numeric: tabular-nums;
+	cursor: pointer;
+	white-space: nowrap;
+}
+
+.qh-grant-chip > svg {
+	width: 12px;
+	height: 12px;
+}
+
+.qh-grant-chip:hover,
+.qh-grant-chip[aria-expanded="true"] {
+	background: var(--qh-hover);
+	color: var(--qh-ink);
+}
+
+/* The row grant chip stays visually 20px but keeps a 24px tall hit target. */
+.qh-meter-chips .qh-grant-chip::after {
+	content: "";
+	position: absolute;
+	inset: -2px 0;
+}
+
+.qh-grant-chip:focus-visible,
+.qh-pace-marker:focus-visible {
+	outline: 2px solid var(--qh-ink);
+	outline-offset: 2px;
+}
+
+.qh-pace-marker {
+	position: absolute;
+	top: 50%;
+	left: calc(var(--qh-pace) * 1%);
+	z-index: 4;
+	display: grid;
+	place-items: center;
+	width: 24px;
+	height: 24px;
+	padding: 0;
+	border: 0;
+	border-radius: 4px;
+	background: transparent;
+	transform: translate(-50%, -50%);
+	cursor: help;
+}
+
+.qh-pace-marker::before {
+	content: "";
+	width: 2px;
+	height: 12px;
+	border-radius: 1px;
+	background: var(--qh-ink);
+}
+
+/* Tooltips stay dark so they separate from the paper card. */
+.qh-pace-tooltip,
+.qh-grant-tooltip,
+.qh-reset-tooltip {
+	display: grid;
+	gap: 1px;
+	position: absolute;
+	bottom: calc(100% + 5px);
+	left: 50%;
+	z-index: 6;
+	width: max-content;
+	max-width: min(240px, calc(100vw - 40px));
+	padding: 7px 9px;
+	border: 1px solid var(--qh-tip-border);
+	border-radius: 10px;
+	background: var(--qh-tip-surface);
+	color: #faf9f7;
+	font-size: 11px;
+	font-weight: 500;
+	line-height: 1.45;
+	text-align: left;
+	white-space: normal;
+	opacity: 0;
+	visibility: hidden;
+	/* Anchor to the marker's leading edge at 0% and its trailing edge at 100%:
+	   the left edge moves left by the pace percentage of the tooltip's own
+	   width. With left: 50% this puts 0% at the meter start, keeps 50% centred,
+	   and ends 100% at the meter end. The tooltip stays over the meter instead
+	   of the reading column, and neither bar end overhangs the card/region. */
+	--qh-pace-x: calc(var(--qh-pace, 0) * -1%);
+	transform: translate(var(--qh-pace-x), calc(var(--qh-pace-shift-y, 0px) + 3px));
+	pointer-events: none;
+}
+
+/* Two placements put the first ungrouped row's tooltip above what the window
+   draws: MyFinder's region above bodyTop only covers the strip, and the open
+   notch hangs a side card at top -8px. Push just that tooltip down into the
+   card: 30px clears the strip line and puts the side card's tooltip a few px
+   below y=0. Later rows and grouped rows (below their group name) already fit. */
+.myfinder-integrated .qh-rows:not(.is-grouped) > .qh-row:first-child .qh-pace-tooltip,
+.notch-quota-item[data-tooltip-side="left"] .qh-rows:not(.is-grouped) > .qh-row:first-child .qh-pace-tooltip,
+.notch-quota-item[data-tooltip-side="right"] .qh-rows:not(.is-grouped) > .qh-row:first-child .qh-pace-tooltip {
+	--qh-pace-shift-y: 30px;
+}
+
+.qh-grant-tooltip,
+.qh-reset-tooltip {
+	top: calc(100% + 5px);
+	right: 0;
+	bottom: auto;
+	left: auto;
+}
+
+.qh-grant-tooltip {
+	transform: translateY(3px);
+}
+
+/* JS shifts this tooltip back inside the card box; the notch window clips
+   anything that hangs past it. */
+.qh-reset-tooltip {
+	transform: translate(var(--qh-tip-shift-x, 0px), var(--qh-tip-shift-y, 0px));
+}
+
+/* The reset chip is a passive label, so the row's hover is the trigger.
+   Hovering the live pace or grant control hides it to keep one tooltip on
+   screen at a time. */
+.qh-row:hover .qh-reset-tooltip {
+	opacity: 1;
+	visibility: visible;
+}
+
+.qh-row:has(.qh-grant-chip:hover) .qh-reset-tooltip,
+.qh-row:has(.qh-grant-chip:focus-visible) .qh-reset-tooltip,
+.qh-row:has(.qh-pace-marker:hover) .qh-reset-tooltip,
+.qh-row:has(.qh-pace-marker:focus-visible) .qh-reset-tooltip {
+	opacity: 0;
+	visibility: hidden;
+}
+
+.qh-pace-marker:hover .qh-pace-tooltip,
+.qh-pace-marker:focus-visible .qh-pace-tooltip,
+.qh-grant-chip:hover .qh-grant-tooltip,
+.qh-grant-chip:focus-visible .qh-grant-tooltip {
+	opacity: 1;
+	visibility: visible;
+	transform: translate(var(--qh-pace-x), var(--qh-pace-shift-y, 0px));
+}
+
+.qh-pace-result[data-ahead] {
+	color: #7ee2a8;
+}
+
+.qh-grant-chip:hover .qh-grant-tooltip,
+.qh-grant-chip:focus-visible .qh-grant-tooltip {
+	transform: translateY(0);
+}
+
+/* A row grant chip opens downward by default. The last ungrouped row and
+   every grouped row flip upward so the tooltip stays inside the card. The
+   tooltip keeps pointer-events: none and clears the chip's hit target, so
+   the chip keeps both hover and keyboard focus. */
+.qh-rows:not(.is-grouped) > .qh-row:last-child .qh-grant-tooltip,
+.qh-rows.is-grouped .qh-grant-tooltip {
+	top: auto;
+	bottom: calc(100% + 5px);
+	transform: translateY(-3px);
+}
+
+.qh-rows:not(.is-grouped) > .qh-row:last-child .qh-grant-chip:hover .qh-grant-tooltip,
+.qh-rows:not(.is-grouped) > .qh-row:last-child .qh-grant-chip:focus-visible .qh-grant-tooltip,
+.qh-rows.is-grouped .qh-grant-chip:hover .qh-grant-tooltip,
+.qh-rows.is-grouped .qh-grant-chip:focus-visible .qh-grant-tooltip {
+	transform: translateY(0);
+}
+
+.qh-grant-detail {
+	grid-column: 1 / -1;
+	margin-top: 2px;
+	color: var(--qh-muted);
+	font-size: 11px;
+	line-height: 15px;
+	font-variant-numeric: tabular-nums;
+}
+
+.qh-grant-detail[hidden] {
+	display: none;
+}
+
+/* Reset credits that no row claimed sit in one quiet lane in the card's
+   header, out of flow. An in-flow line here changed the card's height whenever
+   the unassigned grant count changed; the header lane keeps content height
+   independent of that count. */
+.qh-grants {
+	position: absolute;
+	top: 12px;
+	right: 14px;
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: flex-end;
+	gap: 6px;
+	max-width: calc(100% - 120px);
+	margin-top: 0;
+}
+
+.qh-grant-item {
+	position: relative;
+	display: grid;
+	gap: 4px;
+}
+
+.qh-grant-item .qh-grant-detail:not([hidden]) {
+	position: absolute;
+	top: 100%;
+	right: 0;
+	z-index: 8;
+	width: max-content;
+	max-width: 220px;
+	padding: 7px 9px;
+	border: 1px solid var(--qh-border);
+	border-radius: 8px;
+	background: #ffffff;
+	color: var(--qh-ink);
+	font-size: 11px;
+	line-height: 1.45;
+	box-shadow: 0 6px 16px rgba(28, 25, 20, 0.12);
+}
+
+.qh-grants .qh-grant-chip {
+	width: max-content;
+	padding: 0 6px;
+	border: 1px solid var(--qh-border);
+	border-radius: 6px;
 }
 
 .qh-line {
+	margin-top: 6px;
+	color: var(--qh-muted);
 	font-size: 11px;
 	font-weight: 400;
-	line-height: 1.35;
-	color: #b9b3c1;
+	line-height: 15px;
+	overflow-wrap: anywhere;
+}
+
+.qh-rows + .qh-line {
+	margin-top: 8px;
 }
 
 .qh-line.qh-error {
-	color: #f4b2ab;
+	color: var(--qh-danger);
 }
 
 .qh-line.qh-stale {
-	margin-top: 6px;
-	color: #edc28b;
+	color: var(--qh-stale);
+}
+
+/* Readings ease to their latest value; the marker follows on the same beat. */
+@media (prefers-reduced-motion: no-preference) {
+	.qh-pace-marker {
+		transition: left 180ms cubic-bezier(0.22, 1, 0.36, 1);
+	}
+
+	.qh-pace-tooltip {
+		transition: opacity 120ms ease, transform 120ms ease, visibility 120ms ease;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.qh-pace-marker,
+	.qh-pace-tooltip {
+		transition: none !important;
+		animation: none !important;
+	}
+}
+
+@media (max-width: 720px) {
+	.qh-rows.is-grouped {
+		grid-template-columns: 1fr;
+		row-gap: 12px;
+	}
+
+	.qh-group + .qh-group {
+		padding-top: 12px;
+		border-top: 1px solid var(--qh-border);
+	}
 }
 
 /* --- 24-segment instrument LED meter --- */

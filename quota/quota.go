@@ -3,8 +3,8 @@
 // and nothing leaves the PC except each tool's own usage request with its own sign-in:
 //
 //	Kiro CLI     `kiro-cli chat --no-interactive /usage`, the CLI's printed report.
-//	Codex        the rate-limit snapshot Codex writes into its session logs.
-//	Cursor       cursor.com/api/usage-summary, with the token Cursor keeps locally.
+//	Codex        the live account usage the CLI shows; its session-log snapshot offline.
+//	Open Design  the bundled Vela CLI's Coding Plan preflight, with its signed-in profile.
 //	Claude Code  api.anthropic.com/api/oauth/usage, with Claude Code's own sign-in.
 //
 // The parsers here take text and a clock, so they are tested on their own. The readers
@@ -13,7 +13,6 @@
 package quota
 
 import (
-	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -28,22 +27,23 @@ import (
 )
 
 // Reading is one reading of how much of a plan is used. Used is nil when there is nothing
-// to show; Detail then says why ("kiro-cli not found", "Sign in to Cursor"). Reset5h is
+// to show; Detail then says why ("kiro-cli not found", "Sign in to Open Design"). Reset5h is
 // the instant the five-hour rolling window lifts, or zero when there is no usable one
 // (none reported, or already passed): the UI formats countdowns and clock times from the
 // instant so a weekly window's reset is never mistaken for the 5h one, which the Detail
 // text can't say apart.
 type Reading struct {
-	Used       *float64
-	Detail     string
-	Reset5h    time.Time
-	Plan       string
-	Summary    string
-	ResetLabel string
-	Windows    []Window
-	Groups     []Group
-	Details    []Detail
-	ObservedAt time.Time
+	Used         *float64
+	Detail       string
+	Reset5h      time.Time
+	Plan         string
+	Summary      string
+	ResetLabel   string
+	Windows      []Window
+	Groups       []Group
+	Details      []Detail
+	ResetCredits *ResetCredits
+	ObservedAt   time.Time
 }
 
 // Detail keeps a reported quota fact and its own reset together. ResetText
@@ -62,6 +62,23 @@ func percentDetail(label string, used float64, reset *time.Time) Detail {
 	return d
 }
 
+func validCreditAmount(value float64) bool {
+	return value >= 0 && !math.IsInf(value, 0)
+}
+
+func creditsRemainingDetail(label string, value float64) (Detail, bool) {
+	if !validCreditAmount(value) {
+		return Detail{}, false
+	}
+	if value == 0 {
+		value = 0
+	}
+	return Detail{
+		Label: label + " credits remaining",
+		Value: strconv.FormatFloat(value, 'f', -1, 64),
+	}, true
+}
+
 // Window and Group retain the source's quota boundaries so the inspector does
 // not have to reconstruct percentages or model groups from display strings.
 type Window struct {
@@ -72,6 +89,37 @@ type Window struct {
 type Group struct {
 	Name    string
 	Windows []Window
+}
+type ResetCreditStatus string
+
+const (
+	ResetCreditsAvailable   ResetCreditStatus = "available"
+	ResetCreditsStale       ResetCreditStatus = "stale"
+	ResetCreditsUnsupported ResetCreditStatus = "unsupported"
+	ResetCreditsUnavailable ResetCreditStatus = "unavailable"
+)
+
+type ResetCreditKind string
+
+const (
+	ResetCreditSession ResetCreditKind = "session"
+	ResetCreditWeekly  ResetCreditKind = "weekly"
+	ResetCreditFable   ResetCreditKind = "fable"
+	ResetCreditFull    ResetCreditKind = "full"
+	ResetCreditUnknown ResetCreditKind = "unknown"
+)
+
+type ResetCreditGrant struct {
+	Kind      ResetCreditKind `json:"kind"`
+	Count     int             `json:"count"`
+	ExpiresAt time.Time       `json:"expiresAt,omitzero"`
+}
+
+type ResetCredits struct {
+	Status     ResetCreditStatus  `json:"status"`
+	Reason     string             `json:"reason,omitempty"`
+	ObservedAt time.Time          `json:"observedAt,omitzero"`
+	Grants     []ResetCreditGrant `json:"grants,omitempty"`
 }
 
 func (r Reading) OK() bool { return r.Used != nil }
@@ -84,7 +132,7 @@ func newReading(used float64, detail string) Reading { return Reading{Used: &use
 const (
 	ItemKiro        = "kiro"
 	ItemCodex       = "codex"
-	ItemCursor      = "cursor"
+	ItemOpenDesign  = "opendesign"
 	ItemClaude      = "claude"
 	ItemCopilot     = "copilot"
 	ItemDevin       = "devin"
@@ -92,9 +140,10 @@ const (
 	ItemGrokBot     = "grokbot"
 	ItemCommandCode = "commandcode"
 	ItemQoder       = "qoder"
+	ItemOpenCode    = "opencode"
 )
 
-var ItemAll = [10]string{ItemClaude, ItemKiro, ItemCodex, ItemCursor, ItemCopilot, ItemDevin, ItemAntigravity, ItemGrokBot, ItemCommandCode, ItemQoder}
+var ItemAll = [11]string{ItemClaude, ItemKiro, ItemCodex, ItemOpenDesign, ItemCopilot, ItemDevin, ItemAntigravity, ItemGrokBot, ItemCommandCode, ItemQoder, ItemOpenCode}
 
 func ItemTitle(id string) string {
 	switch id {
@@ -104,8 +153,8 @@ func ItemTitle(id string) string {
 		return "Kiro CLI quota"
 	case ItemCodex:
 		return "Codex quota"
-	case ItemCursor:
-		return "Cursor quota"
+	case ItemOpenDesign:
+		return "Open Design quota"
 	case ItemCopilot:
 		return "GitHub Copilot quota"
 	case ItemDevin:
@@ -118,6 +167,8 @@ func ItemTitle(id string) string {
 		return "Command Code quota"
 	case ItemQoder:
 		return "Qoder quota"
+	case ItemOpenCode:
+		return "OpenCode quota"
 	}
 	return id
 }
@@ -131,8 +182,8 @@ func ItemShort(id string) string {
 		return "Kiro"
 	case ItemCodex:
 		return "Codex"
-	case ItemCursor:
-		return "Cursor"
+	case ItemOpenDesign:
+		return "Open Design"
 	case ItemCopilot:
 		return "Copilot"
 	case ItemDevin:
@@ -145,6 +196,8 @@ func ItemShort(id string) string {
 		return "Command Code"
 	case ItemQoder:
 		return "Qoder"
+	case ItemOpenCode:
+		return "OpenCode"
 	}
 	return id
 }
@@ -325,8 +378,7 @@ func stripANSI(s string) string {
 	return out
 }
 
-// numOfText is double.TryParse(s, Float, Invariant): the digits the patterns matched. A
-// Unicode digit that \d took but .NET can't parse fails the same way here.
+// numOfText parses a finite, nonnegative amount. Kiro's numeric report uses ASCII digits.
 func numOfText(s string) (float64, bool) {
 	for i := 0; i < len(s); i++ {
 		if s[i] >= 0x80 {
@@ -334,7 +386,7 @@ func numOfText(s string) (float64, bool) {
 		}
 	}
 	f, err := strconv.ParseFloat(s, 64)
-	if err != nil && !errors.Is(err, strconv.ErrRange) {
+	if err != nil || !validCreditAmount(f) {
 		return 0, false
 	}
 	return f, true
@@ -363,6 +415,8 @@ func ParseKiro(output string) Reading {
 
 	var used *float64
 	detail := ""
+	var remaining Detail
+	hasRemaining := false
 	if m, _ := creditRe.FindStringMatch(text); m != nil {
 		u, ok1 := numOfText(m.GroupByNumber(1).String())
 		l, ok2 := numOfText(m.GroupByNumber(2).String())
@@ -370,6 +424,9 @@ func ParseKiro(output string) Reading {
 			detail = fmt.Sprintf("%s of %s credits", Custom(u, 2), Custom(l, 2))
 			p := u / l * 100
 			used = &p
+			if d, ok := creditsRemainingDetail("Plan", l-u); ok {
+				remaining, hasRemaining = d, true
+			}
 		}
 	}
 	if b := group(barRe, text, 1); b != nil {
@@ -388,6 +445,9 @@ func ParseKiro(output string) Reading {
 	r.Summary = detail
 	r.ResetLabel = strings.TrimPrefix(resetText, " · resets ")
 	r.Details = []Detail{{Label: "Credits", Value: detail, ResetText: r.ResetLabel}}
+	if hasRemaining {
+		r.Details = append(r.Details, remaining)
+	}
 	return r
 }
 
@@ -485,18 +545,7 @@ func ParseCodexLine(line string, now time.Time) (Reading, bool) {
 		if m := numOf(o, "window_minutes"); m != nil {
 			mins = *m
 		}
-		var label string
-		switch {
-		case mins >= 10000:
-			label = "week"
-		case mins >= 60:
-			label = core.DotnetDouble(math.RoundToEven(mins/60)) + "h"
-		case mins > 0:
-			label = core.DotnetDouble(mins) + "m"
-		default:
-			label = fallback
-		}
-		return &window{min(max(used, 0), 100), label, reset}, true
+		return &window{min(max(used, 0), 100), codexWindowLabel(mins, fallback), reset}, true
 	}
 
 	var windows []window
@@ -543,6 +592,132 @@ func ParseCodexLine(line string, now time.Time) (Reading, bool) {
 		r.Details = append(r.Details, percentDetail(w.label, w.used, w.reset))
 	}
 	return r, true
+}
+
+// codexWindowLabel names a Codex window from its minutes. The live usage endpoint
+// reports seconds and the rollout snapshot minutes; both converge here.
+func codexWindowLabel(mins float64, fallback string) string {
+	switch {
+	case mins >= 10000:
+		return "week"
+	case mins >= 60:
+		return core.DotnetDouble(math.RoundToEven(mins/60)) + "h"
+	case mins > 0:
+		return core.DotnetDouble(mins) + "m"
+	default:
+		return fallback
+	}
+}
+
+// ParseCodexUsage reads the account usage the Codex CLI shows: /backend-api/wham/usage
+// answers with the same primary (5h) and secondary (week) windows the CLI renders, plus
+// credits. Live values are used instead of the rollout snapshot because Codex 0.169
+// writes rate_limits only after a turn, so a fresh session can show yesterday's limits.
+func ParseCodexUsage(text string, now time.Time) (Reading, bool) {
+	root, ok := parse(text)
+	if !ok {
+		return Reading{}, false
+	}
+	limits, ok := objOf(root, "rate_limit")
+	if !ok {
+		return Reading{}, false
+	}
+	type window struct {
+		used  float64
+		label string
+		reset *time.Time
+	}
+	read := func(name, fallback string) (*window, bool) {
+		o, has := objOf(limits, name)
+		if !has {
+			return nil, true
+		}
+		usedP := numOf(o, "used_percent")
+		if usedP == nil {
+			return nil, true
+		}
+		var reset *time.Time
+		if epoch := numOf(o, "reset_at"); epoch != nil {
+			t, ok := fromUnixSecs(*epoch)
+			if !ok {
+				return nil, false
+			}
+			reset = &t
+		}
+		mins := 0.0
+		if secs := numOf(o, "limit_window_seconds"); secs != nil {
+			mins = *secs / 60
+		}
+		return &window{min(max(*usedP, 0), 100), codexWindowLabel(mins, fallback), reset}, true
+	}
+	var windows []window
+	var reset5h time.Time
+	for _, w := range [][2]string{{"primary_window", "5h"}, {"secondary_window", "week"}} {
+		got, ok := read(w[0], w[1])
+		if !ok {
+			return Reading{}, false
+		}
+		if got != nil {
+			if w[0] == "primary_window" && got.label == "5h" && got.reset != nil && got.reset.After(now) {
+				reset5h = *got.reset
+			}
+			windows = append(windows, *got)
+		}
+	}
+	if len(windows) == 0 {
+		return Reading{}, false
+	}
+	parts := make([]string, len(windows))
+	top := math.Inf(-1)
+	for i, w := range windows {
+		parts[i] = fmt.Sprintf("%s %s%%", w.label, Custom(w.used, 0))
+		top = max(top, w.used)
+	}
+	detail := strings.Join(parts, " · ") + " · as of " + FormatLocal(now, "d MMM HH:mm")
+	if !reset5h.IsZero() {
+		detail += " · resets " + FormatLocal(reset5h, "HH:mm")
+	}
+	r := newReading(top, detail)
+	r.Reset5h = reset5h
+	r.ObservedAt = now
+	for _, w := range windows {
+		r.Windows = append(r.Windows, Window{Label: w.label, Used: w.used})
+		r.Details = append(r.Details, percentDetail(w.label, w.used, w.reset))
+	}
+	// The live endpoint reports the purchased credit balance the Codex CLI shows
+	// under its weekly limit. A rollout snapshot has no credits, so this row is
+	// absent on the offline fallback.
+	if c, ok := objOf(root, "credits"); ok {
+		if has, found := c.Get("has_credits"); found {
+			if on, err := has.Bool(); err == nil && on {
+				if balance := strOf(c, "balance"); balance != nil {
+					if n, err := strconv.ParseFloat(*balance, 64); err == nil && validCreditAmount(n) {
+						value := *balance
+						if n == 0 {
+							value = "0"
+						}
+						r.Details = append(r.Details, Detail{Label: "Credits", Value: value})
+					}
+				}
+			}
+		}
+	}
+	return r, true
+}
+
+// ParseCodexResetCredits reads the banked-reset inventory the Codex usage page
+// shows. Only the available count is needed; expired, redeemed, or unsupported
+// credits never reach the widget.
+func ParseCodexResetCredits(text string) (int, bool) {
+	root, ok := parse(text)
+	if !ok {
+		return 0, false
+	}
+	count := numOf(root, "available_count")
+	if count == nil || *count < 0 || math.Trunc(*count) != *count {
+		return 0, false
+	}
+	return int(*count), true
 }
 
 // CodexPrimaryReset is the primary window's reset as unix seconds, sharing
@@ -594,262 +769,6 @@ func CodexPrimaryReset(line string, now time.Time) (int64, bool) {
 	return reset.Unix(), true
 }
 
-// MARK: Cursor
-
-// base64 is base64url, padded as the C# pads it, then Convert.FromBase64String's rules.
-func base64(s string) ([]byte, bool) {
-	val := func(c byte) (uint32, bool) {
-		switch {
-		case c >= 'A' && c <= 'Z':
-			return uint32(c - 'A'), true
-		case c >= 'a' && c <= 'z':
-			return uint32(c-'a') + 26, true
-		case c >= '0' && c <= '9':
-			return uint32(c-'0') + 52, true
-		case c == '+':
-			return 62, true
-		case c == '/':
-			return 63, true
-		}
-		return 0, false
-	}
-	var b []byte
-	for i := 0; i < len(s); i++ {
-		if c := s[i]; c != ' ' && c != '\t' && c != '\r' && c != '\n' {
-			b = append(b, c)
-		}
-	}
-	if len(b)%4 != 0 {
-		return nil, false
-	}
-	pad := 0
-	for pad < len(b) && b[len(b)-1-pad] == '=' {
-		pad++
-	}
-	if pad > 2 {
-		return nil, false
-	}
-	var out []byte
-	var acc uint32
-	bits := 0
-	for _, c := range b[:len(b)-pad] {
-		v, ok := val(c)
-		if !ok {
-			return nil, false
-		}
-		acc = acc<<6 | v
-		bits += 6
-		if bits >= 8 {
-			bits -= 8
-			out = append(out, byte(acc>>bits))
-			acc &= 1<<bits - 1
-		}
-	}
-	// The leftover bits of a padded group must be zero, or .NET refuses it.
-	if acc != 0 {
-		return nil, false
-	}
-	return out, true
-}
-
-// CursorCookie: Cursor's web session cookie is "user id::token"; the user id is the last
-// part of the token's subject. False when the token is malformed or about to expire.
-func CursorCookie(token string, utcNow time.Time) (string, bool) {
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
-		return "", false
-	}
-	body := strings.NewReplacer("-", "+", "_", "/").Replace(parts[1])
-	body += strings.Repeat("=", (4-len(body)%4)%4)
-	bytes, ok := base64(body)
-	if !ok || !utf8.Valid(bytes) {
-		return "", false
-	}
-	root, ok := parse(core.TextOf(bytes))
-	if !ok {
-		return "", false
-	}
-	if e := numOf(root, "exp"); e != nil {
-		t, ok := fromUnixSecs(*e)
-		if !ok || !t.After(utcNow.Add(60*time.Second)) {
-			return "", false
-		}
-	}
-	sub := strOf(root, "sub")
-	if sub == nil {
-		return "", false
-	}
-	id := ""
-	for _, p := range strings.Split(*sub, "|") {
-		if p != "" {
-			id = p
-		}
-	}
-	if id == "" {
-		return "", false
-	}
-	for _, c := range id {
-		if !(c < 0x80 && (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-')) {
-			return "", false
-		}
-	}
-	return "WorkosCursorSessionToken=" + id + "%3A%3A" + token, true
-}
-
-// ParseCursorSummary reads usage-summary: the plan's percentages are already in percent.
-// Older and team accounts report cents used against a limit instead.
-func ParseCursorSummary(text string) Reading {
-	root, ok := parse(text)
-	if !ok {
-		return Fail("Cursor’s answer couldn’t be read.")
-	}
-	get := func(path ...string) (core.JSON, bool) {
-		cur := root
-		for _, p := range path {
-			if cur.Kind() != core.ObjKind {
-				return core.JNull, false
-			}
-			var ok bool
-			if cur, ok = cur.Get(p); !ok {
-				return core.JNull, false
-			}
-		}
-		return cur, true
-	}
-	d := func(path ...string) *float64 {
-		v, ok := get(path...)
-		if !ok || v.Kind() != core.NumKind {
-			return nil
-		}
-		f, err := v.F64()
-		if err != nil {
-			return nil
-		}
-		return &f
-	}
-	ratio := func(a, b string) *float64 {
-		u, l := d(a, b, "used"), d(a, b, "limit")
-		if u != nil && l != nil && *l > 0 {
-			r := *u / *l * 100
-			return &r
-		}
-		return nil
-	}
-
-	auto := d("individualUsage", "plan", "autoPercentUsed")
-	api := d("individualUsage", "plan", "apiPercentUsed")
-	var used *float64
-	for _, c := range []func() *float64{
-		func() *float64 { return d("individualUsage", "plan", "totalPercentUsed") },
-		func() *float64 {
-			switch {
-			case auto != nil && api != nil:
-				m := (*auto + *api) / 2
-				return &m
-			case auto != nil:
-				return auto
-			}
-			return api
-		},
-		func() *float64 { return ratio("individualUsage", "plan") },
-		func() *float64 { return ratio("individualUsage", "overall") },
-		func() *float64 { return ratio("teamUsage", "pooled") },
-	} {
-		if used = c(); used != nil {
-			break
-		}
-	}
-	if used == nil {
-		return Fail("Cursor didn’t report plan usage.")
-	}
-
-	detail := ""
-	if m := strOf(root, "membershipType"); m != nil && *m != "" {
-		detail = capital(*m) + " · "
-	}
-	detail += Custom(*used, 0) + "% of plan"
-	if e := strOf(root, "billingCycleEnd"); e != nil {
-		if t, ok := ParseTime(*e); ok {
-			detail += " · resets " + FormatLocal(t, "d MMM")
-		}
-	}
-	r := newReading(min(max(*used, 0), 100), detail)
-	if m := strOf(root, "membershipType"); m != nil {
-		r.Plan = capital(*m)
-	}
-	r.Summary = "Plan usage"
-	var reset *time.Time
-	if e := strOf(root, "billingCycleEnd"); e != nil {
-		if t, ok := ParseTime(*e); ok {
-			r.ResetLabel = FormatLocal(t, "d MMM")
-			reset = &t
-		}
-	}
-	// Cursor's own dashboard names the two model buckets Cursor Models and Other
-	// Models; totalPercentUsed is their rounded blend, and the cents rows repeat
-	// what those percentages already say. Accounts that report only cents (older
-	// and team plans) keep the rows below.
-	if auto != nil || api != nil {
-		for _, metric := range []struct{ key, label string }{{"autoPercentUsed", "Cursor Models"}, {"apiPercentUsed", "Other Models"}} {
-			if value := d("individualUsage", "plan", metric.key); value != nil {
-				r.Details = append(r.Details, percentDetail(metric.label, *value, reset))
-			}
-		}
-		return r
-	}
-	for _, allowance := range []struct{ owner, key, label string }{{"individualUsage", "plan", "Plan"}, {"individualUsage", "overall", "Overall"}, {"teamUsage", "pooled", "Team pooled"}, {"individualUsage", "onDemand", "On-demand"}} {
-		u, limit := d(allowance.owner, allowance.key, "used"), d(allowance.owner, allowance.key, "limit")
-		var parts []string
-		if allowance.key == "onDemand" {
-			if enabled, ok := get(allowance.owner, allowance.key, "enabled"); ok {
-				if on, err := enabled.Bool(); err == nil {
-					state := "Off"
-					if on {
-						state = "On"
-					}
-					parts = append(parts, state)
-				}
-			}
-		}
-		value := ""
-		if u != nil && limit != nil {
-			value = Custom(*u, 2) + " of " + Custom(*limit, 2) + " used"
-		} else if u != nil {
-			value = Custom(*u, 2) + " used"
-		} else if limit != nil {
-			value = Custom(*limit, 2) + " limit"
-		}
-		if value != "" {
-			parts = append(parts, value)
-		}
-		if remaining := d(allowance.owner, allowance.key, "remaining"); remaining != nil {
-			parts = append(parts, Custom(*remaining, 2)+" remaining")
-		}
-		if len(parts) == 0 {
-			continue
-		}
-		row := Detail{Label: allowance.label, Value: strings.Join(parts, " · ")}
-		if reset != nil {
-			row.ResetAt = *reset
-		}
-		r.Details = append(r.Details, row)
-	}
-	var breakdown []string
-	for _, field := range []struct{ key, label string }{{"included", "Included"}, {"bonus", "Bonus"}, {"total", "Total"}} {
-		if value := d("individualUsage", "plan", "breakdown", field.key); value != nil {
-			breakdown = append(breakdown, field.label+" "+Custom(*value, 2))
-		}
-	}
-	if len(breakdown) > 0 {
-		row := Detail{Label: "Plan breakdown", Value: strings.Join(breakdown, " · ")}
-		if reset != nil {
-			row.ResetAt = *reset
-		}
-		r.Details = append(r.Details, row)
-	}
-	return r
-}
-
 // CleanToken is trimmed of white space, then of quotes; false when nothing is left.
 func CleanToken(s string) (string, bool) {
 	s = strings.Trim(strings.TrimSpace(s), `"`)
@@ -893,10 +812,27 @@ func ClaudeSignIn(text string) SignIn {
 // percent and an ISO resets_at (null while the window hasn't begun). The notch shows
 // whichever is closer to the limit, as it does for Codex.
 func ParseClaudeUsage(text string, plan *string, now time.Time) Reading {
+	return parseClaudeUsage(text, plan, now, true)
+}
+
+func parseClaudeUsage(text string, plan *string, now time.Time, includeFable bool) Reading {
 	root, ok := parse(text)
 	if !ok {
 		return Fail("Anthropic’s answer couldn’t be read.")
 	}
+	return parseClaudeUsageFrom(root, plan, now, includeFable)
+}
+
+func parseClaudeUsageAndReset(text string, plan *string, now time.Time) (Reading, ResetCredits) {
+	unavailable := ResetCredits{Status: ResetCreditsUnavailable}
+	root, ok := parse(text)
+	if !ok {
+		return Fail("Anthropic’s answer couldn’t be read."), unavailable
+	}
+	return parseClaudeUsageFrom(root, plan, now, true), parseClaudeResetCreditsFrom(root, now)
+}
+
+func parseClaudeUsageFrom(root core.JSON, plan *string, now time.Time, includeFable bool) Reading {
 	type window struct {
 		used  float64
 		label string
@@ -964,7 +900,243 @@ func ParseClaudeUsage(text string, plan *string, now time.Time) Reading {
 		r.Windows = append(r.Windows, Window{Label: w.label, Used: w.used})
 		r.Details = append(r.Details, percentDetail(w.label, w.used, w.reset))
 	}
+	if includeFable {
+		if detail, ok := claudeFableUsageFromLimits(root, now); ok {
+			r.Details = append(r.Details, detail)
+		}
+	}
 	return r
+}
+
+func claudeFableUsageFromLimits(root core.JSON, now time.Time) (Detail, bool) {
+	limits, found := root.Get("limits")
+	if !found {
+		return Detail{}, false
+	}
+	items, err := limits.Items()
+	if err != nil {
+		return Detail{}, false
+	}
+	var detail Detail
+	matches := 0
+	for _, limit := range items {
+		if kind := strOf(limit, "kind"); kind == nil || *kind != "weekly_scoped" {
+			continue
+		}
+		if group := strOf(limit, "group"); group != nil && *group != "weekly" {
+			continue
+		}
+		scope, ok := objOf(limit, "scope")
+		if !ok {
+			continue
+		}
+		model, ok := objOf(scope, "model")
+		if !ok {
+			continue
+		}
+		name := strOf(model, "display_name")
+		if name == nil || *name != "Fable" {
+			continue
+		}
+		percent := numOf(limit, "percent")
+		if percent == nil || math.IsNaN(*percent) || math.IsInf(*percent, 0) || *percent < 0 || *percent > 100 {
+			return Detail{}, false
+		}
+		var reset time.Time
+		if value, found := limit.Get("resets_at"); found && !value.IsNull() {
+			resetText, ok := value.AsStr()
+			if !ok {
+				return Detail{}, false
+			}
+			reset, ok = ParseTime(resetText)
+			if !ok || !reset.After(now) {
+				return Detail{}, false
+			}
+		}
+		matches++
+		if matches > 1 {
+			return Detail{}, false
+		}
+		detail = Detail{Label: "Weekly · Fable", Value: Custom(*percent, 0) + "% used", ResetAt: reset}
+	}
+	return detail, matches == 1
+}
+
+// ParseClaudeResetGrants preserves the legacy total for callers that need only a count.
+func ParseClaudeResetGrants(text string, now time.Time) (int, bool) {
+	credits := ParseClaudeResetCredits(text, now)
+	if credits.Status != ResetCreditsAvailable {
+		return 0, false
+	}
+	total := 0
+	for _, grant := range credits.Grants {
+		if grant.Count > int(^uint(0)>>1)-total {
+			return 0, false
+		}
+		total += grant.Count
+	}
+	return total, true
+}
+
+// ParseClaudeResetCredits keeps each eligible grant separate so expiry stays truthful.
+func ParseClaudeResetCredits(text string, now time.Time) ResetCredits {
+	root, ok := parse(text)
+	if !ok {
+		return ResetCredits{Status: ResetCreditsUnavailable}
+	}
+	return parseClaudeResetCreditsFrom(root, now)
+}
+
+func parseClaudeResetCreditsFrom(root core.JSON, now time.Time) ResetCredits {
+	unavailable := ResetCredits{Status: ResetCreditsUnavailable}
+	cedar, ok := objOf(root, "cedar_ember")
+	if !ok {
+		return unavailable
+	}
+	eligibleValue, found := cedar.Get("eligible")
+	if !found {
+		return unavailable
+	}
+	eligible, err := eligibleValue.Bool()
+	if err != nil {
+		return unavailable
+	}
+	if !eligible {
+		return ResetCredits{Status: ResetCreditsUnsupported}
+	}
+	credits := ResetCredits{Status: ResetCreditsAvailable, Grants: []ResetCreditGrant{}}
+	grants, found := cedar.Get("grants")
+	if !found {
+		return unavailable
+	}
+	items, err := grants.Items()
+	if err != nil {
+		return unavailable
+	}
+	total := 0
+	maxInt := int(^uint(0) >> 1)
+	for _, grant := range items {
+		left := numOf(grant, "resets_left")
+		if left == nil || math.IsNaN(*left) || math.IsInf(*left, 0) ||
+			*left < 0 || math.Trunc(*left) != *left ||
+			*left >= math.Ldexp(1, strconv.IntSize-1) {
+			return unavailable
+		}
+		count := int(*left)
+		if count == 0 {
+			continue
+		}
+		if paused, found := grant.Get("paused"); found {
+			on, err := paused.Bool()
+			if err != nil {
+				return unavailable
+			}
+			if on {
+				continue
+			}
+		}
+		usable, found := grant.Get("usable_now")
+		if !found {
+			return unavailable
+		}
+		on, err := usable.Bool()
+		if err != nil {
+			return unavailable
+		}
+		if !on {
+			continue
+		}
+		var startsAt time.Time
+		if start, found := grant.Get("starts_at"); found && !start.IsNull() {
+			stamp, ok := start.AsStr()
+			if !ok {
+				return unavailable
+			}
+			startsAt, ok = ParseTime(stamp)
+			if !ok {
+				return unavailable
+			}
+		}
+		var expiresAt time.Time
+		if end, found := grant.Get("ends_at"); found && !end.IsNull() {
+			stamp, ok := end.AsStr()
+			if !ok {
+				return unavailable
+			}
+			expiresAt, ok = ParseTime(stamp)
+			if !ok {
+				return unavailable
+			}
+		}
+		if !startsAt.IsZero() && !expiresAt.IsZero() && !startsAt.Before(expiresAt) {
+			return unavailable
+		}
+		if (!startsAt.IsZero() && startsAt.After(now)) || (!expiresAt.IsZero() && !expiresAt.After(now)) {
+			continue
+		}
+		if count > maxInt-total {
+			return unavailable
+		}
+		total += count
+		credits.Grants = append(credits.Grants, ResetCreditGrant{
+			Kind:      claudeResetCreditKind(grant),
+			Count:     count,
+			ExpiresAt: expiresAt.UTC(),
+		})
+	}
+	return credits
+}
+
+func claudeResetCreditKind(grant core.JSON) ResetCreditKind {
+	if value, found := grant.Get("gives_back_weekly"); found {
+		givesBack, err := value.Bool()
+		if err != nil || givesBack {
+			return ResetCreditUnknown
+		}
+	}
+	if kind := strOf(grant, "type"); kind != nil {
+		switch *kind {
+		case "session":
+			return ResetCreditSession
+		case "weekly":
+			return ResetCreditWeekly
+		case "full":
+			return ResetCreditFull
+		}
+	}
+	clears, found := grant.Get("clears")
+	if !found {
+		return ResetCreditUnknown
+	}
+	items, err := clears.Items()
+	if err != nil || len(items) == 0 {
+		return ResetCreditUnknown
+	}
+	fiveHour, sevenDay := false, false
+	for _, item := range items {
+		value, ok := item.AsStr()
+		if !ok {
+			return ResetCreditUnknown
+		}
+		switch value {
+		case "five_hour":
+			fiveHour = true
+		case "seven_day":
+			sevenDay = true
+		default:
+			return ResetCreditUnknown
+		}
+	}
+	switch {
+	case fiveHour && sevenDay:
+		return ResetCreditFull
+	case fiveHour:
+		return ResetCreditSession
+	case sevenDay:
+		return ResetCreditWeekly
+	default:
+		return ResetCreditUnknown
+	}
 }
 
 // ClaudeFiveHourReset is the five_hour window's resets_at as unix seconds, for

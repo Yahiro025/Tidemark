@@ -46,6 +46,16 @@ globalThis.__bloomMediaConnection = startConnector(config, {
 			await api[method]();
 		} else if (request.op === "seek") {
 			const snapshot = current();
+			// A lyric seek names the occurrence its lyrics came from; the key may
+			// only veto, never choose a track. Read current() here again because
+			// Spotify can move on after the backend validated its own snapshot. A
+			// same-entry restart can still accept an in-flight seek that lands
+			// after the restart; that is expected, with no backward-timeline guess.
+			if (
+				request.lyrics_track_key !== undefined &&
+				snapshot?.current_id !== request.lyrics_track_key
+			)
+				return { status: "stale" };
 			if (
 				!snapshot?.seek_enabled ||
 				!Number.isSafeInteger(request.position_ms) ||

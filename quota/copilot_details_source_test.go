@@ -16,6 +16,7 @@ func TestCopilotDetailsMatchReportedSchema(t *testing.T) {
 		{Label: "completions", Value: "Unlimited", ResetAt: reset},
 		{Label: "premium", Value: "13% used · 26 used · 200 entitlement · 173.4 remaining", ResetAt: reset},
 		{Label: "premium overage", Value: "Off", ResetAt: reset},
+		{Label: "Premium credits remaining", Value: "173.4"},
 	}
 	if !r.OK() || math.Abs(*r.Used-13.3) > 0.00001 || r.Plan != "Individual" || !reflect.DeepEqual(r.Details, want) {
 		t.Fatalf("Copilot=%#v, want details %#v", r, want)
@@ -54,6 +55,7 @@ func TestCopilotSourceCountsAndOverageRemainIndependent(t *testing.T) {
 		{Label: "premium overage", Value: "On · 2.5 used · 10 entitlement"},
 		{Label: "chat", Value: "0 remaining"},
 		{Label: "completions", Value: "Unlimited"},
+		{Label: "Premium credits remaining", Value: "12.345"},
 	}
 	if !r.OK() || *r.Used != 20 || !reflect.DeepEqual(r.Details, want) {
 		t.Fatalf("Copilot=%#v, want %#v", r, want)
@@ -94,5 +96,17 @@ func TestCopilotEachCategoryKeepsItsResetAndOverage(t *testing.T) {
 	}
 	if !r.OK() || *r.Used != 60 || !reflect.DeepEqual(r.Details, want) {
 		t.Fatalf("Copilot=%#v, want %#v", r, want)
+	}
+}
+
+func TestCopilotCreditsRemainingKeepsZeroAndRequiresCreditUsage(t *testing.T) {
+	r := ParseCopilot(`{"quota_snapshots":{"premium_interactions":{"percent_remaining":100,"credits_used":0,"quota_remaining":0},"chat":{"percent_remaining":100,"quota_remaining":4}}}`, time.Now())
+	want := []Detail{
+		{Label: "premium", Value: "0% used · 0 used · 0 remaining"},
+		{Label: "chat", Value: "0% used · 4 remaining"},
+		{Label: "Premium credits remaining", Value: "0"},
+	}
+	if !r.OK() || !reflect.DeepEqual(r.Details, want) {
+		t.Fatalf("Copilot details = %#v, want %#v", r.Details, want)
 	}
 }

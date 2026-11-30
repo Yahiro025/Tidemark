@@ -1,10 +1,24 @@
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { AnimatePresence, animate, motion, useMotionValue, useMotionValueEvent, useReducedMotion, useTransform } from "framer-motion";
 import { invoke } from "@tauri-apps/api/core";
-import { ChevronDown, ChevronRight, Clock, Maximize2, Minimize2, Pin, RefreshCw, X } from "lucide-react";
-import { band, type QuotaAgent } from "./protocol";
+import { ChevronDown, ChevronRight, Clock, EyeOff, Layers, Maximize2, Minimize2, Pin, RefreshCw, Wrench, X } from "lucide-react";
+import { QuotaWatchSection } from "../additions/quota/QuotaWatchSection";
+import type { QuotaWatchEntry } from "../additions/additionsTypes";
+import "../additions/Additions.css";
+import { band, type QuotaAgent, type QuotaResetCreditGrant } from "./protocol";
 import { AgentMark, agentName } from "./marks";
-import { agentRings, anyBusy, basis, defaultSelection, detailRows } from "./quotaView";
+import {
+	agentRings,
+	anyBusy,
+	arcMetricRow,
+	basis,
+	defaultSelection,
+	detailRows,
+	groupDetailRows,
+	type QuotaArcSide,
+	type QuotaArcWindow,
+	type QuotaMetricRow
+} from "./quotaView";
 import { useSlidingPad } from "./useSlidingPad";
 import Counter from "../components/reactbits/Counter";
 import ShinyText from "../components/reactbits/ShinyText";
@@ -37,6 +51,21 @@ export interface QuotaPanelProps {
 	onModeChange?: (mode: "quotas" | "music" | "timer") => void;
 	/** Whether active media is available for the Music tab. */
 	musicAvailable?: boolean;
+	quotaWatchEnabled?: boolean;
+	quotaWatches?: Record<string, QuotaWatchEntry>;
+	onArmQuotaWatch?: (id: string) => void;
+	onDisarmQuotaWatch?: (id: string) => void;
+	privacyActive?: boolean;
+	presentationEnabled?: boolean;
+	onTogglePrivacy?: () => void;
+	toolsAvailable?: boolean;
+	toolsOpen?: boolean;
+	onToggleTools?: () => void;
+	toolsBody?: ReactNode;
+	/** False suppresses the `set_quota_panel_height` reports: a popup the
+	 *  host anchors itself (the taskbar strip's panel) must not resize the
+	 *  notch window. Default true keeps the standalone notch behavior. */
+	reportHeight?: boolean;
 }
 
 // Same ring paint as the standalone widget: green below 70, amber from 70,
@@ -79,24 +108,55 @@ const groupLabels = (a: QuotaAgent): string[] => {
 const groupLabelName = (label: string): string =>
 	label === "week" ? "Week" : label === "day" ? "Day" : label;
 
-// Two concentric rings: the outer track is always the longer window and
-// the inner the shorter one, matching the standalone widget's ring pair.
-// Both tracks render even when a ring has no arc so the pair's signature
-// never collapses to a single circle.
-const RING_ARC = (used: number, r: number) => {
-	const pct = Math.min(Math.max(Math.round(used), 0), 100);
-	const c = 2 * Math.PI * r;
-	return { c, fill: (pct / 100) * c, color: BAND_COLOR[band(pct)], band: band(pct) };
+// Two asymmetric arcs on one circle: the short window owns the narrow upper
+// arc and the long window the wide lower arc, matching the notch's ring mark.
+// Gaps sit above the horizontal on each side, so the pair never reads as one
+// continuous ring. pathLength=100 makes each dash array a plain percentage.
+// The gap is a full pathLength, not the remainder: a cycle that sums to 100
+// restarts exactly at the endpoint, and Chromium paints that round cap as a
+// second dot at the end of the fill.
+const RING_CENTER = 14;
+const RING_RADIUS = 12;
+
+const ringPoint = (degrees: number, radius = RING_RADIUS) => {
+	const radians = (degrees * Math.PI) / 180;
+	return {
+		x: RING_CENTER + radius * Math.cos(radians),
+		y: RING_CENTER + radius * Math.sin(radians)
+	};
 };
 
+const ringArc = (start: number, sweep: number, radius = RING_RADIUS) => {
+	const from = ringPoint(start, radius);
+	const to = ringPoint(start + sweep, radius);
+	const large = sweep > 180 ? 1 : 0;
+	return `M ${from.x.toFixed(2)} ${from.y.toFixed(2)} A ${radius} ${radius} 0 ${large} 1 ${to.x.toFixed(2)} ${to.y.toFixed(2)}`;
+};
+
+const RING_UPPER = ringArc(-141, 94);
+const RING_LOWER = ringArc(-27, 220);
+// Invisible hit strokes sit just off the painted circle and stop short of
+// each other. Each one spans its whole track, so a 0% fill keeps the same
+// target, and the shortened ends keep the two zones from overlapping.
+const RING_UPPER_HIT = ringArc(-140, 90, 13);
+const RING_LOWER_HIT = ringArc(-23, 213, 11);
+
+export interface QuotaRingArcHover {
+	onEnter: (arc: QuotaArcSide, target: SVGPathElement) => void;
+	active?: QuotaArcSide;
+	testIdPrefix: string;
+}
+
 function Ring({
-	inner,
-	outer,
-	stale
+	short,
+	long,
+	stale,
+	arcHover
 }: {
-	inner: number | undefined;
-	outer: number | undefined;
+	short: number | undefined;
+	long: number | undefined;
 	stale?: boolean;
+	arcHover?: QuotaRingArcHover;
 }) {
 	const dim = stale ? 0.55 : undefined;
 	const [animated, setAnimated] = useState(false);
@@ -107,49 +167,66 @@ function Ring({
 		return () => cancelAnimationFrame(raf);
 	}, []);
 	const animClass = animated ? " qs-ring-animated" : "";
-	const outerArc = outer === undefined ? undefined : RING_ARC(outer, 12.25);
-	const innerArc = inner === undefined ? undefined : RING_ARC(inner, 9.5);
+	const fill = (used: number | undefined, d: string, side: string) => {
+		if (used === undefined) return null;
+		const usedPct = Math.min(Math.max(Math.round(used), 0), 100);
+		// Arc length is remaining headroom; the band still grades consumption.
+		const leftPct = 100 - usedPct;
+		if (leftPct === 0) return null;
+		return (
+			<path
+				d={d}
+				pathLength={100}
+				className={`qs-ring-fill qs-ring-${side}${animClass}`}
+				data-band={band(usedPct)}
+				stroke={BAND_COLOR[band(usedPct)]}
+				strokeDasharray={`${leftPct} 100`}
+				opacity={dim}
+			/>
+		);
+	};
 	return (
-		<svg viewBox="0 0 28 28" className="qs-ring-svg" aria-hidden="true">
-			<circle cx="14" cy="14" r={12.25} className="qs-ring-track" />
-			<circle cx="14" cy="14" r={9.5} className="qs-ring-track" />
-			{outerArc && (
-				<circle
-					cx="14"
-					cy="14"
-					r={12.25}
-					className={`qs-ring-fill qs-ring-outer${animClass}`}
-					data-band={outerArc.band}
-					stroke={outerArc.color}
-					strokeDasharray={`${outerArc.fill} ${outerArc.c}`}
-					opacity={dim}
-					transform="rotate(-90 14 14)"
-				/>
-			)}
-			{innerArc && (
-				<circle
-					cx="14"
-					cy="14"
-					r={9.5}
-					className={`qs-ring-fill qs-ring-inner${animClass}`}
-					data-band={innerArc.band}
-					stroke={innerArc.color}
-					strokeDasharray={`${innerArc.fill} ${innerArc.c}`}
-					opacity={dim}
-					transform="rotate(-90 14 14)"
-				/>
+		<svg
+			viewBox="0 0 28 28"
+			className="qs-ring-svg"
+			aria-hidden="true"
+			data-hot={arcHover?.active}
+		>
+			<path d={RING_UPPER} pathLength={100} className="qs-ring-track" data-arc="upper" />
+			<path d={RING_LOWER} pathLength={100} className="qs-ring-track" data-arc="lower" />
+			{fill(short, RING_UPPER, "upper")}
+			{fill(long, RING_LOWER, "lower")}
+			{arcHover && (
+				<>
+					<path
+						d={RING_UPPER_HIT}
+						className="qs-ring-hit"
+						data-arc="upper"
+						data-testid={`${arcHover.testIdPrefix}-upper`}
+						onPointerEnter={(event) => arcHover.onEnter("upper", event.currentTarget)}
+					/>
+					<path
+						d={RING_LOWER_HIT}
+						className="qs-ring-hit"
+						data-arc="lower"
+						data-testid={`${arcHover.testIdPrefix}-lower`}
+						onPointerEnter={(event) => arcHover.onEnter("lower", event.currentTarget)}
+					/>
+				</>
 			)}
 		</svg>
 	);
 }
 
-// The ring pair with the agent's brand mark centred inside: the same tile
-// the quota space draws per agent, reused by the collapsed hover badge.
-export function QuotaRingMark({ a }: { a: QuotaAgent }) {
+// The arc pair with the agent's brand mark centred inside: the same tile
+// the quota space draws per agent, reused by the collapsed hover badge. The
+// taskbar passes `arcHover` so each arc gets a pointer target; every other
+// surface keeps the decorative, pointer-neutral ring.
+export function QuotaRingMark({ a, arcHover }: { a: QuotaAgent; arcHover?: QuotaRingArcHover }) {
 	const { inner, outer } = agentRings(a);
 	return (
 		<span className="qs-ring">
-			<Ring inner={inner} outer={outer} stale={a.state === "stale"} />
+			<Ring short={inner} long={outer} stale={a.state === "stale"} arcHover={arcHover} />
 			<span className="qs-mark">
 				<AgentMark id={a.id} />
 			</span>
@@ -190,20 +267,531 @@ export function QuotaChip({ a, children }: { a: QuotaAgent; children: ReactNode 
 }
 
 const switchEase = [0.16, 1, 0.3, 1] as const;
+const hoverNumber = new Intl.NumberFormat();
+const creditNumber = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2, useGrouping: false });
+const hoverExpiry = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 
-export function QuotaHoverCard({ a, place }: { a: QuotaAgent; place?: string }) {
+const resetDuration = (label: string): number | undefined => {
+	if (/\b(?:session|5h)\b/i.test(label)) return 5 * 60 * 60 * 1000;
+	if (/\b(?:week|weekly|7d)\b/i.test(label)) return 7 * 24 * 60 * 60 * 1000;
+	// The subscription period is treated as 30 days: the reader reports only
+	// the period end, so the pace marker needs an assumed window length.
+	if (/\b(?:month|monthly|30d)\b/i.test(label)) return 30 * 24 * 60 * 60 * 1000;
+	if (/\b(?:day|daily|24h)\b/i.test(label)) return 24 * 60 * 60 * 1000;
+	return undefined;
+};
+
+const resetInstant = (agent: QuotaAgent, row: QuotaMetricRow): string | undefined =>
+	agent.details?.find(
+		(detail) => detail.label === row.label || detail.label.endsWith(` / ${row.label}`)
+	)?.resetAt ?? (/^(?:session|5h)$/i.test(row.label) ? agent.reset5h : undefined);
+
+const isFableRow = (row: QuotaMetricRow): boolean =>
+	row.label === "Weekly · Fable" && typeof row.used === "number" && Number.isFinite(row.used);
+
+const isCreditBalance = (row: QuotaMetricRow): boolean =>
+	(/(?:^|\s)credits remaining$/i.test(row.label) || /^credits$/i.test(row.label)) &&
+	/^\d+(?:\.\d+)?$/.test(row.value);
+
+const formatCreditBalance = (value: string): string => {
+	const amount = Number(value);
+	return amount > 0 && amount < 0.01 ? `<${creditNumber.format(0.01)}` : creditNumber.format(amount);
+};
+
+const RESET_GRANT_NAMES: Partial<Record<QuotaResetCreditGrant["kind"], string>> = {
+	session: "Session",
+	weekly: "Weekly",
+	fable: "Fable",
+	full: "Full",
+	unknown: "Banked"
+};
+
+interface DisplayResetGrant extends QuotaResetCreditGrant {
+	index: number;
+	label: string;
+	expiry?: Date;
+	verifiedAt?: Date;
+}
+
+interface ResetCreditView {
+	grants: DisplayResetGrant[];
+	/** Present when the count is from a verified past observation. */
+	historicalAt?: Date;
+	/** Availability is unknown, so no count may be shown. */
+	unknown: boolean;
+}
+
+// A successful response older than this is history, even if it still says
+// `available`: the helper may have stopped before it could report a failure.
+const RESET_HISTORY_MS = 5 * 60_000;
+
+const resetCreditView = (agent: QuotaAgent, now: Date): ResetCreditView => {
+	const credits = agent.resetCredits;
+	if (!credits || (credits.status !== "available" && credits.status !== "stale")) {
+		return { grants: [], unknown: false };
+	}
+	let observedAt: Date | undefined;
+	if (credits.observedAt !== undefined) {
+		const parsed = typeof credits.observedAt === "string" ? new Date(credits.observedAt) : undefined;
+		// Malformed or future observations cannot prove a count now.
+		if (!parsed || Number.isNaN(parsed.getTime()) || parsed.getTime() > now.getTime()) {
+			return { grants: [], unknown: true };
+		}
+		observedAt = parsed;
+	}
+	if (credits.status === "stale" && observedAt === undefined) {
+		return { grants: [], unknown: true };
+	}
+	const eligible = (credits.grants ?? []).flatMap((grant, index) => {
+		const label = RESET_GRANT_NAMES[grant.kind];
+		const expiry = grant.expiresAt === undefined ? undefined : new Date(grant.expiresAt);
+		if (
+			!label ||
+			!Number.isSafeInteger(grant.count) ||
+			grant.count <= 0 ||
+			(grant.expiresAt !== undefined &&
+				(!expiry || Number.isNaN(expiry.getTime()) || expiry.getTime() <= now.getTime()))
+		) {
+			return [];
+		}
+		return [{ ...grant, index, label, expiry }];
+	});
+	const historicalAt =
+		credits.status === "stale" ||
+		(observedAt !== undefined && now.getTime() - observedAt.getTime() > RESET_HISTORY_MS)
+			? observedAt
+			: undefined;
+	if (historicalAt === undefined) {
+		// Providers that never reported an observation time keep the old rule.
+		return observedAt === undefined
+			? { grants: agent.state === "ok" ? eligible : [], unknown: false }
+			: { grants: eligible, unknown: false };
+	}
+	return {
+		grants: eligible.map((grant) => ({ ...grant, verifiedAt: historicalAt })),
+		historicalAt,
+		unknown: eligible.length === 0
+	};
+};
+
+const grantMatchesRow = (grant: DisplayResetGrant, row: QuotaMetricRow): boolean => {
+	if (grant.verifiedAt) return false;
+	if (typeof row.used !== "number") return false;
+	if (grant.kind === "fable") return isFableRow(row);
+	if (isFableRow(row)) return false;
+	if (grant.kind === "session") return /\b(?:session|5h)\b/i.test(row.label);
+	if (grant.kind === "weekly") return /\b(?:week|weekly|7d)\b/i.test(row.label);
+	return false;
+};
+
+// The reader names a window the way the CLI reports it ("session", "week",
+// "month"); the hover card and the arc card both speak in row labels, so one
+// mapper keeps the visible label and the card's accessible name in step.
+const windowLabel = (label: string): string =>
+	/^(?:session|5h)/i.test(label)
+		? "5-hour"
+		: /^(?:week|weekly|7d)$/i.test(label)
+			? "Weekly"
+			: /^(?:month|monthly|30d)$/i.test(label)
+				? "Monthly"
+				: label;
+
+function HoverRow({
+	row,
+	agent,
+	now,
+	grant,
+	grantDetailsId,
+	expandedGrant,
+	onToggleGrant,
+	startAtActual = false,
+	showPace = true
+}: {
+	row: QuotaMetricRow;
+	agent: QuotaAgent;
+	now: Date;
+	grant?: DisplayResetGrant;
+	grantDetailsId: string;
+	expandedGrant: number | null;
+	onToggleGrant: (index: number) => void;
+	/** Start the bar and number at the reading instead of animating up from
+	 * zero. The focused arc card is mounted for one known window, so a false
+	 * first frame would briefly show the wrong percentage. */
+	startAtActual?: boolean;
+	/** The focused arc card keeps only the window, its meter and its reset. */
+	showPace?: boolean;
+}) {
+	const used =
+		typeof row.used === "number" && Number.isFinite(row.used)
+			? Math.min(Math.max(row.used, 0), 100)
+			: undefined;
+	// The reader names the subscription window "month" like its other
+	// windows; the card's row names read as adjectives, so it shows Monthly.
+	const label = windowLabel(row.label);
+	const left = used === undefined ? undefined : 100 - used;
+	const reduce = useReducedMotion();
+	const progress = useMotionValue((reduce || startAtActual) && left !== undefined ? left : 0);
+	const [shownLeft, setShownLeft] = useState(() => Math.round(progress.get()));
+	const leftWidth = useTransform(progress, (value) => `${value}%`);
+	useMotionValueEvent(progress, "change", (value) => setShownLeft(Math.round(value)));
+	useEffect(() => {
+		if (left === undefined) return;
+		progress.stop();
+		if (reduce) {
+			progress.set(left);
+			setShownLeft(Math.round(left));
+			return;
+		}
+		if (progress.get() !== left) {
+			animate(progress, left, { duration: 0.18, ease: switchEase });
+		}
+		return () => progress.stop();
+	}, [left, progress, reduce]);
+
+	const reset = row.reset?.replace(/^resets\s+(?:in\s+)?/i, "");
+	const resetAt = resetInstant(agent, row);
+	const resetTime = resetAt ? new Date(resetAt).getTime() : NaN;
+	const duration = resetDuration(row.label);
+	const expected =
+		duration && Number.isFinite(resetTime) && resetTime > now.getTime() && resetTime - now.getTime() <= duration
+			? Math.round(Math.min(100, Math.max(0, ((resetTime - now.getTime()) / duration) * 100)))
+			: undefined;
+	const actual = left === undefined ? undefined : Math.round(left);
+	const usedPct = actual === undefined ? undefined : 100 - actual;
+	const paceDelta = expected === undefined || actual === undefined ? 0 : actual - expected;
+	const paceResult =
+		paceDelta === 0
+			? "On pace"
+			: `${paceDelta > 0 ? "+" : "−"}${Math.abs(paceDelta)} pts ${paceDelta > 0 ? "ahead" : "behind"}`;
+	const paceId = useId();
+	const grantOpen = grant !== undefined && expandedGrant === grant.index;
+	const grantCount = grant ? hoverNumber.format(grant.count) : undefined;
+	return (
+		<div
+			className={`qh-row${used === undefined ? " is-text" : ""}`}
+			data-band={used === undefined ? undefined : band(Math.round(used))}
+			role="group"
+			aria-label={usedPct === undefined ? undefined : `${label}: ${actual}% left, ${usedPct}% used`}
+		>
+			<span className="qh-label">{label}</span>
+			{used !== undefined && (
+				<div className="qh-meter-wrap">
+					<div className="qh-meter" aria-hidden="true">
+						<motion.span className="qh-meter-fill" style={{ width: leftWidth }} />
+					</div>
+					{showPace && expected !== undefined && actual !== undefined && (
+						<button
+							type="button"
+							className="qh-pace-marker"
+							style={{ "--qh-pace": expected } as CSSProperties}
+							aria-label={`${row.label} pace: expected ${expected}% left; actual ${actual}% left`}
+							aria-describedby={paceId}
+						>
+							<span id={paceId} className="qh-pace-tooltip" role="tooltip">
+								<span>Even pace: <strong>{expected}% left</strong></span>
+								<span>Actual: <strong>{actual}% left</strong></span>
+								<strong className="qh-pace-result" data-ahead={paceDelta > 0 || undefined}>{paceResult}</strong>
+							</span>
+						</button>
+					)}
+				</div>
+			)}
+			<span className={`qh-val${used === undefined ? " is-text" : ""}`}>
+				{used === undefined ? (
+					row.value
+				) : (
+					<>
+						<span>{shownLeft}%</span>
+						<small> left</small>
+					</>
+				)}
+			</span>
+			{used === undefined && reset && <span className="qh-reset">{reset}</span>}
+			{used !== undefined && (reset || grant) && (
+				<div className="qh-meter-chips">
+					{reset && (
+						<span className="qh-reset-chip">
+							<span>{reset}</span>
+							{row.resetClock && (
+								<span className="qh-reset-tooltip" role="tooltip">
+									<span>Resets</span>
+									<strong>{row.resetClock}</strong>
+								</span>
+							)}
+						</span>
+					)}
+					{grant && grantCount && (
+						<button
+							type="button"
+							className="qh-grant-chip"
+							aria-label={`${grant.label} reset ${grantCount}${
+								grant.verifiedAt
+									? `, last verified ${hoverExpiry.format(grant.verifiedAt)}; current availability unknown`
+									: ""
+							}`}
+							aria-expanded={grantOpen}
+							aria-controls={grantDetailsId}
+							onClick={(event) => {
+								event.stopPropagation();
+								onToggleGrant(grant.index);
+							}}
+						>
+							<Layers size={12} aria-hidden="true" />
+							<span>{grantCount}</span>
+							<span className="qh-grant-tooltip" role="tooltip">
+								{grantCount} {grant.label.toLowerCase()} reset{grant.count === 1 ? "" : "s"}.{" "}
+								{grant.expiry ? `Expires ${hoverExpiry.format(grant.expiry)}` : "Expiry not reported"}
+								{grant.verifiedAt
+									? `. Last verified ${hoverExpiry.format(grant.verifiedAt)}; current availability unknown`
+									: ""}
+							</span>
+						</button>
+					)}
+				</div>
+			)}
+			{grant && (
+				<div id={grantDetailsId} className="qh-grant-detail" hidden={!grantOpen}>
+					{grant.expiry ? `Expires ${hoverExpiry.format(grant.expiry)}` : "Expiry not reported"}
+					{grant.verifiedAt
+						? `. Last verified ${hoverExpiry.format(grant.verifiedAt)}; current availability unknown`
+						: ""}
+				</div>
+			)}
+		</div>
+	);
+}
+
+const noGrantToggle = () => {};
+
+// The taskbar's per-arc card: one known window, the same row the full hover
+// card draws, and nothing else. It starts at the actual reading so the first
+// frame never claims 0% left, and a pooled arc with an ambiguous reset simply
+// drops that chip instead of showing another group's time.
+export function QuotaArcCard({ a, arc }: { a: QuotaAgent; arc: QuotaArcWindow }) {
 	const [now, setNow] = useState(() => new Date());
+	const cardRef = useRef<HTMLDivElement>(null);
+	const grantId = useId();
+	useEffect(() => {
+		const timer = window.setInterval(() => setNow(new Date()), 1000);
+		return () => window.clearInterval(timer);
+	}, []);
+	useLayoutEffect(() => {
+		const card = cardRef.current;
+		const tooltip = card?.closest<HTMLElement>(".status-tooltip");
+		if (!card || !tooltip) return;
+		const clamp = () => {
+			tooltip.style.marginLeft = "0px";
+			tooltip.style.marginTop = "0px";
+			const rect = tooltip.getBoundingClientRect();
+			const scale = tooltip.offsetWidth ? rect.width / tooltip.offsetWidth : 1;
+			const shiftX = Math.max(0, -rect.left) - Math.max(0, rect.right - window.innerWidth);
+			const shiftY = Math.max(0, -rect.top) - Math.max(0, rect.bottom - window.innerHeight);
+			tooltip.style.marginLeft = `${shiftX / (scale || 1)}px`;
+			tooltip.style.marginTop = `${shiftY / (scale || 1)}px`;
+			// The reset tip hangs below its chip; keep it inside the card, where
+			// the taskbar's native region can still paint it.
+			const cardRect = card.getBoundingClientRect();
+			const pad = 4 * scale;
+			for (const tip of card.querySelectorAll<HTMLElement>(".qh-reset-tooltip")) {
+				tip.style.setProperty("--qh-tip-shift-x", "0px");
+				tip.style.setProperty("--qh-tip-shift-y", "0px");
+				const box = tip.getBoundingClientRect();
+				if (!box.width || !box.height) continue;
+				let dx = 0;
+				if (box.right > cardRect.right - pad) dx = cardRect.right - pad - box.right;
+				if (box.left + dx < cardRect.left + pad) dx = cardRect.left + pad - box.left;
+				const dy =
+					box.bottom > cardRect.bottom - pad
+						? Math.max(cardRect.top + pad - box.top, cardRect.bottom - pad - box.bottom)
+						: 0;
+				tip.style.setProperty("--qh-tip-shift-x", `${dx / (scale || 1)}px`);
+				tip.style.setProperty("--qh-tip-shift-y", `${dy / (scale || 1)}px`);
+			}
+		};
+		clamp();
+		window.addEventListener("resize", clamp);
+		return () => window.removeEventListener("resize", clamp);
+	}, [a.id, arc.label]);
+	const row = arcMetricRow(arc, now);
+	const staleNote = a.state === "stale" ? (a.lastGoodAt ? `Stale · last good ${timeText(a.lastGoodAt)}` : "Stale") : undefined;
+	return (
+		<div
+			ref={cardRef}
+			className="qh qh-arc"
+			data-testid="quota-arc-card"
+			data-window={arc.label}
+			role="group"
+			aria-label={`${agentName(a.id)} ${windowLabel(arc.label)} usage`}
+			onClick={(event) => event.stopPropagation()}
+		>
+			<div className="qh-layout">
+				<div className="qh-title">
+					<RefreshCw size={13} aria-hidden="true" />
+					<span>Usage</span>
+				</div>
+				<div className="qh-heading">
+					<span className="qh-mark" data-agent={a.id} aria-hidden="true">
+						<AgentMark id={a.id} />
+					</span>
+					<span className="qh-provider">{agentName(a.id)}</span>
+				</div>
+				<div className="qh-rows" data-stale={a.state === "stale" ? "" : undefined}>
+					<HoverRow
+						key={`${a.id}-${arc.label}`}
+						row={row}
+						agent={a}
+						now={now}
+						grantDetailsId={grantId}
+						expandedGrant={null}
+						onToggleGrant={noGrantToggle}
+						startAtActual
+						showPace={false}
+					/>
+				</div>
+				{(staleNote || (a.state === "stale" && a.err)) && (
+					<div className="qh-line qh-stale">
+						{staleNote}
+						{staleNote && a.err ? " — " : ""}
+						{a.state === "stale" ? a.err : undefined}
+					</div>
+				)}
+			</div>
+		</div>
+	);
+}
+
+export function QuotaHoverCard({
+	a,
+	privacyActive = false
+}: {
+	a: QuotaAgent;
+	privacyActive?: boolean;
+}) {
+	const [now, setNow] = useState(() => new Date());
+	const [expandedGrant, setExpandedGrant] = useState<number | null>(null);
+	const cardRef = useRef<HTMLDivElement>(null);
 	const reduce = useReducedMotion();
 	useEffect(() => {
 		const timer = window.setInterval(() => setNow(new Date()), 1000);
 		return () => window.clearInterval(timer);
 	}, []);
-	const rows = a.state === "ok" || a.state === "stale" ? detailRows(a, now, false) : [];
+	useEffect(() => {
+		setExpandedGrant(null);
+	}, [a.id]);
+	useEffect(() => {
+		if (expandedGrant === null) return;
+		const dismiss = (event: KeyboardEvent) => {
+			if (event.key !== "Escape") return;
+			event.preventDefault();
+			event.stopPropagation();
+			setExpandedGrant(null);
+		};
+		window.addEventListener("keydown", dismiss, true);
+		return () => window.removeEventListener("keydown", dismiss, true);
+	}, [expandedGrant]);
+	const known = a.state === "ok" || a.state === "stale";
+	const allRows = known ? detailRows(a, now, false) : [];
+	const resetUnavailable = a.resetCredits?.status === "unavailable";
+	const resetUnavailableReason = resetUnavailable ? a.resetCredits?.reason?.trim() : undefined;
+	const creditRows = allRows.filter(isCreditBalance);
+	const visibleRows = allRows.filter(
+		(row) => !isCreditBalance(row) && (row.label !== "Weekly · Fable" || isFableRow(row))
+	);
+	const metrics = visibleRows.filter((row) => typeof row.used === "number");
+	const rows = metrics.length ? metrics : visibleRows.slice(0, 2);
+	const fableRow = rows.find(isFableRow);
+	const compactRows =
+		a.id === "claude" || a.id === "codex"
+			? fableRow && !rows.slice(0, 2).includes(fableRow)
+				? [...rows.slice(0, 2), fableRow]
+				: rows.slice(0, 2)
+			: rows;
+	const grouped = compactRows.length > 0 ? groupDetailRows(a, compactRows) : undefined;
+	const ledger = !grouped && compactRows.some((row) => row.label.length > 22);
+	const resetCredits = resetCreditView(a, now);
+	const grants = privacyActive ? [] : resetCredits.grants;
+	const assignedGrants = new Set<number>();
+	const rowGrants = new Map<number, DisplayResetGrant>();
+	if (!grouped) {
+		compactRows.forEach((row, rowIndex) => {
+			const grant = grants.find(
+				(candidate) => !assignedGrants.has(candidate.index) && grantMatchesRow(candidate, row)
+			);
+			if (grant) {
+				assignedGrants.add(grant.index);
+				rowGrants.set(rowIndex, grant);
+			}
+		});
+	}
+	const unassignedGrants = grants.filter((grant) => !assignedGrants.has(grant.index));
+	const groupedWidth = grouped
+		? Math.max(432, grouped.length * 300 + 64 + (grouped.length - 1) * 16)
+		: undefined;
+	useLayoutEffect(() => {
+		const card = cardRef.current;
+		const tooltip = card?.closest<HTMLElement>(".status-tooltip.quota-hover");
+		if (!card || !tooltip) return;
+		const clamp = () => {
+			tooltip.style.marginLeft = "0px";
+			const rect = tooltip.getBoundingClientRect();
+			const scale = tooltip.offsetWidth ? rect.width / tooltip.offsetWidth : 1;
+			const shift = Math.max(0, -rect.left) - Math.max(0, rect.right - window.innerWidth);
+			tooltip.style.marginLeft = `${shift / (scale || 1)}px`;
+			// Reset tooltips hang below their chip, so the last row's would
+			// cross the card edge and the notch window clips it there. Keep
+			// every tooltip inside the card box; a single-row card has no room,
+			// and the region's 28px pad covers that small overhang.
+			const cardRect = card.getBoundingClientRect();
+			const pad = 4 * scale;
+			for (const tip of card.querySelectorAll<HTMLElement>(".qh-reset-tooltip")) {
+				tip.style.setProperty("--qh-tip-shift-x", "0px");
+				tip.style.setProperty("--qh-tip-shift-y", "0px");
+				const box = tip.getBoundingClientRect();
+				if (!box.width || !box.height) continue;
+				let dx = 0;
+				if (box.right > cardRect.right - pad) dx = cardRect.right - pad - box.right;
+				if (box.left + dx < cardRect.left + pad) dx = cardRect.left + pad - box.left;
+				const dy =
+					box.bottom > cardRect.bottom - pad
+						? Math.max(cardRect.top + pad - box.top, cardRect.bottom - pad - box.bottom)
+						: 0;
+				tip.style.setProperty("--qh-tip-shift-x", `${dx / (scale || 1)}px`);
+				tip.style.setProperty("--qh-tip-shift-y", `${dy / (scale || 1)}px`);
+			}
+		};
+		clamp();
+		const observer = new ResizeObserver(clamp);
+		observer.observe(card);
+		for (const tip of card.querySelectorAll<HTMLElement>(".qh-reset-tooltip")) observer.observe(tip);
+		window.addEventListener("resize", clamp);
+		return () => {
+			observer.disconnect();
+			window.removeEventListener("resize", clamp);
+		};
+	}, [a.id, groupedWidth, privacyActive]);
 	const transition = reduce ? { duration: 0 } : { duration: 0.22, ease: switchEase };
+	const cardId = `quota-hover-card-${a.id}`;
+	const toggleGrant = (index: number) =>
+		setExpandedGrant((current) => (current === index ? null : index));
 	return (
-		<div className="qh" data-testid="quota-hover-card">
+		<div
+			ref={cardRef}
+			id={cardId}
+			className="qh"
+			data-provider={privacyActive ? "protected" : a.id}
+			data-testid="quota-hover-card"
+			role="group"
+			aria-label={privacyActive ? "Protected agent" : `${agentName(a.id)} usage limits`}
+			style={
+				groupedWidth
+					? ({ width: `min(${groupedWidth}px, calc(100vw - 24px))` } as CSSProperties)
+					: undefined
+			}
+			onClick={(event) => event.stopPropagation()}
+		>
 			<AnimatePresence mode="popLayout" initial={false}>
 				<motion.div
+					className="qh-layout"
 					key={a.id}
 					initial={reduce ? false : { opacity: 0, y: 6 }}
 					animate={{ opacity: 1, y: 0 }}
@@ -211,51 +799,148 @@ export function QuotaHoverCard({ a, place }: { a: QuotaAgent; place?: string }) 
 					transition={transition}
 				>
 					<div className="qh-title">
-						<span>
-							{agentName(a.id)}
-							{a.plan ? <span className="qh-plan"> · {a.plan}</span> : null}
-						</span>
-						{place ? <span className="qh-place">{place}</span> : null}
+						<RefreshCw size={13} aria-hidden="true" />
+						<span>Usage</span>
 					</div>
-					{a.state === "waiting" && <div className="qh-line">Checking…</div>}
-					{a.state === "failed" && (
-						<div className="qh-line qh-error">{a.err || a.detail || "Unavailable"}</div>
-					)}
-					{rows.length > 0 && (
-						<div className="qh-rows">
-							{rows.map((row, i) => (
-								<div key={i} className="qh-row">
-									<span className="qh-label">{row.label}</span>
-									<span className="qh-usage">
-										{typeof row.used === "number" && (
-											<span className="qh-bar" aria-hidden="true">
-												<span
-													className="qh-fill"
-													style={{
-														width: `${Math.min(Math.max(Math.round(row.used), 0), 100)}%`,
-														backgroundColor: BAND_COLOR[band(Math.round(row.used))]
-													}}
-												/>
-											</span>
-										)}
-										<span className="qh-val">{row.value}</span>
+					<div className="qh-heading">
+						<span className="qh-mark" data-agent={privacyActive ? undefined : a.id} aria-hidden="true">
+							{privacyActive ? <EyeOff size={24} /> : <AgentMark id={a.id} />}
+						</span>
+						<span className="qh-provider">
+							{privacyActive ? "Protected agent" : agentName(a.id)}
+						</span>
+					</div>
+					{!privacyActive && creditRows.length > 0 && (
+						<div className="qh-meta">
+							<span className="qh-credits">
+								{creditRows.map((row, index) => (
+									<span key={`${row.label}-${index}`}>
+										{index > 0 && " · "}
+										{/^credits$/i.test(row.label) ? "Credits remaining" : row.label}: {formatCreditBalance(row.value)}
 									</span>
-									{row.reset && (
-										<span className="qh-reset">
-											<span>{row.reset}</span>
-											{row.resetClock ? (
-												<span className="qh-reset-at">{row.resetClock}</span>
-											) : null}
-										</span>
-									)}
-								</div>
-							))}
+								))}
+							</span>
 						</div>
 					)}
-					{rows.length === 0 && (a.state === "ok" || a.state === "stale") && (
+					{privacyActive && <div className="qh-line">Usage hidden during presentation</div>}
+					{!privacyActive && a.state === "waiting" && <div className="qh-line">Checking…</div>}
+					{!privacyActive && a.state === "failed" && (
+						<div className="qh-line qh-error">{a.err || a.detail || "Unavailable"}</div>
+					)}
+					{compactRows.length > 0 && !privacyActive && (
+						<div
+							className={`qh-rows${grouped ? " is-grouped" : ledger ? " is-ledger" : ""}`}
+							data-stale={a.state === "stale" ? "" : undefined}
+						>
+							{grouped
+								? grouped.map((group) => (
+										<div
+											key={group.name}
+											className="qh-group"
+											role="group"
+											aria-label={group.name}
+										>
+											<div className="qh-group-name">{group.name}</div>
+											{group.rows.map((row, index) => (
+												<HoverRow
+													key={`${row.label}-${index}`}
+													row={row}
+													agent={a}
+													now={now}
+													grantDetailsId={`${cardId}-grant-${row.label}-${index}`}
+													expandedGrant={expandedGrant}
+													onToggleGrant={toggleGrant}
+												/>
+											))}
+										</div>
+									))
+								: compactRows.map((row, index) => {
+										const grant = rowGrants.get(index);
+										return (
+											<HoverRow
+												key={`${row.label}-${index}`}
+												row={row}
+												agent={a}
+												now={now}
+												grant={grant}
+												grantDetailsId={`${cardId}-grant-${grant?.index ?? index}`}
+												expandedGrant={expandedGrant}
+												onToggleGrant={toggleGrant}
+											/>
+										);
+									})}
+						</div>
+					)}
+					{!privacyActive && compactRows.length === 0 && (a.state === "ok" || a.state === "stale") && (
 						<div className="qh-line">{basis(a)}</div>
 					)}
-					{a.state === "stale" && a.err && <div className="qh-line qh-stale">{a.err}</div>}
+					{!privacyActive && known && resetUnavailable && (
+						<div className="qh-line">
+							Banked resets unavailable{resetUnavailableReason ? ` — ${resetUnavailableReason}` : ""}
+						</div>
+					)}
+					{!privacyActive && resetCredits.unknown && resetCredits.historicalAt === undefined && (
+						<div className="qh-line">Current availability unknown</div>
+					)}
+					{!privacyActive && resetCredits.historicalAt !== undefined && (
+						<div className="qh-line">
+							{`${a.observedAt !== undefined && Date.parse(a.observedAt) === resetCredits.historicalAt.getTime() ? "Usage and resets" : "Resets"} last verified ${hoverExpiry.format(resetCredits.historicalAt)} — current availability unknown`}
+							{a.resetCredits?.reason?.trim() ? ` — ${a.resetCredits.reason.trim()}` : ""}
+						</div>
+					)}
+					{unassignedGrants.length > 0 && (
+						<div
+							className="qh-grants"
+							role="group"
+							aria-label={
+								resetCredits.historicalAt === undefined
+									? "Available reset credits"
+									: "Last verified reset credits"
+							}
+						>
+							{unassignedGrants.map((grant) => {
+								const grantOpen = expandedGrant === grant.index;
+								const detailId = `${cardId}-grant-${grant.index}`;
+								const count = hoverNumber.format(grant.count);
+								return (
+									<div className="qh-grant-item" key={grant.index}>
+										<button
+											type="button"
+											className="qh-grant-chip"
+											aria-label={`${grant.label} reset ${count}${
+												grant.verifiedAt
+													? `, last verified ${hoverExpiry.format(grant.verifiedAt)}; current availability unknown`
+													: ""
+											}`}
+											aria-expanded={grantOpen}
+											aria-controls={detailId}
+											onClick={(event) => {
+												event.stopPropagation();
+												toggleGrant(grant.index);
+											}}
+										>
+											<Layers size={12} aria-hidden="true" />
+											<span>{count}</span>
+											<span className="qh-grant-tooltip" role="tooltip">
+												{count} {grant.label.toLowerCase()} reset{grant.count === 1 ? "" : "s"}.{" "}
+												{grant.expiry ? `Expires ${hoverExpiry.format(grant.expiry)}` : "Expiry not reported"}
+												{grant.verifiedAt
+													? `. Last verified ${hoverExpiry.format(grant.verifiedAt)}; current availability unknown`
+													: ""}
+											</span>
+										</button>
+										<div id={detailId} className="qh-grant-detail" hidden={!grantOpen}>
+											{grant.expiry ? `Expires ${hoverExpiry.format(grant.expiry)}` : "Expiry not reported"}
+											{grant.verifiedAt
+												? `. Last verified ${hoverExpiry.format(grant.verifiedAt)}; current availability unknown`
+												: ""}
+										</div>
+									</div>
+								);
+							})}
+						</div>
+					)}
+					{!privacyActive && a.state === "stale" && a.err && <div className="qh-line qh-stale">{a.err}</div>}
 				</motion.div>
 			</AnimatePresence>
 		</div>
@@ -298,7 +983,12 @@ function QuotaDisplay({
 	clock,
 	onRefresh,
 	groupsOpen,
-	onToggleGroups
+	onToggleGroups,
+	privacyActive = false,
+	quotaWatchEnabled = false,
+	quotaWatchEntry,
+	onArmQuotaWatch,
+	onDisarmQuotaWatch
 }: {
 	a: QuotaAgent;
 	now: Date;
@@ -306,6 +996,11 @@ function QuotaDisplay({
 	onRefresh: (id: string) => void;
 	groupsOpen: boolean;
 	onToggleGroups: () => void;
+	privacyActive?: boolean;
+	quotaWatchEnabled?: boolean;
+	quotaWatchEntry?: QuotaWatchEntry;
+	onArmQuotaWatch?: (id: string) => void;
+	onDisarmQuotaWatch?: (id: string) => void;
 }) {
 	const known = a.state === "ok" || a.state === "stale";
 	const used = known && typeof a.used === "number" ? Math.round(a.used) : undefined;
@@ -326,7 +1021,7 @@ function QuotaDisplay({
 			grain={0}
 			flare={false}
 			proximity={0}
-			data-state={a.state}
+			data-state={privacyActive ? "protected" : a.state}
 			data-testid="quota-detail"
 		>
 			<div className="qs-display-head">
@@ -336,14 +1031,18 @@ function QuotaDisplay({
 						{/* ShinyText parses its colours on a canvas, so they are literal
 						    here; the display is black in both themes. It is mounted only
 						    while a check runs because its shimmer is a frame loop. */}
-						{a.busy ? (
+						{privacyActive ? (
+							"Protected agent"
+						) : a.busy ? (
 							<ShinyText text={agentName(a.id)} color="#8e8e93" shineColor="#f5f5f7" speed={1.6} />
 						) : (
 							agentName(a.id)
 						)}
-						{a.plan ? <span className="qs-display-plan"> · {a.plan}</span> : null}
+						{!privacyActive && a.plan ? <span className="qs-display-plan"> · {a.plan}</span> : null}
 					</span>
-					{used === undefined ? (
+					{privacyActive ? (
+						<span className="qs-display-status">Usage hidden during presentation</span>
+					) : used === undefined ? (
 						<span className="qs-display-status">
 							{a.state === "waiting" ? (
 								<ShinyText text="Checking…" color="#8e8e93" shineColor="#f5f5f7" speed={1.6} />
@@ -369,7 +1068,7 @@ function QuotaDisplay({
 						</span>
 					)}
 				</div>
-				{reset && (
+				{reset && !privacyActive && (
 					<div className="qs-display-reset">
 						<span className="qs-display-caption">{reset.caption}</span>
 						<span className="qs-display-countdown">{reset.value}</span>
@@ -379,7 +1078,7 @@ function QuotaDisplay({
 					</div>
 				)}
 			</div>
-			{rows.length > 0 && (
+			{rows.length > 0 && !privacyActive && (
 				<div className="qs-display-rows">
 					{rows.map((row, i) => (
 						<div key={i} className="qs-metric-row">
@@ -397,7 +1096,7 @@ function QuotaDisplay({
 					))}
 				</div>
 			)}
-			{(note || (a.state === "failed" && a.help)) && (
+			{!privacyActive && (note || (a.state === "failed" && a.help)) && (
 				<div className="qs-display-note">
 					{note && <span className="qs-line qs-error">{note}</span>}
 					{a.state === "failed" && a.help && (
@@ -415,13 +1114,13 @@ function QuotaDisplay({
 					)}
 				</div>
 			)}
-			{a.state === "stale" && (a.lastGoodAt || a.err) && (
+			{!privacyActive && a.state === "stale" && (a.lastGoodAt || a.err) && (
 				<div className="qs-display-note">
 					{a.lastGoodAt && <span className="qs-line qs-stale">Last good {timeText(a.lastGoodAt)}</span>}
 					{a.err && <span className="qs-line qs-error">{a.err}</span>}
 				</div>
 			)}
-			{groups && (
+			{groups && !privacyActive && (
 				<div className="qs-display-groups">
 					<button
 						type="button"
@@ -469,6 +1168,15 @@ function QuotaDisplay({
 					)}
 				</div>
 			)}
+			{quotaWatchEnabled && onArmQuotaWatch && onDisarmQuotaWatch && (
+				<QuotaWatchSection
+					agent={a}
+					entry={quotaWatchEntry}
+					privacyActive={privacyActive}
+					onArm={onArmQuotaWatch}
+					onDisarm={onDisarmQuotaWatch}
+				/>
+			)}
 		</SpotlightCard>
 	);
 }
@@ -491,7 +1199,19 @@ export function QuotaPanel({
 	onExpand,
 	menuReserve = 0,
 	onModeChange,
-	musicAvailable = true
+	musicAvailable = true,
+	quotaWatchEnabled = false,
+	quotaWatches,
+	onArmQuotaWatch,
+	onDisarmQuotaWatch,
+	privacyActive = false,
+	presentationEnabled = false,
+	onTogglePrivacy,
+	toolsAvailable = false,
+	toolsOpen = false,
+	onToggleTools,
+	toolsBody,
+	reportHeight = true
 }: QuotaPanelProps) {
 	const [now, setNow] = useState(() => new Date());
 	// In-memory only: countdown is the default; a click on any reset display
@@ -520,7 +1240,9 @@ export function QuotaPanel({
 	// the monitor. devicePixelRatio converts zoomed CSS px to physical px.
 	useEffect(() => {
 		const el = rootRef.current;
-		if (!el) return;
+		// A host-anchored popup (reportHeight false) leaves the window's size
+		// to the host: no reports on mount, none to reset on unmount.
+		if (!el || !reportHeight) return;
 		const report = () => {
 			// The panel sits below the island's status row, so the window must
 			// fit `.qs`'s bottom edge inside `.bloom`, not `.qs`'s own height.
@@ -545,7 +1267,7 @@ export function QuotaPanel({
 			observer.disconnect();
 			invoke("set_quota_panel_height", { height: 0 }).catch(() => {});
 		};
-	}, [menu, menuReserve]);
+	}, [menu, menuReserve, reportHeight]);
 
 	const selectedId = readings.some((a) => a.id === selected)
 		? selected
@@ -642,6 +1364,34 @@ export function QuotaPanel({
 				{/* The menu's display says "% used" beside its own number. */}
 				{!menu && <span className="qs-caption">Used</span>}
 				<span className="qs-header-actions">
+					{presentationEnabled && onTogglePrivacy && (
+						<button
+							type="button"
+							className={`qs-icon-btn${privacyActive ? " active" : ""}`}
+							tabIndex={-1}
+							onMouseDown={(e) => e.preventDefault()}
+							onClick={onTogglePrivacy}
+							aria-label={privacyActive ? "Disable presentation privacy" : "Enable presentation privacy"}
+							aria-pressed={privacyActive}
+							data-testid="quota-privacy-toggle"
+						>
+							<EyeOff size={12} />
+						</button>
+					)}
+					{toolsAvailable && onToggleTools && (
+						<button
+							type="button"
+							className={`qs-icon-btn${toolsOpen ? " active" : ""}`}
+							tabIndex={-1}
+							onMouseDown={(e) => e.preventDefault()}
+							onClick={() => onToggleTools()}
+							aria-label={toolsOpen ? "Close tools" : "Open tools"}
+							aria-pressed={toolsOpen}
+							data-testid="quota-tools-toggle"
+						>
+							<Wrench size={12} />
+						</button>
+					)}
 					{menu ? (
 						<button
 							type="button"
@@ -735,7 +1485,14 @@ export function QuotaPanel({
 				</div>
 			)}
 
-			{readings.length === 0 ? (
+			{privacyActive ? (
+				<div className="qs-empty" data-testid="presentation-privacy-redacted">
+					<span className="qs-empty-title">Quota details hidden</span>
+					<span className="qs-empty-sub">Turn off presentation privacy to view them.</span>
+				</div>
+			) : toolsOpen && toolsBody ? (
+				toolsBody
+			) : readings.length === 0 ? (
 				<div className="qs-empty">
 					<span className="qs-empty-title">No agents enabled</span>
 					<span className="qs-empty-sub">{emptyHint ?? "Waiting for the quota helper."}</span>
@@ -843,12 +1600,12 @@ export function QuotaPanel({
 										transition={reduceMotion ? { duration: 0 } : { type: "spring", stiffness: 620, damping: 46, mass: 0.6 }}
 									/>
 								)}
-								<span className="qs-menu-identity"><span className="qs-menu-mark"><AgentMark id={a.id} /></span>{agentName(a.id)}</span>
-								<span className="qs-menu-reading">{pct === undefined ? <span>{a.state === "waiting" ? "Checking…" : "Unavailable"}</span> : <>
+								<span className="qs-menu-identity"><span className="qs-menu-mark">{privacyActive ? "•" : <AgentMark id={a.id} />}</span>{agentName(a.id)}</span>
+								<span className="qs-menu-reading">{privacyActive ? <span>••</span> : pct === undefined ? <span>{a.state === "waiting" ? "Checking…" : "Unavailable"}</span> : <>
 									<Meter used={pct} className="qs-menu-bar" />
 									<span>{pct.toLocaleString()}%</span>
 								</>}</span>
-								<span className="qs-menu-reset">{primary?.reset?.replace(/^resets (in )?/, "") ?? ""}</span>
+								<span className="qs-menu-reset">{privacyActive ? "" : (primary?.reset?.replace(/^resets (in )?/, "") ?? "")}</span>
 							</button>;
 						})}
 					</div> : <div className="qs-rings" ref={ringsRef}>
@@ -876,7 +1633,7 @@ export function QuotaPanel({
 											data-band={pct === undefined ? undefined : band(pct)}
 											style={pct === undefined ? undefined : { color: BAND_TEXT_COLOR[band(pct)] }}
 										>
-											{pct === undefined ? "—" : `${pct}%`}
+											{pct === undefined ? "—" : privacyActive ? "••" : `${pct}%`}
 										</span>
 									</span>
 									<span className="qs-name">{agentName(a.id)}</span>
@@ -894,6 +1651,11 @@ export function QuotaPanel({
 							onRefresh={refresh}
 							groupsOpen={groupsOpen}
 							onToggleGroups={() => setGroupsOpen((v) => !v)}
+							privacyActive={privacyActive}
+							quotaWatchEnabled={quotaWatchEnabled}
+							quotaWatchEntry={quotaWatches?.[sel.id]}
+							onArmQuotaWatch={onArmQuotaWatch}
+							onDisarmQuotaWatch={onDisarmQuotaWatch}
 						/>
 					)}
 					{sel !== undefined && !menu && (
@@ -931,6 +1693,9 @@ export function QuotaPanel({
 								</>
 							)}
 							{(sel.state === "ok" || sel.state === "stale") && (
+								privacyActive ? (
+									<div className="qs-line">Usage hidden during presentation</div>
+								) : (
 								<>
 									<div className="qs-metrics">
 										{detailRows(sel, now, clock).map((row, i) => (
@@ -1015,6 +1780,16 @@ export function QuotaPanel({
 										</>
 									)}
 								</>
+								)
+							)}
+							{quotaWatchEnabled && onArmQuotaWatch && onDisarmQuotaWatch && (
+								<QuotaWatchSection
+									agent={sel}
+									entry={quotaWatches?.[sel.id]}
+									privacyActive={privacyActive}
+									onArm={onArmQuotaWatch}
+									onDisarm={onDisarmQuotaWatch}
+								/>
 							)}
 						</div>
 					)}

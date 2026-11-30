@@ -1,11 +1,11 @@
 package quota
 
-// Local and API readers poll every 30 seconds, while Claude, Kiro, Antigravity,
-// Command Code, and Qoder use five minutes. Anthropic rate-limits the usage
-// endpoint, while Kiro and Antigravity retain five minutes between CLI starts
-// because their process trees are substantially heavier; Command Code and Qoder
-// are billing endpoints where usage changes on billing cadences. Manual refresh
-// bypasses the interval but never overlaps a provider's current read.
+// Local and API readers poll every 30 seconds, while Codex, Open Design, Claude, Kiro, Antigravity,
+// Command Code, Qoder, and OpenCode use five minutes. Codex and Anthropic rate-limit their usage
+// endpoints, while Kiro, Antigravity, and OpenCode retain five minutes between CLI starts because
+// their process trees are substantially heavier; Command Code and Qoder are billing
+// endpoints where usage changes on billing cadences. Manual refresh bypasses the
+// interval but never overlaps a provider's current read.
 
 import (
 	"slices"
@@ -120,7 +120,7 @@ func (b *Book) RefreshOne(id string, force bool, now time.Time) bool {
 		return false
 	}
 	interval := Tick
-	if id == ItemKiro || id == ItemAntigravity || id == ItemClaude || id == ItemCommandCode || id == ItemQoder {
+	if id == ItemCodex || id == ItemOpenDesign || id == ItemKiro || id == ItemAntigravity || id == ItemClaude || id == ItemCommandCode || id == ItemQoder || id == ItemOpenCode {
 		interval = Every
 	}
 	if !force {
@@ -146,7 +146,7 @@ func (b *Book) RefreshOne(id string, force bool, now time.Time) bool {
 // last-good slot; failures leave it so the widget can go Stale.
 func (b *Book) Finished(id string, r Reading, stillOn bool, now time.Time) bool {
 	delete(b.busy, id)
-	if !stillOn {
+	if !stillOn || b.olderThanGood(id, r) {
 		return false
 	}
 	b.readings[id] = stamped{r, now}
@@ -154,6 +154,27 @@ func (b *Book) Finished(id string, r Reading, stillOn bool, now time.Time) bool 
 		b.good[id] = stamped{r, now}
 	}
 	return true
+}
+
+// Observed stores a reading seen outside a provider read, such as Claude Code's account-bound
+// usage cache. It moves the widget only forward and leaves the schedule and busy flag alone, so
+// a pushed reading never delays or cancels a scheduled live read. True when it was kept.
+func (b *Book) Observed(id string, r Reading, now time.Time) bool {
+	g, ok := b.good[id]
+	if !r.OK() || r.ObservedAt.IsZero() || (ok && !r.ObservedAt.After(g.r.ObservedAt)) {
+		return false
+	}
+	b.readings[id] = stamped{r, now}
+	b.good[id] = stamped{r, now}
+	return true
+}
+
+// olderThanGood reports a Claude reading dated before the good reading already shown. Claude
+// readings are dated when their request began, so a slow response can finish after a newer
+// cached observation and must not move the widget back. Other providers keep their order.
+func (b *Book) olderThanGood(id string, r Reading) bool {
+	g, ok := b.good[id]
+	return id == ItemClaude && ok && r.OK() && !r.ObservedAt.IsZero() && r.ObservedAt.Before(g.r.ObservedAt)
 }
 
 func (b *Book) Busy(id string) bool { return b.busy[id] }
@@ -263,6 +284,22 @@ func (p *Poller) RefreshOne(id string) {
 	}
 	p.mu.Unlock()
 	p.run(start)
+}
+
+// Observe hands the poller a reading seen outside a read (see Book.Observed). It is stamped with
+// the reading's own observation time, so "last good" reports how old the data is rather than when
+// the file was seen. The changed callback runs only when the widget moved, and nothing is kept for
+// a provider that is off.
+func (p *Poller) Observe(id string, r Reading) {
+	if !p.isOn(id) {
+		return
+	}
+	p.mu.Lock()
+	kept := p.book.Observed(id, r, r.ObservedAt)
+	p.mu.Unlock()
+	if kept {
+		p.changed()
+	}
 }
 
 func (p *Poller) run(start []string) {

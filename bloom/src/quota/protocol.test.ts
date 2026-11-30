@@ -4,6 +4,7 @@ import {
 	agentRings,
 	alertRows,
 	detailRows,
+	groupDetailRows,
 	wallClock,
 	hoverQuotaAgent,
 	hoverQuotaTooltip,
@@ -93,6 +94,57 @@ describe("detailRows", () => {
 		]);
 	});
 
+	test("groups Antigravity details under their model families", () => {
+		const a: QuotaAgent = {
+			id: "antigravity",
+			state: "ok",
+			used: 100,
+			groups: [
+				{ name: "Gemini Models", windows: [{ label: "week", used: 46 }, { label: "5h", used: 0 }] },
+				{
+					name: "Claude and GPT models",
+					windows: [{ label: "week", used: 46 }, { label: "5h", used: 0 }]
+				},
+				{ name: "Gemini 4 Argon", windows: [{ label: "week", used: 29 }] }
+			],
+			details: [
+				{ label: "Gemini Models / Week", value: "46% used", resetAt: "2026-10-22T19:48:00Z" },
+				{ label: "Gemini Models / 5h", value: "0% used" },
+				{
+					label: "Claude and GPT models / Week",
+					value: "46% used",
+					resetAt: "2026-10-22T19:48:00Z"
+				},
+				{ label: "Claude and GPT models / 5h", value: "0% used" },
+				{ label: "Gemini 4 Argon / Week", value: "29% used", resetAt: "2026-10-23T19:48:00Z" }
+			]
+		};
+		const groups = groupDetailRows(a, detailRows(a, NOW, false));
+		expect(groups?.map((group) => group.name)).toEqual([
+			"Gemini Models",
+			"Claude and GPT models",
+			"Gemini 4 Argon"
+		]);
+		expect(groups?.map((group) => group.rows.map((row) => row.label))).toEqual([
+			["Week", "5h"],
+			["Week", "5h"],
+			["Week"]
+		]);
+		expect(groups?.[0].rows[0]).toMatchObject({ used: 46, value: "46%", reset: "resets in 6h 18m" });
+		expect(groups?.[0].rows[1]).toMatchObject({ used: 0, value: "0%" });
+	});
+
+	test("keeps the flat list when a detail is not named by a group", () => {
+		const a: QuotaAgent = {
+			id: "antigravity",
+			state: "ok",
+			used: 20,
+			groups: [{ name: "Gemini Models", windows: [{ label: "week", used: 20 }] }],
+			details: [{ label: "Unscoped / Week", value: "20% used" }]
+		};
+		expect(groupDetailRows(a, detailRows(a, NOW, false))).toBeUndefined();
+	});
+
 	test("clock mode swaps the countdown for the wall clock", () => {
 		// Local-time instants keep the same calendar day in any timezone.
 		const now = new Date(2026, 9, 22, 13, 30);
@@ -148,9 +200,9 @@ describe("detailRows", () => {
 	});
 
 	test("a bare used value lands on the agent's basis", () => {
-		const a: QuotaAgent = { id: "cursor", state: "ok", used: 71 };
+		const a: QuotaAgent = { id: "opendesign", state: "ok", used: 71 };
 		expect(detailRows(a, NOW, false)).toEqual([
-			{ label: "Plan", used: 71, value: "71%", reset: undefined }
+			{ label: "Usage", used: 71, value: "71%", reset: undefined }
 		]);
 	});
 });
@@ -219,7 +271,7 @@ describe("parseSnapshot", () => {
 	test("returns null for ready, bye, and error lines", () => {
 		expect(
 			parseSnapshot(
-				'{"v":1,"op":"ready","agents":["claude","kiro","codex","cursor","copilot","devin","antigravity","grokbot","commandcode","qoder"]}'
+				'{"v":1,"op":"ready","agents":["claude","kiro","codex","opendesign","copilot","devin","antigravity","grokbot","commandcode","qoder","opencode"]}'
 			)
 		).toBeNull();
 		expect(parseSnapshot('{"v":1,"op":"bye"}')).toBeNull();
@@ -387,29 +439,29 @@ describe("hoverQuotaAgent", () => {
 
 	test("returns undefined when there are no readings", () => {
 		expect(hoverQuotaAgent([])).toBeUndefined();
-		expect(hoverQuotaAgent([], "cursor")).toBeUndefined();
+		expect(hoverQuotaAgent([], "opendesign")).toBeUndefined();
 	});
 
 	test("honors a pinned selection ahead of the busiest reading", () => {
-		const readings = [agent("codex", 10), agent("cursor", 71), agent("devin", 56)];
+		const readings = [agent("codex", 10), agent("opendesign", 71), agent("devin", 56)];
 		expect(hoverQuotaAgent(readings, "devin")?.id).toBe("devin");
 	});
 
 	test("defaults to the highest-used agent", () => {
-		const readings = [agent("codex", 10), agent("cursor", 71), agent("devin", 56)];
-		expect(hoverQuotaAgent(readings)?.id).toBe("cursor");
+		const readings = [agent("codex", 10), agent("opendesign", 71), agent("devin", 56)];
+		expect(hoverQuotaAgent(readings)?.id).toBe("opendesign");
 		// An unknown selection is the same as none.
-		expect(hoverQuotaAgent(readings, "kiro")?.id).toBe("cursor");
+		expect(hoverQuotaAgent(readings, "kiro")?.id).toBe("opendesign");
 	});
 
 	test("keeps the earlier agent on a tie", () => {
-		const readings = [agent("codex", 40), agent("cursor", 40)];
+		const readings = [agent("codex", 40), agent("opendesign", 40)];
 		expect(hoverQuotaAgent(readings)?.id).toBe("codex");
 	});
 
 	test("a grouped 5h pool counts toward the headline usage", () => {
 		const readings = [
-			agent("cursor", 71),
+			agent("opendesign", 71),
 			agent("antigravity", 0, {
 				groups: [{ name: "g", windows: [{ label: "5h", used: 80 }] }]
 			})
@@ -487,7 +539,7 @@ describe("agentRings", () => {
 	});
 
 	test("a single metric leaves the outer ring empty", () => {
-		expect(agentRings({ id: "cursor", state: "ok", used: 71 })).toEqual({
+		expect(agentRings({ id: "opendesign", state: "ok", used: 71 })).toEqual({
 			inner: 71,
 			outer: undefined
 		});

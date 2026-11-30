@@ -23,6 +23,23 @@ export interface QuotaDetail {
 	resetText?: string;
 }
 
+export interface QuotaResetCreditGrant {
+	kind: "session" | "weekly" | "fable" | "full" | "unknown";
+	count: number;
+	expiresAt?: string;
+}
+
+export interface QuotaResetCredits {
+	status: "available" | "stale" | "unsupported" | "unavailable";
+	// Nonsecret explanation for `unavailable`; shown beside its status line.
+	reason?: string;
+	// `stale` means this inventory was last verified at `observedAt`; its
+	// current availability is unknown until a fresh request replaces it.
+	observedAt?: string;
+	grants?: QuotaResetCreditGrant[];
+}
+
+
 // One agent reading inside a snapshot. `used` is absent when the agent has
 // no percentage at all, so a reported 0 must survive as a number; times are
 // RFC3339Nano UTC strings, and "stale" keeps the last good `used` beside
@@ -44,6 +61,7 @@ export interface QuotaAgent {
 	windows?: QuotaWindow[];
 	groups?: QuotaGroup[];
 	details?: QuotaDetail[];
+	resetCredits?: QuotaResetCredits;
 }
 
 // Returns the readings array for a snapshot line and null for anything

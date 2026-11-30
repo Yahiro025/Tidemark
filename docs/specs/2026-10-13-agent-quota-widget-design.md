@@ -17,7 +17,7 @@ clicking opens a panel with each agent's detail line and a refresh.
 ## Decisions (all approved by the user)
 
 1. Small floating widget — not a notch, not a tray app, not a CLI.
-2. Seven agents: **Claude Code, Kiro CLI, Codex, Cursor, GitHub Copilot, Devin,
+2. Seven agents: **Claude Code, Kiro CLI, Codex, Open Design, GitHub Copilot, Devin,
    Antigravity**. OpenCode is dropped (user has no OpenCode Go plan, and Zen
    balance has no API). Zed, crush, and goose have no readable usage. Antigravity
    usage comes from agy's `/usage` slash command through print mode (agy 1.1.11+);
@@ -59,7 +59,6 @@ clicking opens a panel with each agent's detail line and a refresh.
   `%APPDATA%\devin\credentials.toml` (`windsurf_api_key`, `api_server_url`).
   Daily/weekly remaining percentages and string Unix reset times are inside
   `userStatus.planStatus`, with the plan name in its `planInfo.planName`.
-- On Windows, Cursor's `state.vscdb` is read through the system `winsqlite3.dll`
   (`sqlite_windows.go`); the pure-Go `sqlite_reader.go` is `//go:build !windows`.
 - OpenCode's `auth.json` does not exist (auth lives in `opencode.db` / credential
   store); not needed since OpenCode is out.
@@ -108,10 +107,10 @@ own goroutine; never writes or refreshes another tool's credentials.
 
 | Agent | Present | Source (unchanged unless noted) |
 |---|---|---|
-| Claude | `~/.claude` exists | Prefer a fresh, matching-config Claude Code status-line quota snapshot; fall back to `.credentials.json` → `api.anthropic.com/api/oauth/usage`. Ring = max(5h, week). The client owns sign-in renewal. |
+| Claude | `~/.claude` exists | Prefer a fresh, matching-config Claude Code status-line quota snapshot; fall back to `.credentials.json` → `api.anthropic.com/api/oauth/usage`. A cached `cedar_ember=1` read adds the banked-reset count. Ring = max(5h, week). The client owns sign-in renewal. |
 | Kiro | `kiro-cli` found | `kiro-cli chat --no-interactive /usage`, 25 s, process tree killed on timeout |
-| Codex | `~/.codex/sessions` exists | newest `rollout-*.jsonl` rate_limits; disk only |
-| Cursor | `state.vscdb` exists | token via `winsqlite3.dll` → `cursor.com/api/usage-summary` |
+| Codex | `~/.codex` exists | `auth.json` (read-only) → `chatgpt.com/backend-api/wham/usage`, the same windows the CLI shows, plus its credit balance and `rate-limit-reset-credits` banked count; fall back to the newest `rollout-*.jsonl` rate_limits when signed out or offline. Poll every five minutes. |
+| Open Design | bundled Vela CLI exists | `vela billing preflight --workspace-id … --format json`; Coding Plan windows from used/limit credits. |
 | Copilot | `gh` found | run `gh api copilot_internal/user` (15 s) — gh's keyring handles the token; we never touch it. Ring = max over non-`unlimited` `quota_snapshots` of (100 − `percent_remaining`). Detail: "Individual · premium 26/200 · resets 1 Nov". All-unlimited → 0%, "Unlimited". |
 | Devin | `%APPDATA%\devin\credentials.toml` exists | POST `GetUserStatus` as above; `ideVersion` from `devin version` once at startup. Ring = max(100 − `dailyQuotaRemainingPercent`, 100 − `weeklyQuotaRemainingPercent`). Detail: "Pro · day 62% · week 31% · resets 00:00" |
 | Antigravity | `agy` found | Require agy 1.1.11+: check `agy --version` (5 s), then run `agy -p /usage --output-format json --print-timeout 20s` (20 s CLI print timeout). Use enabled quota groups' `remaining_fraction` values to show the most-used bucket. The CLI owns its keyring; if `/usage` starts a model turn, stop further quota checks for this run. |
@@ -157,7 +156,7 @@ widget's reading. A new observation refreshes only Claude's row without focus.
 
 1. Install Go (Step 0).
 2. Copy Hover's tests unchanged (imports + renamed user-facing strings only):
-   `quota_test.go`, `schedule_test.go`, `num_test.go`, `cursor_windows_test.go`
+   `quota_test.go`, `schedule_test.go`, `num_test.go`, `opendesign_test.go`
    (real SQLite via winsqlite3), `core` json/stamp/readfile tests.
 3. New: `ParseCopilot`/`ParseDevin` fixtures from real responses, personal details
    scrubbed; edge cases (all-unlimited, missing fields, expired reset, bad JSON);
@@ -174,7 +173,7 @@ widget's reading. A new observation refreshes only Claude's row without focus.
 
 ## Non-goals
 
-Notifications, thresholds, history/credits, light theme, tray icon, hiding over
+Notifications, thresholds, history, light theme, tray icon, hiding over
 fullscreen, Linux/macOS ports, Hover's office/agents/voice/Settings. Asset sources
 and licenses for Copilot, Devin, and Antigravity are recorded beside the marks.
 

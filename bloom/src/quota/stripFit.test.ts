@@ -1,6 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import type { QuotaAgent } from "./protocol";
-import { fitQuotaStrip, housingWidth, stripSecond, worstBand } from "./stripFit";
+import {
+	fitQuotaStrip,
+	fitTaskbarMarks,
+	housingWidth,
+	stripSecond,
+	TASKBAR_SEGMENT,
+	TASKBAR_VALUE_NOTE_WIDTH,
+	worstBand
+} from "./stripFit";
 
 const agent = (id: string, used: number, week?: number): QuotaAgent => ({
 	id,
@@ -18,7 +26,7 @@ const agent = (id: string, used: number, week?: number): QuotaAgent => ({
 const seven = [
 	agent("claude", 26, 3),
 	agent("codex", 64, 12),
-	agent("cursor", 0),
+	agent("opendesign", 0),
 	agent("antigravity", 100),
 	agent("grokbot", 9),
 	agent("commandcode", 59, 20),
@@ -50,6 +58,34 @@ describe("fitQuotaStrip", () => {
 	test("unbounded room shows everything", () => {
 		expect(fitQuotaStrip(seven, Infinity)).toEqual({ stage: "full", shown: seven, hidden: 0 });
 	});
+
+	test("the taskbar fit uses its 42px marks, not the compact MyFinder segment", () => {
+		const room = 42 * seven.length + 6;
+		expect(housingWidth(seven, "marks", 0, TASKBAR_SEGMENT)).toBe(room);
+		const fit = fitQuotaStrip(seven, room, TASKBAR_VALUE_NOTE_WIDTH, TASKBAR_SEGMENT);
+		expect(fit.stage).toBe("marks");
+		expect(fit.shown).toHaveLength(7);
+		// One pixel less cannot hold seven 42px marks, so one folds into +N.
+		const tight = fitQuotaStrip(seven, room - 1, TASKBAR_VALUE_NOTE_WIDTH, TASKBAR_SEGMENT);
+		expect(tight.stage).toBe("top");
+		expect(tight.shown).toHaveLength(6);
+		expect(tight.hidden).toBe(1);
+	});
+
+	test("a taskbar value note widens shown values and drops a stage sooner", () => {
+		const one = [agent("claude", 95)];
+		const bare = housingWidth(one, "full");
+		expect(housingWidth(one, "full", TASKBAR_VALUE_NOTE_WIDTH)).toBe(
+			bare + TASKBAR_VALUE_NOTE_WIDTH
+		);
+		// A marks-only stage has no value, so the note must not reserve width.
+		expect(housingWidth(one, "marks", TASKBAR_VALUE_NOTE_WIDTH)).toBe(housingWidth(one, "marks"));
+		// An agent with no numeric value paints no percentage, so no note either.
+		const failed = [{ id: "claude", state: "failed" } as QuotaAgent];
+		expect(housingWidth(failed, "full", TASKBAR_VALUE_NOTE_WIDTH)).toBe(housingWidth(failed, "full"));
+		expect(fitQuotaStrip(one, bare).stage).toBe("full");
+		expect(fitQuotaStrip(one, bare, TASKBAR_VALUE_NOTE_WIDTH).stage).toBe("marks");
+	});
 });
 
 test("the second number is the lower of two windows", () => {
@@ -61,4 +97,16 @@ test("the dot takes the band of the fullest agent", () => {
 	expect(worstBand(seven)).toBe("red");
 	expect(worstBand([agent("claude", 26)])).toBe("green");
 	expect(worstBand([{ id: "claude", state: "failed" }])).toBeUndefined();
+});
+
+describe("fitTaskbarMarks", () => {
+	test("keeps marks stage when all fit and folds lowest-usage into +N when tight", () => {
+		const room = housingWidth(seven, "marks", 0, TASKBAR_SEGMENT);
+		expect(fitTaskbarMarks(seven, room)).toEqual({ stage: "marks", shown: seven, hidden: 0 });
+		const folded = fitTaskbarMarks(seven, room - 1);
+		expect(folded.stage).toBe("top");
+		expect(folded.shown).toHaveLength(6);
+		expect(folded.hidden).toBe(1);
+		expect(fitTaskbarMarks(seven, 40)).toEqual({ stage: "dot", shown: [], hidden: 7 });
+	});
 });

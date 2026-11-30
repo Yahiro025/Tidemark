@@ -24,7 +24,7 @@ describe("useSlidingPad helpers", () => {
 		expect(findSelectedElement(container, "codex")).toBe(child2);
 		expect(findSelectedElement(container, "claude")).toBe(child1);
 		expect(findSelectedElement(container, "devin")).toBe(child1);
-		expect(findSelectedElement(container, "cursor")).toBe(child2); // falls back to .selected
+		expect(findSelectedElement(container, "opendesign")).toBe(child2); // falls back to .selected
 	});
 
 	test("findSelectedElement returns null when selector matches nothing", () => {

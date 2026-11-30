@@ -44,24 +44,47 @@ fn bar_left(rects: &[RECT]) -> Option<i32> {
 /// Widest vertical gap, in physical pixels, that still counts as one surface.
 const MAX_BRIDGED_GAP: i32 = 32;
 
-/// MyFinder's menu floats a few pixels below the bar. The window region must
-/// not cover that gap (an unpainted region pixel shows as a pale haze), yet a
-/// pointer crossing it is still on its way from the bar to the menu: reporting
-/// it as outside would flip the window click-through and close the menu under
-/// the cursor. Clicks in the gap still reach the app below, since the OS
-/// hit-tests against the region itself.
+/// MyFinder's menu floats a few pixels below the bar, and bubbles or hover
+/// cards can sit a few pixels off the pill on any side. The window region
+/// must not cover that gap (an unpainted region pixel shows as a pale haze),
+/// yet a pointer crossing it is still on its way from one painted surface to
+/// the next: reporting it as outside would flip the window click-through and
+/// close what is under the cursor. Clicks in the gap still reach the app
+/// below, since the OS hit-tests against the region itself.
 fn bridges_gap(rects: &[RECT], x: i32, y: i32) -> bool {
-    rects.iter().any(|upper| {
-        rects.iter().any(|lower| {
-            let gap = lower.top - upper.bottom;
-            gap > 0
-                && gap <= MAX_BRIDGED_GAP
-                && y >= upper.bottom
-                && y < lower.top
-                && x >= upper.left.max(lower.left)
-                && x < upper.right.min(lower.right)
-        })
-    })
+    rects
+        .iter()
+        .any(|a| rects.iter().any(|b| bridges_pair(a, b, x, y)))
+}
+
+/// True when the point sits in a gap of at most [`MAX_BRIDGED_GAP`] between
+/// two surfaces that share the perpendicular span. The pair is tried in both
+/// orders by the caller, so a gap on any of the four edges (above, below,
+/// left, right) counts.
+fn bridges_pair(a: &RECT, b: &RECT, x: i32, y: i32) -> bool {
+    // a above b (pair flipped: a below b).
+    let v_gap = b.top - a.bottom;
+    if v_gap > 0
+        && v_gap <= MAX_BRIDGED_GAP
+        && y >= a.bottom
+        && y < b.top
+        && x >= a.left.max(b.left)
+        && x < a.right.min(b.right)
+    {
+        return true;
+    }
+    // a left of b (pair flipped: a right of b).
+    let h_gap = b.left - a.right;
+    if h_gap > 0
+        && h_gap <= MAX_BRIDGED_GAP
+        && x >= a.right
+        && x < b.left
+        && y >= a.top.max(b.top)
+        && y < a.bottom.min(b.bottom)
+    {
+        return true;
+    }
+    false
 }
 
 /// The rectangles in physical window pixels: scaled by the window's DPI scale,
@@ -105,8 +128,15 @@ pub fn set_window_region(window: Window, rects: Vec<IntRect>) {
     crate::utils::set_click_through(hwnd, click_through);
     unsafe {
         let region = CreateRectRgn(0, 0, 0, 0);
+        if region.0.is_null() {
+            return;
+        }
         for rect in &physical {
             let part = CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom);
+            if part.0.is_null() {
+                let _ = DeleteObject(region.into());
+                return;
+            }
             CombineRgn(Some(region), Some(region), Some(part), RGN_OR);
             let _ = DeleteObject(part.into());
         }
@@ -187,6 +217,55 @@ mod tests {
             50,
             25
         ));
+    }
+
+    #[test]
+    fn bridges_the_gap_on_every_edge() {
+        let pill = physical(400, 0, 600, 40);
+        // A bubble sliding in to the right of the pill.
+        let right = physical(630, 8, 680, 32);
+        assert!(bridges_gap(&[pill, right], 620, 20));
+        // The same-shaped bubble docking on the pill's left.
+        let left = physical(320, 8, 370, 32);
+        assert!(bridges_gap(&[pill, left], 385, 20));
+        // A hover card hanging below the pill.
+        let below = physical(420, 48, 580, 240);
+        assert!(bridges_gap(&[pill, below], 500, 44));
+        // A second surface further down, stacked with its own seam.
+        let lower = physical(420, 272, 580, 500);
+        assert!(bridges_gap(&[below, lower], 500, 250));
+        assert!(bridges_gap(&[lower, below], 500, 250));
+    }
+
+    #[test]
+    fn does_not_bridge_disjoint_spans_or_wide_side_gaps() {
+        let pill = physical(400, 0, 600, 40);
+        // Beside the pill, but sharing no vertical span with it.
+        let shifted = physical(630, 100, 680, 132);
+        assert!(!bridges_gap(&[pill, shifted], 620, 60));
+        // Sharing the span, but the gap is wider than one surface counts as.
+        let far = physical(700, 8, 760, 32);
+        assert!(!bridges_gap(&[pill, far], 650, 20));
+    }
+
+    #[test]
+    fn main_contains_matches_the_exact_boxes_and_bridges_their_gaps() {
+        {
+            let mut slot = MAIN_REGIONS.lock().unwrap();
+            *slot = vec![physical(400, 0, 600, 40), physical(420, 48, 580, 240)];
+        }
+        assert!(main_contains(500, 20));
+        assert!(main_contains(430, 200));
+        // The 8px seam between the two surfaces still counts as Bloom's own,
+        // so click-through cannot flip while the pointer crosses it.
+        assert!(main_contains(500, 44));
+        // Outside every box, and not in a seam: click-through there.
+        assert!(!main_contains(300, 20));
+        assert!(!main_contains(500, 300));
+        {
+            let mut slot = MAIN_REGIONS.lock().unwrap();
+            *slot = Vec::new();
+        }
     }
 
     #[test]

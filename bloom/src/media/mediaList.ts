@@ -1,6 +1,8 @@
 // Payload of the `media-list` event and `media_list_get` (snake_case, like
 // `media-update`). Kept free of Tauri imports so the payload checks can be
 // unit-tested without a webview.
+import { parseLyrics, type Lyrics, type LyricsSourceView } from "./lyrics";
+
 export type MediaSource = "Spotify" | "YouTube" | "Windows" | "Tab";
 
 /** An audible browser tab can only be muted or brought forward, never played. */
@@ -23,6 +25,12 @@ export interface MediaCard {
 	primary: boolean;
 	kind: MediaKind;
 	muted: boolean;
+	/** The connector sheet stored for this exact entry, when one exists. */
+	lyrics?: Lyrics | null;
+	/** Identity of the displayed entry inside its generation. */
+	track_key: string;
+	/** Backend authority for the online lookup; false throughout Phase 1. */
+	lyrics_lookup_eligible: boolean;
 }
 
 export interface MediaList {
@@ -43,7 +51,6 @@ function displayApp(source: MediaSource, app: unknown): string {
 }
 const isBool = (v: unknown): v is boolean => typeof v === "boolean";
 const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
-
 function parseCard(value: unknown): MediaCard | null {
 	if (!value || typeof value !== "object") return null;
 	const c = value as Record<string, unknown>;
@@ -71,7 +78,12 @@ function parseCard(value: unknown): MediaCard | null {
 		primary: c.primary,
 		// Older payloads predate tabs; a stray kind must not cost the card.
 		kind: c.kind === "tab" ? "tab" : "player",
-		muted: c.muted === true
+		muted: c.muted === true,
+		// An older payload predates all three fields; safe defaults keep it
+		// visible instead of dropping the card.
+		lyrics: parseLyrics(c.lyrics),
+		track_key: isText(c.track_key) ? c.track_key : "",
+		lyrics_lookup_eligible: c.lyrics_lookup_eligible === true
 	};
 }
 
@@ -107,4 +119,32 @@ export function pickFocus(cards: MediaCard[], current: string | null): MediaCard
 		cards.find((c) => c.primary) ??
 		cards[0]
 	);
+}
+
+/** Sheet, key, and eligibility always come from one card. */
+export function lyricsSourceFromCard(card: MediaCard): LyricsSourceView {
+	return {
+		generation: card.generation,
+		trackKey: card.track_key,
+		sheet: card.lyrics ?? null,
+		eligible: card.lyrics_lookup_eligible === true
+	};
+}
+
+/** The single-player payload fields the lyric slot may read. */
+export interface MediaInfoLyricsFields {
+	target_generation?: string | null;
+	track_key?: string | null;
+	lyrics?: Lyrics | null;
+	lyrics_lookup_eligible?: boolean;
+}
+
+/** Sheet, key, and eligibility always come from one `MediaInfo`, never a mix. */
+export function lyricsSourceFromInfo(info: MediaInfoLyricsFields): LyricsSourceView {
+	return {
+		generation: info.target_generation ?? "",
+		trackKey: info.track_key ?? "",
+		sheet: info.lyrics ?? null,
+		eligible: info.lyrics_lookup_eligible === true
+	};
 }

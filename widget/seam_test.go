@@ -127,7 +127,7 @@ func TestSeamCodexWeeklyUsageAndResetRemainVisible(t *testing.T) {
 				}
 				v := View{Seam: true, Open: true, Scale: scale, Selected: quota.ItemCodex, Items: []Item{it}}
 				if full {
-					for _, id := range []string{quota.ItemClaude, quota.ItemKiro, quota.ItemCursor, quota.ItemCopilot, quota.ItemDevin, quota.ItemAntigravity} {
+					for _, id := range []string{quota.ItemClaude, quota.ItemKiro, quota.ItemOpenDesign, quota.ItemCopilot, quota.ItemDevin, quota.ItemAntigravity} {
 						v.Items = append(v.Items, Item{ID: id, State: quota.OK})
 					}
 				}

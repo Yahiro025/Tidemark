@@ -3,10 +3,13 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { motion, AnimatePresence, useAnimation } from "framer-motion";
 import { invoke } from "@tauri-apps/api/core";
 import { Visualizer } from "./App";
-import { ListMusic } from "lucide-react";
+import { ListMusic, Mic2 } from "lucide-react";
 import { QueueDrawer } from "./media/QueueDrawer";
-import { LyricsSection } from "./media/LyricsSection";
-import type { Lyrics } from "./media/lyrics";
+import {
+	LOAD_LYRICS_LABEL,
+	LyricsSlot
+} from "./media/LyricsSection";
+import { isConnectorGeneration, type Lyrics, type LyricsView } from "./media/lyrics";
 import {
 	PlayIcon,
 	PauseIcon,
@@ -30,7 +33,10 @@ interface MediaInfo {
 	duration_ms?: number;
 	seek_enabled?: boolean;
 	position_updated_at?: number;
-	lyrics?: Lyrics;
+	lyrics?: Lyrics | null;
+	/** Identity of the entry this exact payload displays. */
+	track_key?: string;
+	lyrics_lookup_eligible?: boolean;
 }
 
 interface CompactMediaPlayerProps {
@@ -43,6 +49,11 @@ interface CompactMediaPlayerProps {
 	queueExpanded: boolean;
 	onQueueExpandedChange: (expanded: boolean) => void;
 	onQueueHeightChange: (height: number) => void;
+	lyricsOpen: boolean;
+	onToggleLyrics: () => void;
+	lyricsView: LyricsView;
+	lyricsPending: boolean;
+	onLoadLyrics: () => void;
 	onVolumeExpandedChange: (expanded: boolean) => void;
 	onTogglePlayPause: () => void;
 	onVolumeChange: (vol: number) => void;
@@ -113,6 +124,11 @@ export function CompactMediaPlayer({
 	queueExpanded,
 	onQueueExpandedChange,
 	onQueueHeightChange,
+	lyricsOpen,
+	onToggleLyrics,
+	lyricsView,
+	lyricsPending,
+	onLoadLyrics,
 	onVolumeExpandedChange,
 	onTogglePlayPause,
 	onVolumeChange,
@@ -130,6 +146,18 @@ export function CompactMediaPlayer({
 	const durationMs = mediaInfo.duration_ms ?? 0;
 	const seekEnabled = mediaInfo.seek_enabled ?? false;
 	const positionUpdatedAt = mediaInfo.position_updated_at ?? 0;
+	// Single-player seeks are built only from the payload this card displays;
+	// a card from media-list never supplies the identity.
+	const lyricSeek =
+		seekEnabled && isConnectorGeneration(mediaInfo.target_generation) && mediaInfo.track_key
+			? (positionMs: number) => {
+					void invoke("media_lyrics_seek", {
+						generation: mediaInfo.target_generation ?? "",
+						trackKey: mediaInfo.track_key,
+						positionMs
+					}).catch(() => {});
+				}
+			: undefined;
 
 	// Single source of truth: last known backend position + when it was received
 	const backendPosRef = useRef(positionMs);
@@ -160,6 +188,9 @@ export function CompactMediaPlayer({
 			setDisplayPosition(pos);
 		};
 		tick();
+		// A paused player cannot advance; a 4 Hz timer would only repaint the
+		// same position. Matches MediaStack's guard.
+		if (!isPlaying || durationMs <= 0) return;
 		const interval = setInterval(tick, 250);
 		return () => clearInterval(interval);
 	}, [isPlaying, durationMs]);
@@ -268,17 +299,31 @@ export function CompactMediaPlayer({
 
 			{/* Row 3: Controls */}
 			<div className="cmp-row cmp-row-controls">
-				<motion.button
-					className="cmp-btn cmp-btn-side"
-					onClick={(e) => {
-						e.stopPropagation();
-						onVolumeExpandedChange(!volumeExpanded);
-					}}
-					whileTap={{ scale: 0.9 }}
-					title="Volume"
-				>
-					<SpeakerIcon size={22} muted={volume === 0} />
-				</motion.button>
+				<div className="cmp-side-controls cmp-left-controls">
+					<motion.button
+						className="cmp-btn cmp-btn-side"
+						onClick={(e) => {
+							e.stopPropagation();
+							onVolumeExpandedChange(!volumeExpanded);
+						}}
+						whileTap={{ scale: 0.9 }}
+						title="Volume"
+					>
+						<SpeakerIcon size={22} muted={volume === 0} />
+					</motion.button>
+					<button
+						className={`cmp-btn cmp-btn-side cmp-lyrics-toggle${lyricsOpen ? " is-active" : ""}`}
+						aria-label={lyricsOpen ? "Hide lyrics" : LOAD_LYRICS_LABEL}
+						title={lyricsOpen ? "Hide lyrics" : LOAD_LYRICS_LABEL}
+						aria-expanded={lyricsOpen}
+						onClick={(e) => {
+							e.stopPropagation();
+							onToggleLyrics();
+						}}
+					>
+						<Mic2 size={20} aria-hidden="true" />
+					</button>
+				</div>
 
 				<div className="cmp-main-controls">
 					<motion.button
@@ -390,11 +435,13 @@ export function CompactMediaPlayer({
 					</motion.div>
 				)}
 			</AnimatePresence>
-			{mediaInfo.lyrics && mediaInfo.lyrics.lines.length > 0 && (
-				<LyricsSection
-					lyrics={mediaInfo.lyrics}
-					generation={mediaInfo.target_generation ?? ""}
+			{lyricsOpen && (
+				<LyricsSlot
+					view={lyricsView}
 					positionMs={displayPosition}
+					onSeek={lyricSeek}
+					onLoad={onLoadLyrics}
+					pending={lyricsPending}
 				/>
 			)}
 			{queueExpanded && (

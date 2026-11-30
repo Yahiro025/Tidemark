@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
+import { useAdditionsSettings } from "../additions/useAdditionsSettings";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { enable, disable, isEnabled } from "@tauri-apps/plugin-autostart";
@@ -7,6 +8,7 @@ import type { UpdateCheckResult } from "../updater";
 import { useSettingsSync } from "../hooks/useSettingsSync";
 import { reloadIfMirrorWasStale } from "../hooks/settingsMirror";
 import { hexToHsl } from "../theme";
+import { normalizeNotchMode } from "../myfinder";
 import type { WidgetConfig } from "./types";
 import {
 	parseHiddenAgents,
@@ -16,6 +18,39 @@ import {
 
 function readBool(val: string | null): boolean {
 	return val === "true";
+}
+
+/**
+ * Continuous controls (sliders, the colour picker) emit a value per pixel.
+ * The visible state still updates on every event; this coalesces the persisted
+ * writes per key and flushes the last value on release and on unmount, so the
+ * file never trails the control by more than one interval.
+ */
+function useThrottledSaves(save: (key: string, value: string) => void, intervalMs = 150) {
+	const saveRef = useRef(save);
+	saveRef.current = save;
+	const pending = useRef(new Map<string, string>());
+	const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const flush = useCallback(() => {
+		if (timer.current) {
+			clearTimeout(timer.current);
+			timer.current = null;
+		}
+		if (pending.current.size === 0) return;
+		const entries = [...pending.current];
+		pending.current.clear();
+		for (const [key, value] of entries) saveRef.current(key, value);
+	}, []);
+	const queue = useCallback(
+		(key: string, value: string) => {
+			pending.current.set(key, value);
+			if (timer.current) return;
+			timer.current = setTimeout(flush, intervalMs);
+		},
+		[flush, intervalMs]
+	);
+	useEffect(() => flush, [flush]);
+	return queue;
 }
 
 export function useSettings() {
@@ -71,7 +106,9 @@ export function useSettings() {
 		left: ["cpu"],
 		right: ["net"]
 	});
-	const [notchMode, setNotchMode] = useState("fixed");
+	const [notchMode, setNotchMode] = useState(() =>
+		normalizeNotchMode(localStorage.getItem("bloom-notch-mode"))
+	);
 	const [notchEdgeDelay, setNotchEdgeDelay] = useState(() => {
 		const val = localStorage.getItem("bloom-notch-edge-delay");
 		return val !== null ? parseInt(val) : 200;
@@ -155,7 +192,7 @@ export function useSettings() {
 			apply(getVal("bloom-scale"), setScale, parseFloat);
 			apply(getVal("bloom-low-battery-threshold"), setLowBatteryThreshold, parseInt);
 
-			apply(getVal("bloom-notch-mode"), setNotchMode, (v) => (v === "auto-hide" ? "smart" : v));
+			apply(getVal("bloom-notch-mode"), setNotchMode, normalizeNotchMode);
 			apply(getVal("bloom-notch-edge-delay"), setNotchEdgeDelay, parseInt);
 
 			apply(getVal("bloom-theme-mode"), setThemeMode, (v) => v);
@@ -210,10 +247,15 @@ export function useSettings() {
 		return operation;
 	};
 
-	const dismissSaveError = () => {
-		sessionStorage.removeItem("bloom-settings-save-error");
+	const saveThrottled = useThrottledSaves((key, value) => {
+		void saveSetting(key, value);
+	});
+
+	const dismissSaveError = () => {		sessionStorage.removeItem("bloom-settings-save-error");
 		setSaveError(false);
 	};
+
+	const additions = useAdditionsSettings();
 
 	// ── Initialize on mount ──
 	useEffect(() => {
@@ -224,15 +266,15 @@ export function useSettings() {
 			.catch(() => {});
 
 		getVersion()
-			.then((ver) => setAppVersion(ver || "3.1.2"))
-			.catch(() => setAppVersion("3.1.2"));
+			.then((ver) => setAppVersion(ver))
+			.catch(() => setAppVersion(""));
 
 		checkForUpdates(false);
 	}, []);
 
 	// ── Sync settings from other windows ──
 	useSettingsSync({
-		"bloom-notch-mode": setNotchMode,
+		"bloom-notch-mode": (v) => setNotchMode(normalizeNotchMode(v)),
 		"bloom-notch-edge-delay": setNotchEdgeDelay,
 		"bloom-timer-sound-enabled": setTimerSoundEnabled,
 		"bloom-music-mode-enabled": setMusicModeEnabled,
@@ -457,23 +499,24 @@ export function useSettings() {
 
 	// ── Value setters ──
 	const setNotchModeValue = (newMode: string) => {
-		setNotchMode(newMode);
-		saveSetting("bloom-notch-mode", newMode);
+		const normalized = normalizeNotchMode(newMode);
+		setNotchMode(normalized);
+		saveSetting("bloom-notch-mode", normalized);
 	};
 
 	const handleNotchEdgeDelayChange = (val: number) => {
 		setNotchEdgeDelay(val);
-		saveSetting("bloom-notch-edge-delay", val.toString());
+		saveThrottled("bloom-notch-edge-delay", val.toString());
 	};
 
 	const handleThresholdChange = (val: number) => {
 		setLowBatteryThreshold(val);
-		saveSetting("bloom-low-battery-threshold", val.toString());
+		saveThrottled("bloom-low-battery-threshold", val.toString());
 	};
 
 	const handleScaleChange = (val: number) => {
 		setScale(val);
-		saveSetting("bloom-scale", val.toString());
+		saveThrottled("bloom-scale", val.toString());
 	};
 
 	const handleWidgetsChange = (config: WidgetConfig) => {
@@ -502,14 +545,14 @@ export function useSettings() {
 
 	const handleThemeColorChange = (color: string) => {
 		setThemeColor(color);
-		saveSetting("bloom-theme-color", color);
+		saveThrottled("bloom-theme-color", color);
 
 		try {
 			const hsl = hexToHsl(color);
 			setThemeSaturation(hsl.s / 100);
-			saveSetting("bloom-theme-saturation", String(hsl.s / 100));
+			saveThrottled("bloom-theme-saturation", String(hsl.s / 100));
 			setThemeBrightness(hsl.l / 100);
-			saveSetting("bloom-theme-brightness", String(hsl.l / 100));
+			saveThrottled("bloom-theme-brightness", String(hsl.l / 100));
 		} catch (e) {
 			console.error("Failed to parse custom color HSL:", e);
 		}
@@ -517,17 +560,17 @@ export function useSettings() {
 
 	const handleOpacityChange = (value: number) => {
 		setThemeOpacity(value);
-		saveSetting("bloom-theme-opacity", String(value));
+		saveThrottled("bloom-theme-opacity", String(value));
 	};
 
 	const handleSaturationChange = (value: number) => {
 		setThemeSaturation(value);
-		saveSetting("bloom-theme-saturation", String(value));
+		saveThrottled("bloom-theme-saturation", String(value));
 	};
 
 	const handleBrightnessChange = (value: number) => {
 		setThemeBrightness(value);
-		saveSetting("bloom-theme-brightness", String(value));
+		saveThrottled("bloom-theme-brightness", String(value));
 	};
 
 	// ── Reset to defaults ──
@@ -651,6 +694,7 @@ export function useSettings() {
 		toggleMusicCompactNotch,
 		shelfPersist,
 		toggleShelfPersist,
+		additions,
 		mediaLayout,
 		toggleMediaLayout,
 		mediaAmbienceEnabled,

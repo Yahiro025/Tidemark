@@ -172,7 +172,7 @@ func shot(dir string) int {
 			{ID: "claude", State: quota.OK, Used: 70, Plan: "Pro", Windows: []quota.Window{{Label: "5h", Used: 19}, {Label: "week", Used: 70}}, Reset: "5h resets in 12m", PillReset: "12m"},
 			{ID: "kiro", State: quota.OK, Used: 3, Plan: "Free", Summary: "1.66 of 50 credits", ResetLabel: "1 Nov"},
 			{ID: "codex", State: quota.OK, Used: 14, Windows: []quota.Window{{Label: "5h", Used: 0}, {Label: "week", Used: 14}}},
-			{ID: "cursor", State: quota.OK, Used: 66, Plan: "Pro", Summary: "Plan usage", ResetLabel: "28 Oct"},
+			{ID: quota.ItemOpenDesign, State: quota.OK, Used: 25, Plan: "Go", Windows: []quota.Window{{Label: "5h", Used: 25}, {Label: "week", Used: 15}}},
 			{ID: "copilot", State: quota.OK, Used: 13, Plan: "Individual", Summary: "Premium interactions", ResetLabel: "1 Nov"},
 			{ID: "devin", State: quota.OK, Used: 38, Plan: "Pro", Windows: []quota.Window{{Label: "day", Used: 0}, {Label: "week", Used: 38}}, ResetLabel: "16:00"},
 			{ID: quota.ItemAntigravity, State: quota.OK, Used: 10, Groups: []quota.Group{{Name: "Gemini", Windows: []quota.Window{{Label: "5h", Used: 0}, {Label: "week", Used: 2}}}, {Name: "Claude / GPT", Windows: []quota.Window{{Label: "5h", Used: 0}, {Label: "week", Used: 10}}}}, Reset: "5h resets in 4h 59m", PillReset: "4h59m"},
@@ -182,7 +182,7 @@ func shot(dir string) int {
 		quota.ItemClaude:      {{Label: "5h", Value: "19% used", Reset: "resets in 12m"}, {Label: "Week", Value: "70% used", Reset: "resets in 3d 6h 0m"}},
 		quota.ItemKiro:        {{Label: "Credits", Value: "1.66 of 50 credits", Reset: "resets 2026-11-01"}},
 		quota.ItemCodex:       {{Label: "5h", Value: "0% used"}, {Label: "Week", Value: "14% used", Reset: "resets in 4d 2h 0m"}},
-		quota.ItemCursor:      {{Label: "Plan total", Value: "66% used", Reset: "resets at 28 Oct 08:00"}, {Label: "Auto", Value: "20% used", Reset: "resets at 28 Oct 08:00"}, {Label: "API", Value: "80% used", Reset: "resets at 28 Oct 08:00"}, {Label: "Plan", Value: "1234 of 2000 used", Reset: "resets at 28 Oct 08:00"}, {Label: "Overall", Value: "1500 of 3000 used", Reset: "resets at 28 Oct 08:00"}, {Label: "Team pooled", Value: "4000 of 10000 used", Reset: "resets at 28 Oct 08:00"}},
+		quota.ItemOpenDesign:  {{Label: "5h", Value: "25% used", Reset: "resets in 29m"}, {Label: "Week", Value: "15% used", Reset: "resets in 6d 4h"}},
 		quota.ItemCopilot:     {{Label: "premium", Value: "13% used · 26 of 200 used · 174 remaining", Reset: "resets 2026-11-01"}, {Label: "chat", Value: "Unlimited", Reset: "resets 2026-11-01"}, {Label: "completions", Value: "Unlimited", Reset: "resets 2026-11-01"}},
 		quota.ItemDevin:       {{Label: "Day", Value: "0% used", Reset: "resets in 8h 0m"}, {Label: "Week", Value: "38% used", Reset: "resets in 4d 8h 0m"}},
 		quota.ItemAntigravity: {{Label: "Gemini Models / 5h", Value: "0% used", Reset: "resets in 4h 59m"}, {Label: "Gemini Models / Week", Value: "2% used", Reset: "resets at 23 Oct 08:00"}, {Label: "Claude and GPT models / Week", Value: "10% used", Reset: "resets at 22 Oct 08:00"}},
@@ -331,9 +331,29 @@ func main() {
 	shotDir := flag.String("shot", "", "write pill/panel PNGs to DIR")
 	statuslineFlag := flag.Bool("claude-statusline", false, "receive Claude Code statusLine input")
 	installClaudeFeedFlag := flag.Bool("install-claude-feed", false, "connect Claude Code statusLine to Agent Quota")
+	installClaudeActivityFlag := flag.Bool("install-claude-activity", false, "install Claude Code activity hooks for Bloom")
+	uninstallClaudeActivityFlag := flag.Bool("uninstall-claude-activity", false, "uninstall Claude Code activity hooks for Bloom")
+	claudeActivityBridgeFlag := flag.Bool("claude-activity-bridge", false, "internal Claude Code activity hook bridge")
 	installTaskbar := flag.String("install-taskbar", "", "install the native taskbar host from MANIFEST")
 	taskbarStatus := flag.Bool("taskbar-status", false, "print native taskbar geometry and attachment state")
 	flag.Parse()
+	if *claudeActivityBridgeFlag {
+		os.Exit(runClaudeActivityBridge(os.Stdin))
+	}
+	if *installClaudeActivityFlag {
+		if err := installClaudeActivityHooks(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if *uninstallClaudeActivityFlag {
+		if err := uninstallClaudeActivityHooks(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *taskbarStatus {
 		win.EnableDPIAwareness()
 		data, _ := json.MarshalIndent(win.TaskbarStatus(), "", "  ")
@@ -417,7 +437,8 @@ func quotaServiceSelected(args []string) bool {
 // s.OnChanged. NewPoller fixes the changed callback before a Service can
 // exist, so the closure guards the nil and s is assigned before any Refresh
 // can run it. Serve returns on shutdown or when the parent's input ends; the
-// ticker stops with it.
+// ticker stops with it. Claude Code's account-bound usage cache is checked between ticks by
+// WatchClaudeConfig, which reads no provider and stops with the same done channel.
 func runQuotaService(r io.Reader, w io.Writer) error {
 	var s *quota.Service
 	visible := quota.NewVisibility()
@@ -440,6 +461,7 @@ func runQuotaService(r io.Reader, w io.Writer) error {
 			}
 		}
 	}()
+	go quota.WatchClaudeConfig(p, done)
 	err := quota.Serve(r, w, s)
 	close(done)
 	if err != nil {

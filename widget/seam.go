@@ -209,8 +209,6 @@ func seamBasis(it Item) string {
 	switch it.ID {
 	case quota.ItemKiro:
 		return "Credits"
-	case quota.ItemCursor:
-		return "Plan"
 	case quota.ItemCopilot:
 		return "Premium"
 	case quota.ItemGrokBot:

@@ -53,22 +53,23 @@ type ServiceDetail struct {
 // reported 0% is encoded while no percentage at all leaves the field absent;
 // the times and display strings are omitted while empty.
 type ServiceAgent struct {
-	ID         string          `json:"id"`
-	State      string          `json:"state"`
-	Busy       bool            `json:"busy"`
-	Used       *float64        `json:"used,omitempty"`
-	Detail     string          `json:"detail,omitempty"`
-	Err        string          `json:"err,omitempty"`
-	Help       string          `json:"help,omitempty"`
-	Plan       string          `json:"plan,omitempty"`
-	Summary    string          `json:"summary,omitempty"`
-	ResetLabel string          `json:"resetLabel,omitempty"`
-	Reset5h    time.Time       `json:"reset5h,omitzero"`
-	ObservedAt time.Time       `json:"observedAt,omitzero"`
-	LastGoodAt time.Time       `json:"lastGoodAt,omitzero"`
-	Windows    []ServiceWindow `json:"windows,omitempty"`
-	Groups     []ServiceGroup  `json:"groups,omitempty"`
-	Details    []ServiceDetail `json:"details,omitempty"`
+	ID           string          `json:"id"`
+	State        string          `json:"state"`
+	Busy         bool            `json:"busy"`
+	Used         *float64        `json:"used,omitempty"`
+	Detail       string          `json:"detail,omitempty"`
+	Err          string          `json:"err,omitempty"`
+	Help         string          `json:"help,omitempty"`
+	Plan         string          `json:"plan,omitempty"`
+	Summary      string          `json:"summary,omitempty"`
+	ResetLabel   string          `json:"resetLabel,omitempty"`
+	Reset5h      time.Time       `json:"reset5h,omitzero"`
+	ObservedAt   time.Time       `json:"observedAt,omitzero"`
+	LastGoodAt   time.Time       `json:"lastGoodAt,omitzero"`
+	Windows      []ServiceWindow `json:"windows,omitempty"`
+	Groups       []ServiceGroup  `json:"groups,omitempty"`
+	Details      []ServiceDetail `json:"details,omitempty"`
+	ResetCredits *ResetCredits   `json:"resetCredits,omitempty"`
 }
 
 // ServiceEvent is a child-to-parent line: ready (agents), snapshot (readings),
@@ -125,6 +126,15 @@ func EncodeEvent(e ServiceEvent) ([]byte, error) {
 				details[j] = d
 			}
 			r.Details = details
+		}
+		if r.ResetCredits != nil {
+			credits := *r.ResetCredits
+			credits.ObservedAt = credits.ObservedAt.UTC()
+			credits.Grants = slices.Clone(credits.Grants)
+			for j := range credits.Grants {
+				credits.Grants[j].ExpiresAt = credits.Grants[j].ExpiresAt.UTC()
+			}
+			r.ResetCredits = &credits
 		}
 		readings[i] = r
 	}

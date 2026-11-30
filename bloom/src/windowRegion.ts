@@ -60,6 +60,49 @@ export function notchPillBox(
 }
 
 /**
+ * Splits each rectangle at the anchored strip band of a taskbar on any edge.
+ * The part inside the band is clamped to the band, so the input region never
+ * extends past the painted slot; the part on the popup side of the edge
+ * passes whole, keeping hover cards and panels clickable where they paint.
+ * `band` is in window CSS pixels, like the rects. Output is whole pixels.
+ */
+export function constrainEdgeRegions(
+	rects: RegionRect[],
+	band: RegionRect,
+	edge: "bottom" | "top" | "left" | "right"
+): RegionRect[] {
+	return rects.flatMap((r) => {
+		const parts: RegionRect[] = [];
+		const insideX = Math.max(Math.floor(r.x), Math.floor(band.x));
+		const insideY = Math.max(Math.floor(r.y), Math.floor(band.y));
+		const insideRight = Math.min(Math.ceil(r.x + r.width), Math.ceil(band.x + band.width));
+		const insideBottom = Math.min(Math.ceil(r.y + r.height), Math.ceil(band.y + band.height));
+		if (insideRight > insideX && insideBottom > insideY) {
+			parts.push({ x: insideX, y: insideY, width: insideRight - insideX, height: insideBottom - insideY });
+		}
+		// The popup side: past the band along the edge's axis, full span.
+		if (edge === "top" || edge === "bottom") {
+			const y = Math.floor(edge === "top" ? Math.max(r.y, band.y + band.height) : r.y);
+			const bottom = Math.ceil(
+				edge === "top" ? r.y + r.height : Math.min(r.y + r.height, band.y)
+			);
+			const x = Math.floor(r.x);
+			const right = Math.ceil(r.x + r.width);
+			if (bottom > y && right > x) parts.push({ x, y, width: right - x, height: bottom - y });
+		} else {
+			const x = Math.floor(edge === "left" ? Math.max(r.x, band.x + band.width) : r.x);
+			const right = Math.ceil(
+				edge === "left" ? r.x + r.width : Math.min(r.x + r.width, band.x)
+			);
+			const y = Math.floor(r.y);
+			const bottom = Math.ceil(r.y + r.height);
+			if (right > x && bottom > y) parts.push({ x, y, width: right - x, height: bottom - y });
+		}
+		return parts;
+	});
+}
+
+/**
  * Calls `callback` whenever the window's device pixel ratio (the display
  * scale) changes. Returns a function that stops listening.
  */
@@ -102,13 +145,15 @@ export function measureElements(selectors: [string, number][]): RegionRect[] {
 export function createRegionSender(send: (rects: RegionRect[]) => void, holdMs = 700) {
 	let state: RegionState = { key: "", current: [], held: [] };
 	let latest: RegionRect[] = [];
+	let currentHoldMs = holdMs;
 	let timer: ReturnType<typeof setTimeout> | null = null;
-	const update = (wanted: RegionRect[]) => {
+	const update = (wanted: RegionRect[], nextHoldMs = currentHoldMs) => {
 		latest = wanted;
+		currentHoldMs = nextHoldMs;
 		const current = wanted
 			.map((r) => clipToWindow(r, window.innerWidth, window.innerHeight))
 			.filter((r): r is RegionRect => r !== null);
-		const next = nextRegion(state, current, performance.now(), holdMs, window.devicePixelRatio);
+		const next = nextRegion(state, current, performance.now(), currentHoldMs, window.devicePixelRatio);
 		state = next.state;
 		if (next.changed) send(next.rects);
 		if (timer) clearTimeout(timer);
@@ -141,7 +186,7 @@ export function nextRegion(
 	holdMs: number,
 	pixelRatio = 1
 ): { state: RegionState; rects: RegionRect[]; changed: boolean; nextExpiry: number | null } {
-	let held = state.held;
+	let held = holdMs === 0 ? [] : state.held;
 	if (state.current.length > 0 && regionKey(current) !== regionKey(state.current)) {
 		held = [...held, { rects: state.current, until: now + holdMs }];
 	}

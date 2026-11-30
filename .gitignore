@@ -9,12 +9,15 @@ agentquota.exe
 .gstack/
 .impeccable/
 .supabase/
-.scratch/
 .superpowers/
-.gstack/
-.debug-launch/
 # Local agent tool state (session logs and imported preferences)
 .qoder/
 .commandcode/
+.claude/
+.freebuff/
+# Local run outputs
+reports/
+research_notes/
+test-results/
 # Stale build output; the helper builds to agentquota.exe
 agent-quota.exe

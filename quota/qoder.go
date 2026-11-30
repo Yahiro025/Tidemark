@@ -200,7 +200,28 @@ func ParseQoderUsage(text string, now time.Time) Reading {
 	// Otherwise userQuota percentage * 100.
 	// If userQuota is missing, fall back to totalUsagePercentage * 100.
 	var headlineUsed *float64
-	var details []Detail
+	var details, balanceDetails []Detail
+	usageType := strOf(qoderUsage, "usageType")
+	appendBalance := func(label string, quota core.JSON, used, total *float64) {
+		unit := strOf(quota, "unit")
+		if unit != nil && !strings.EqualFold(*unit, "credits") ||
+			unit == nil && (usageType == nil || !strings.EqualFold(*usageType, "credits")) {
+			return
+		}
+		if remaining := numOf(quota, "remaining"); remaining != nil {
+			if d, ok := creditsRemainingDetail(label, *remaining); ok {
+				balanceDetails = append(balanceDetails, d)
+				return
+			}
+		}
+		if used == nil || total == nil || !validCreditAmount(*used) ||
+			!validCreditAmount(*total) || *used > *total {
+			return
+		}
+		if d, ok := creditsRemainingDetail(label, *total-*used); ok {
+			balanceDetails = append(balanceDetails, d)
+		}
+	}
 
 	userQuota, hasUserQuota := objOf(qoderUsage, "userQuota")
 	if hasUserQuota {
@@ -227,6 +248,7 @@ func ParseQoderUsage(text string, now time.Time) Reading {
 			Label: "Plan credits",
 			Value: valStr,
 		})
+		appendBalance("Plan", userQuota, usedVal, totalVal)
 	}
 
 	if addOnQuota, hasAddOn := objOf(qoderUsage, "addOnQuota"); hasAddOn {
@@ -252,6 +274,7 @@ func ParseQoderUsage(text string, now time.Time) Reading {
 			Label: "Add-on credits",
 			Value: valStr,
 		})
+		appendBalance("Add-on", addOnQuota, usedVal, totalVal)
 	}
 
 	if headlineUsed == nil {
@@ -296,6 +319,7 @@ func ParseQoderUsage(text string, now time.Time) Reading {
 			Value: endsLabel,
 		})
 	}
+	details = append(details, balanceDetails...)
 
 	plan := ""
 	if ut := strOf(qoderUsage, "userType"); ut != nil && *ut != "" {

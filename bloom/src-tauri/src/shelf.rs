@@ -15,7 +15,7 @@ use windows::core::{implement, Ref, BOOL};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, POINTL};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{
-    CoInitializeEx, IDataObject, COINIT_APARTMENTTHREADED, DVASPECT_CONTENT, FORMATETC,
+    CoInitializeEx, IDataObject, COINIT_APARTMENTTHREADED, DVASPECT_CONTENT, FORMATETC, STGMEDIUM,
     TYMED_HGLOBAL,
 };
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
@@ -24,7 +24,7 @@ use windows::Win32::System::Ole::{
     CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE,
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
-use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::EnumChildWindows;
 
 /// Upper bound on accepted text drops (~128k UTF-16 units). Anything larger is
@@ -40,7 +40,7 @@ static SHELF_DROP_TARGETS: Mutex<Option<TargetStore>> = Mutex::new(None);
 
 /// What a drag carries that we accept.
 enum DragPayload {
-    Files(Vec<String>, HDROP),
+    Files(Vec<String>),
     Text(String),
 }
 
@@ -56,14 +56,19 @@ impl ShelfDropTarget {
     /// Files first (CF_HDROP), then selected text (CF_UNICODETEXT). `None` when
     /// the drag carries neither.
     unsafe fn extract(data: &IDataObject) -> Option<DragPayload> {
-        if let Some((paths, hdrop)) = unsafe { Self::extract_files(data) } {
-            return Some(DragPayload::Files(paths, hdrop));
+        if let Some(paths) = unsafe { Self::extract_files(data) } {
+            return Some(DragPayload::Files(paths));
         }
         unsafe { Self::extract_text(data) }.map(DragPayload::Text)
     }
 
     /// Reads CF_HDROP from the drag data. `None` when the drag carries no files.
-    unsafe fn extract_files(data: &IDataObject) -> Option<(Vec<String>, HDROP)> {
+    ///
+    /// `GetData` transfers ownership of the returned medium, so it is released
+    /// with [`ReleaseStgMedium`] exactly once, including when the payload is
+    /// empty or the medium type is unexpected. `DragFinish` is only valid for
+    /// an `HDROP` taken from `WM_DROPFILES`, not for an OLE data object.
+    unsafe fn extract_files(data: &IDataObject) -> Option<Vec<String>> {
         let format = FORMATETC {
             cfFormat: CF_HDROP.0,
             ptd: std::ptr::null_mut(),
@@ -71,11 +76,21 @@ impl ShelfDropTarget {
             lindex: -1,
             tymed: TYMED_HGLOBAL.0 as u32,
         };
-        let medium = data.GetData(&format).ok()?;
+        let mut medium = data.GetData(&format).ok()?;
+        let paths = unsafe { Self::read_files(&medium) };
+        unsafe { ReleaseStgMedium(&mut medium) };
+        paths
+    }
+
+    /// Copies file names out of an obtained `TYMED_HGLOBAL` medium. The caller
+    /// keeps ownership of `medium` and must release it.
+    unsafe fn read_files(medium: &STGMEDIUM) -> Option<Vec<String>> {
+        if medium.tymed != TYMED_HGLOBAL.0 as u32 {
+            return None;
+        }
         let hdrop = HDROP(medium.u.hGlobal.0 as _);
         let count = DragQueryFileW(hdrop, 0xFFFFFFFF, None);
         if count == 0 {
-            unsafe { DragFinish(hdrop) };
             return None;
         }
         let mut paths = Vec::with_capacity(count as usize);
@@ -85,7 +100,7 @@ impl ShelfDropTarget {
             DragQueryFileW(hdrop, i, Some(&mut buf));
             paths.push(String::from_utf16_lossy(&buf[..len]));
         }
-        Some((paths, hdrop))
+        Some(paths)
     }
 
     /// Reads CF_UNICODETEXT (selected text dragged from another app). `None`
@@ -99,6 +114,10 @@ impl ShelfDropTarget {
             tymed: TYMED_HGLOBAL.0 as u32,
         };
         let mut medium = data.GetData(&format).ok()?;
+        if medium.tymed != TYMED_HGLOBAL.0 as u32 {
+            ReleaseStgMedium(&mut medium);
+            return None;
+        }
         let ptr = GlobalLock(medium.u.hGlobal) as *const u16;
         if ptr.is_null() {
             ReleaseStgMedium(&mut medium);
@@ -165,12 +184,11 @@ impl IDropTarget_Impl for ShelfDropTarget_Impl {
 
         let point = unsafe { self.client_point(pt) };
         match payload {
-            DragPayload::Files(paths, hdrop) => {
+            DragPayload::Files(paths) => {
                 let _ = self.app.emit(
                     "shelf-drag-enter",
                     serde_json::json!({ "paths": paths, "position": { "x": point.x, "y": point.y } }),
                 );
-                unsafe { DragFinish(hdrop) };
             }
             DragPayload::Text(text) => {
                 let _ = self.app.emit(
@@ -213,11 +231,10 @@ impl IDropTarget_Impl for ShelfDropTarget_Impl {
                 .as_ref()
                 .and_then(|data| unsafe { ShelfDropTarget::extract(data) });
             match payload {
-                Some(DragPayload::Files(paths, hdrop)) => {
+                Some(DragPayload::Files(paths)) => {
                     let _ = self
                         .app
                         .emit("shelf-drag-drop", serde_json::json!({ "paths": paths }));
-                    unsafe { DragFinish(hdrop) };
                 }
                 Some(DragPayload::Text(text)) => {
                     let _ = self
@@ -247,9 +264,12 @@ pub fn setup(app: &AppHandle) {
     }
 
     unsafe extern "system" fn child_proc(child: HWND, lparam: LPARAM) -> BOOL {
-        let ctx = &mut *(lparam.0 as *mut Ctx);
-        unsafe { inject(child, &ctx.app, &mut ctx.targets) };
-        BOOL(1)
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let ctx = &mut *(lparam.0 as *mut Ctx);
+            unsafe { inject(child, &ctx.app, &mut ctx.targets) };
+            BOOL(1)
+        }))
+        .unwrap_or(BOOL(0))
     }
 
     unsafe {

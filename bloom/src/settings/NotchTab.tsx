@@ -14,6 +14,8 @@ import { SettingRow } from "./SettingRow";
 import { StatusWidgetConfig } from "../components/StatusWidgetConfig";
 import { agentName, QUOTA_AGENT_IDS } from "../quota/marks";
 import type { WidgetConfig } from "./types";
+import type { AdditionsSettingsController } from "../additions/additionsTypes";
+import { AdditionsSettingsSection } from "../additions/AdditionsSettingsSection";
 
 interface NotchTabProps {
 	notchMode: string;
@@ -34,6 +36,7 @@ interface NotchTabProps {
 	toggleMusicCompactNotch: () => void;
 	shelfPersist: boolean;
 	toggleShelfPersist: () => void;
+	additions: AdditionsSettingsController;
 	mediaLayout: "classic" | "compact";
 	toggleMediaLayout: (layout: "classic" | "compact") => void;
 	mediaAmbienceEnabled: boolean;
@@ -63,6 +66,7 @@ export function NotchTab({
 	toggleMusicCompactNotch,
 	shelfPersist,
 	toggleShelfPersist,
+	additions,
 	mediaLayout,
 	toggleMediaLayout,
 	mediaAmbienceEnabled,
@@ -247,6 +251,8 @@ export function NotchTab({
 					</label>
 				</SettingRow>
 			</div>
+
+			<AdditionsSettingsSection controller={additions} />
 
 			<div className="setting-group-label">Widgets</div>
 			<div className="setting-group">

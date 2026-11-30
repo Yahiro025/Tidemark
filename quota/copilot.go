@@ -61,7 +61,7 @@ func ParseCopilot(text string, now time.Time) Reading {
 	}
 	top := -1.0
 	detailEnt := ""
-	var details []Detail
+	var details, balances []Detail
 	var observedAt time.Time
 	unlimited := 0
 	for _, p := range props {
@@ -114,8 +114,13 @@ func ParseCopilot(text string, now time.Time) Reading {
 					}
 				}
 			}
-			if credits != nil {
+			if credits != nil && validCreditAmount(*credits) {
 				facts = append(facts, strconv.FormatFloat(*credits, 'f', -1, 64)+" used")
+				if remaining != nil {
+					if d, ok := creditsRemainingDetail(capital(shortEnt(p.Key)), *remaining); ok {
+						balances = append(balances, d)
+					}
+				}
 			}
 			if entitlement != nil {
 				facts = append(facts, strconv.FormatFloat(*entitlement, 'f', -1, 64)+" entitlement")
@@ -164,7 +169,7 @@ func ParseCopilot(text string, now time.Time) Reading {
 		if plan != "" {
 			r.Detail = plan + " · Unlimited"
 		}
-		r.Plan, r.Summary, r.Details = plan, "Unlimited", details
+		r.Plan, r.Summary, r.Details = plan, "Unlimited", append(details, balances...)
 		r.ObservedAt = observedAt
 		r.ResetLabel = strings.TrimPrefix(resetText, " · resets ")
 		return r
@@ -175,7 +180,7 @@ func ParseCopilot(text string, now time.Time) Reading {
 	}
 	r := newReading(top, detail+detailEnt+resetText)
 	r.Plan, r.Summary = plan, detailEnt
-	r.Details = details
+	r.Details = append(details, balances...)
 	r.ObservedAt = observedAt
 	r.ResetLabel = strings.TrimPrefix(resetText, " · resets ")
 	return r

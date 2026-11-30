@@ -1,0 +1,513 @@
+/* Phase 3: the quota strip sits on the Windows taskbar as its own matte
+   graphite capsule. The host still reports the taskbar's tone, but the strip
+   keeps one graphite identity on both: a deeper graphite on a light bar, a
+   lifted graphite on a dark bar, with light ink throughout. */
+
+.taskbar-root {
+	position: fixed;
+	inset: 0;
+	pointer-events: none;
+	/* The taskbar host sits outside `.bloom`, so it inherits no font. Use the
+	   same compact Inter voice as the MyDockFinder bar and menu. */
+	font:
+		12px/1.4 "Inter",
+		sans-serif;
+	font-variant-numeric: tabular-nums;
+}
+
+/* Only the strip, its popups, and the cards they raise take input. */
+.taskbar-root .taskbar-strip,
+.taskbar-root .taskbar-popup,
+.taskbar-root .status-tooltip {
+	pointer-events: auto;
+}
+
+.taskbar-root.taskbar-dark {
+	--tb-surface: rgba(250, 248, 245, 0.96);
+	--tb-surface-solid: #faf8f5;
+	--tb-edge: rgba(28, 25, 23, 0.1);
+	--tb-ink: #1c1917;
+	--tb-ink-muted: #57534e;
+	--tb-strip-surface: #faf8f5;
+	--tb-strip-edge: rgba(28, 25, 23, 0.1);
+	--tb-strip-ink: #1c1917;
+	--tb-strip-ink-muted: #57534e;
+	--tb-strip-amber: #b45309;
+	--tb-strip-red: #dc2626;
+	--quota-mark-ink: #18181b;
+	--quota-mark-muted-ink: #52525b;
+	--quota-mark-inner-ink: #9ca3af;
+	--quota-mark-mono-filter: brightness(0) opacity(0.92);
+	/* Ring tracks, tooltips, and the hover card mix from these. */
+	--bloom-text: #1c1917;
+	--bloom-text-muted: #57534e;
+	--bloom-bg-expanded: #faf8f5;
+	--usage-normal-text: #15803d;
+	--usage-warning-text: #b45309;
+	--usage-critical-text: #dc2626;
+}
+
+.taskbar-root.taskbar-light {
+	--tb-surface: rgba(250, 248, 245, 0.96);
+	--tb-surface-solid: #faf8f5;
+	--tb-edge: rgba(28, 25, 23, 0.1);
+	--tb-ink: #1c1917;
+	--tb-ink-muted: #57534e;
+	--tb-strip-surface: #faf8f5;
+	--tb-strip-edge: rgba(28, 25, 23, 0.1);
+	--tb-strip-ink: #1c1917;
+	--tb-strip-ink-muted: #57534e;
+	--tb-strip-amber: #b45309;
+	--tb-strip-red: #dc2626;
+	--quota-mark-ink: #18181b;
+	--quota-mark-muted-ink: #52525b;
+	--quota-mark-inner-ink: #9ca3af;
+	--quota-mark-mono-filter: brightness(0) opacity(0.92);
+	--bloom-text: #1c1917;
+	--bloom-text-muted: #57534e;
+	--bloom-bg-expanded: #faf8f5;
+	--usage-normal-text: #15803d;
+	--usage-warning-text: #b45309;
+	--usage-critical-text: #dc2626;
+}
+
+/* One housing capsule, sized and placed by the layout helpers in
+   taskbar.ts. Content clamps inside the slot, so no overflow at any width,
+   including a 320px slot. The strip itself must not clip: hover cards and
+   the expanded panel are absolutely positioned children that open away
+   from the edge, outside the capsule. */
+.taskbar-strip {
+	position: absolute;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	min-width: 0;
+	max-width: 100%;
+	border-radius: 12px;
+	background: transparent;
+	color: var(--tb-strip-ink);
+	overflow: visible;
+	--bloom-text: var(--tb-ink);
+	--bloom-text-muted: var(--tb-ink-muted);
+	--bloom-bg-expanded: var(--tb-surface-solid);
+}
+
+/* The painted capsule wraps only visible controls and marks so hidden hover
+   controls never inflate dead empty margins at rest. */
+.taskbar-pill {
+	position: relative;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	height: calc(100% - 8px);
+	padding: 0 4px;
+	box-sizing: border-box;
+	border-radius: 12px;
+	background: var(--tb-strip-surface);
+	box-shadow:
+		inset 0 0 0 1px var(--tb-strip-edge),
+		0 1px 2px rgba(28, 25, 23, 0.06);
+}
+
+.taskbar-strip.vertical {
+	flex-direction: column;
+}
+
+.taskbar-strip.vertical .taskbar-pill {
+	flex-direction: column;
+	width: calc(100% - 8px);
+	height: 100%;
+	padding: 4px 0;
+	border-radius: 12px;
+}
+
+/* Segments: each agent is a 42px-wide ring target at rest that expands
+   inline on hover/focus to reveal its name and 5h/weekly usage limits. */
+.taskbar-strip .notch-quota-mark,
+.taskbar-strip .quota-dot {
+	position: relative;
+	z-index: 1;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	min-width: 42px;
+	min-height: 40px;
+	height: 100%;
+	padding: 0 4px;
+	gap: 0;
+	box-sizing: border-box;
+	border: 0;
+	border-radius: 8px;
+	background: transparent;
+	color: var(--tb-strip-ink);
+	cursor: pointer;
+	flex: none;
+	transition:
+		transform 90ms ease,
+		padding-right 200ms cubic-bezier(0.22, 1, 0.36, 1),
+		background-color 150ms ease;
+}
+
+/* The "+N folded" counter is one compact segment; the fit reserves exactly
+   this width so the strip's two sides stay centered. */
+.taskbar-strip .quota-seg-more {
+	position: relative;
+	z-index: 1;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 30px;
+	min-width: 30px;
+	min-height: 40px;
+	height: 100%;
+	padding: 0;
+	border: 0;
+	border-radius: 8px;
+	background: transparent;
+	color: var(--tb-strip-ink);
+	cursor: pointer;
+	flex: none;
+	transition: transform 90ms ease;
+}
+
+@media (hover: hover) {
+	.taskbar-strip .notch-quota-mark:hover,
+	.taskbar-strip .quota-dot:hover,
+	.taskbar-strip .quota-seg-more:hover {
+		color: var(--tb-strip-ink);
+		background: rgba(28, 25, 23, 0.06);
+	}
+
+	.taskbar-strip .notch-quota-mark.selected:hover {
+		background: rgba(28, 25, 23, 0.06);
+	}
+
+	.taskbar-strip:not(.vertical) .notch-quota-mark:hover {
+		padding-right: 8px;
+	}
+
+	.taskbar-strip:not(.vertical) .notch-quota-mark:hover .quota-seg-reveal {
+		grid-template-columns: 1fr;
+		opacity: 1;
+		margin-left: 8px;
+	}
+}
+
+.taskbar-strip:not(.vertical) .notch-quota-mark:focus-visible {
+	padding-right: 8px;
+}
+
+.taskbar-strip:not(.vertical) .notch-quota-mark:focus-visible .quota-seg-reveal {
+	grid-template-columns: 1fr;
+	opacity: 1;
+	margin-left: 8px;
+}
+
+.taskbar-strip .notch-quota-mark:active,
+.taskbar-strip .quota-dot:active,
+.taskbar-strip .quota-seg-more:active {
+	transform: scale(0.97);
+}
+
+.taskbar-strip button .qs-ring,
+.taskbar-strip button .qs-ring-svg {
+	width: 32px;
+	height: 32px;
+}
+
+.taskbar-strip .qs-mark {
+	inset: 4px;
+}
+
+.taskbar-strip .qs-ring-track {
+	stroke: rgba(24, 24, 27, 0.11);
+	stroke-width: 2.2;
+}
+
+.taskbar-strip .qs-ring-fill {
+	stroke-width: 2.2;
+}
+
+.taskbar-strip .qs-ring-fill[data-band="green"] {
+	stroke: #10b981;
+}
+
+.taskbar-strip .qs-ring-fill[data-band="amber"] {
+	stroke: #f97316;
+}
+
+.taskbar-strip .qs-ring-fill[data-band="red"] {
+	stroke: #dc2626;
+}
+
+/* The arc under the pointer lifts slightly, so the focused card and the
+   hovered track name the same window. */
+.taskbar-strip .qs-ring-svg[data-hot="upper"] .qs-ring-track[data-arc="upper"],
+.taskbar-strip .qs-ring-svg[data-hot="upper"] .qs-ring-fill.qs-ring-upper,
+.taskbar-strip .qs-ring-svg[data-hot="lower"] .qs-ring-track[data-arc="lower"],
+.taskbar-strip .qs-ring-svg[data-hot="lower"] .qs-ring-fill.qs-ring-lower {
+	stroke-width: 2.9;
+}
+
+.taskbar-strip .qs-ring-track,
+.taskbar-strip .qs-ring-fill {
+	transition: stroke-width 120ms ease;
+}
+
+.taskbar-strip .notch-quota-mark[data-state="failed"] .qs-ring-track {
+	stroke: #ff453a66;
+}
+
+.taskbar-strip .notch-quota-mark[data-state="waiting"] .qs-mark {
+	opacity: 0.5;
+}
+
+/* Selection is a crisp terracotta underline anchored below the active ring,
+   matching the reference pill so it never crowds adjacent usage digits. */
+.taskbar-strip .notch-quota-mark.selected {
+	background: transparent;
+}
+
+.taskbar-strip .notch-quota-mark.selected .qs-ring::before {
+	content: "";
+	position: absolute;
+	left: 50%;
+	bottom: -2px;
+	width: 14px;
+	height: 2px;
+	transform: translateX(-50%);
+	border-radius: 999px;
+	background: #c2410c;
+	pointer-events: none;
+}
+
+.taskbar-strip.vertical .notch-quota-mark.selected .qs-ring::before {
+	left: -2px;
+	top: 50%;
+	bottom: auto;
+	width: 2px;
+	height: 14px;
+	transform: translateY(-50%);
+}
+
+.taskbar-strip .quota-seg-reveal {
+	display: grid;
+	grid-template-columns: 0fr;
+	opacity: 0;
+	margin-left: 0;
+	pointer-events: none;
+	transition:
+		grid-template-columns 200ms cubic-bezier(0.22, 1, 0.36, 1),
+		opacity 150ms ease,
+		margin-left 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.taskbar-strip .quota-seg-reveal-inner {
+	overflow: hidden;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	justify-content: center;
+	gap: 2px;
+	white-space: nowrap;
+}
+
+.taskbar-strip .quota-seg-name {
+	font-size: 10.5px;
+	font-weight: 600;
+	line-height: 1.15;
+	color: var(--tb-strip-ink);
+}
+
+.taskbar-strip .quota-seg-limits {
+	display: inline-flex;
+	align-items: baseline;
+	gap: 4px;
+	font-size: 10.5px;
+	line-height: 1.15;
+	font-variant-numeric: tabular-nums;
+}
+
+.taskbar-strip .quota-seg-limit {
+	display: inline-flex;
+	align-items: baseline;
+	gap: 2px;
+}
+
+.taskbar-strip .quota-seg-sep {
+	color: rgba(28, 25, 23, 0.28);
+	margin-right: 2px;
+}
+
+.taskbar-strip .quota-seg-win {
+	font-size: 9.5px;
+	font-weight: 500;
+	color: var(--tb-strip-ink-muted);
+}
+
+.taskbar-strip .quota-seg-num {
+	font-size: 10.5px;
+	font-weight: 600;
+	color: var(--usage-normal-text);
+}
+
+.taskbar-strip .quota-seg-num[data-band="amber"] {
+	color: var(--tb-strip-amber);
+}
+
+.taskbar-strip .quota-seg-num[data-band="red"] {
+	color: var(--tb-strip-red);
+}
+
+.taskbar-strip .quota-seg-status {
+	font-size: 10px;
+	font-weight: 500;
+	color: var(--tb-strip-ink-muted);
+}
+
+.taskbar-strip .quota-seg-status[data-state="failed"] {
+	color: var(--tb-strip-red);
+}
+
+.taskbar-strip .quota-seg-more {
+	font-size: 11px;
+	font-weight: 600;
+	color: var(--tb-strip-ink-muted);
+}
+
+.taskbar-strip .quota-dot {
+	border-radius: 50%;
+}
+
+.taskbar-strip .quota-dot::before {
+	content: "";
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
+	background: #9898a0;
+}
+
+.taskbar-strip .quota-dot[data-band="green"]::before {
+	background: #32d74b;
+}
+
+.taskbar-strip .quota-dot[data-band="amber"]::before {
+	background: #ffd60a;
+}
+
+.taskbar-strip .quota-dot[data-band="red"]::before {
+	background: #ff453a;
+}
+
+/* Vertical stacked marks fill the strip's thickness; one row per agent. */
+.taskbar-strip.vertical .notch-quota-item,
+.taskbar-strip.vertical .quota-seg-more {
+	width: 100%;
+}
+
+/* Focus ring for keyboard users, matching the notch strip. */
+.taskbar-strip button:focus-visible {
+	outline: 2px solid var(--tb-strip-ink);
+	outline-offset: 2px;
+	border-radius: 8px;
+}
+
+/* Hover cards bridge the gap between the mark and the card so the pointer
+   never crosses a hole; "above" is the bottom-edge taskbar's side. */
+.notch-quota-item[data-tooltip-side="above"]::after {
+	position: absolute;
+	z-index: 19;
+	content: "";
+	pointer-events: auto;
+	bottom: 100%;
+	left: 0;
+	width: 100%;
+	height: var(--quota-tooltip-offset, 0px);
+}
+
+/* The expanded quota space adopts the MyDockFinder dropdown's panel look:
+   one 16px surface, a hairline border, no drop shadow (the native region is
+   exact), and the bar's own tone behind a 24px blur. No scrollbar chrome;
+   the panel sizes to the quota content, capped inside the window. */
+.taskbar-popup {
+	position: absolute;
+	z-index: 30;
+	border-radius: 16px;
+	background: var(--bloom-bg-expanded, var(--tb-surface-solid));
+	border: 1px solid color-mix(in srgb, var(--bloom-text) 18%, transparent);
+	box-shadow: none;
+	backdrop-filter: blur(24px);
+	-webkit-backdrop-filter: blur(24px);
+	color: var(--tb-ink);
+	overflow: auto;
+	scrollbar-width: none;
+	overscroll-behavior: contain;
+	--bloom-text: var(--tb-ink);
+	--bloom-text-muted: var(--tb-ink-muted);
+	--bloom-bg: var(--tb-surface-solid);
+}
+
+.taskbar-popup::-webkit-scrollbar {
+	display: none;
+}
+
+.taskbar-root.taskbar-light .taskbar-popup {
+	background: #faf8f5;
+	border: 1px solid rgba(28, 25, 23, 0.12);
+	color: #1c1917;
+}
+
+.taskbar-popup .qs {
+	background: transparent;
+}
+
+.taskbar-strip .notch-quota-mark[data-pet-state="out"] .qs-mark {
+	opacity: 0.34;
+	transition: opacity 180ms ease-out;
+}
+
+.taskbar-strip .notch-quota-mark[data-pet-state="drop-hot"] {
+	background: rgba(255, 179, 64, 0.22);
+	box-shadow: inset 0 0 0 1.5px rgba(255, 179, 64, 0.78);
+	transform: scale(1.08);
+	transition: transform 140ms ease-out, background 140ms ease-out;
+}
+
+.taskbar-strip .notch-quota-mark[data-pet-state="pop"] {
+	animation: taskbar-pet-pop 220ms ease-out;
+}
+
+@keyframes taskbar-pet-pop {
+	0% {
+		transform: scale(1);
+	}
+	45% {
+		transform: scale(1.12);
+	}
+	100% {
+		transform: scale(1);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.taskbar-strip .notch-quota-mark,
+	.taskbar-strip .notch-quota-mark .qs-mark,
+	.taskbar-strip .quota-seg-reveal,
+	.taskbar-strip .quota-dot,
+	.taskbar-strip .quota-seg-more,
+	.taskbar-strip .qs-ring-track,
+	.taskbar-strip .qs-ring-fill {
+		transition: none;
+	}
+
+	.taskbar-strip .notch-quota-mark[data-pet-state="pop"] {
+		animation: none;
+	}
+
+	.taskbar-strip .notch-quota-mark:active,
+	.taskbar-strip .quota-dot:active,
+	.taskbar-strip .quota-seg-more:active {
+		transform: none;
+	}
+}

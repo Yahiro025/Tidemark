@@ -377,3 +377,51 @@ func TestClaudeFallsBackToPersistedSnapshotsAndChoosesNewestSource(t *testing.T)
 		t.Fatalf("Claude(later) with recorded OAuth snapshot = %#v, want 78%%", gotOAuthSnap)
 	}
 }
+func TestClaudeConfigCachedFableUsageRequiresFreshAccountMatchedNamedLimit(t *testing.T) {
+	now := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
+	reset := now.Add(72 * time.Hour).Format(time.RFC3339)
+	tests := []struct {
+		name, oauthAccount, cacheAccount, displayName, kind, group, percent string
+		fetchedAt                                                           time.Time
+		wantFable                                                           bool
+	}{
+		{"verified", "account-a", "account-a", "Fable", "weekly_scoped", "weekly", "57", now, true},
+		{"unmatched account", "account-a", "account-b", "Fable", "weekly_scoped", "weekly", "57", now, false},
+		{"missing account", "", "", "Fable", "weekly_scoped", "weekly", "57", now, false},
+		{"stale", "account-a", "account-a", "Fable", "weekly_scoped", "weekly", "57", now.Add(-claudeSnapshotFresh - time.Second), false},
+		{"wrong model", "account-a", "account-a", "Other", "weekly_scoped", "weekly", "57", now, false},
+		{"wrong limit", "account-a", "account-a", "Fable", "daily", "weekly", "57", now, false},
+		{"invalid percent", "account-a", "account-a", "Fable", "weekly_scoped", "weekly", "101", now, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("CLAUDE_CONFIG_DIR", home)
+			body := fmt.Sprintf(`{"oauthAccount":{"accountUuid":%q,"organizationType":"claude_pro"},"cachedUsageUtilization":{"fetchedAtMs":%d,"accountUuid":%q,"utilization":{"five_hour":{"utilization":4,"resets_at":%q},"seven_day":{"utilization":8,"resets_at":%q},"limits":[{"kind":%q,"group":%q,"percent":%s,"resets_at":%q,"scope":{"model":{"id":null,"display_name":%q}}}]}}}`,
+				tc.oauthAccount, tc.fetchedAt.UnixMilli(), tc.cacheAccount,
+				reset, reset, tc.kind, tc.group, tc.percent, reset, tc.displayName)
+			if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, ok := claudeConfigCachedReading(now)
+			if tc.name == "unmatched account" {
+				if ok {
+					t.Fatalf("mismatched account cache accepted: %#v", got)
+				}
+				return
+			}
+			if !ok {
+				t.Fatal("cache has no base usage reading")
+			}
+			if (len(got.Details) == 3) != tc.wantFable {
+				t.Fatalf("details = %#v; want fable=%v", got.Details, tc.wantFable)
+			}
+			if tc.wantFable {
+				if len(got.Windows) != 2 || got.Windows[1].Used != 8 ||
+					got.Details[2].Label != "Weekly · Fable" || !got.Details[2].ResetAt.Equal(now.Add(72*time.Hour)) {
+					t.Fatalf("Fable cache usage = %#v", got)
+				}
+			}
+		})
+	}
+}

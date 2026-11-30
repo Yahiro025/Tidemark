@@ -27,8 +27,13 @@ pub fn hello_line(hidden: &[String]) -> String {
     format!("{{\"v\":1,\"op\":\"hello\",\"hidden\":{hidden}}}\n")
 }
 
-/// Tauri event carrying the readings array to the frontend.
+/// Tauri event carrying the readings array to the frontend. The payload is
+/// strictly the `QuotaAgent[]`, so helper availability travels separately.
 const EVENT_SNAPSHOT: &str = "quota-snapshot";
+
+/// Tauri event carrying the helper's availability to the frontend as
+/// `{ "unavailable": bool }`. Emitted only on a transition.
+const EVENT_STATUS: &str = "quota-helper-status";
 
 /// Settings key holding the agents the frontend has switched off, as a JSON
 /// array string. The helper needs it too: it is what stops the reads.
@@ -37,6 +42,17 @@ pub const HIDDEN_AGENTS_KEY: &str = "bloom-quota-hidden-agents";
 /// Breathing room between a helper exit and the next spawn, so a helper
 /// that dies on startup cannot tight-loop the supervisor thread.
 const RESTART_DELAY: Duration = Duration::from_secs(1);
+
+/// Ceiling for the restart backoff: a helper that keeps failing is retried
+/// once a minute instead of every second, but never abandoned.
+const MAX_RESTART_DELAY: Duration = Duration::from_secs(60);
+
+/// The delay after a failed run: double the current one, capped at
+/// [`MAX_RESTART_DELAY`]. The supervisor resets to [`RESTART_DELAY`] after
+/// any run that produced a snapshot.
+fn next_restart_delay(current: Duration) -> Duration {
+    current.saturating_mul(2).min(MAX_RESTART_DELAY)
+}
 
 /// The resting notch height in unscaled px — the same 420
 /// `change_notch_mode` multiplies by bloom scale and the monitor's scale
@@ -154,7 +170,8 @@ pub fn hidden_ids(value: &Value) -> Vec<String> {
 }
 
 fn current_hidden_ids() -> Vec<String> {
-    let value = crate::state::SETTINGS_CACHE.get()
+    let value = crate::state::SETTINGS_CACHE
+        .get()
         .and_then(|cache| cache.lock().ok()?.get(HIDDEN_AGENTS_KEY).cloned())
         .unwrap_or(Value::Null);
     hidden_ids(&value)
@@ -220,17 +237,41 @@ pub fn start(app: &AppHandle) {
 /// The spawn-read-restart loop. `state` outlives every child, which is what
 /// keeps the last snapshot on screen across restarts.
 fn supervise(app: &AppHandle) {
-    let exe = helper_exe();
     let mut state = HelperState::default();
+    let mut restart_delay = RESTART_DELAY;
+    let mut last_log: Option<String> = None;
     loop {
-        match run_once(&exe, app, &mut state) {
-            Ok(()) => crate::diagnostics::record("quota_helper", "helper exited"),
-            Err(err) => {
-                crate::diagnostics::record("quota_helper", &format!("helper failed: {err}"))
-            }
+        let mut saw_snapshot = false;
+        let message = match helper_exe() {
+            Ok(exe) => match run_once(&exe, app, &mut state, &mut saw_snapshot) {
+                Ok(()) => "helper exited".to_string(),
+                Err(err) => format!("helper failed: {err}"),
+            },
+            Err(err) => format!("helper unavailable: {err}"),
+        };
+        // One line per state transition: a helper that fails the same way
+        // every retry must not flood the diagnostics log.
+        if last_log.as_deref() != Some(message.as_str()) {
+            crate::diagnostics::record("quota_helper", &message);
+            last_log = Some(message);
         }
+
+        let was_unavailable = state.unavailable;
         note_exit(&mut state);
-        std::thread::sleep(RESTART_DELAY);
+        if state.unavailable && !was_unavailable {
+            let _ = app.emit(EVENT_STATUS, serde_json::json!({ "unavailable": true }));
+        }
+
+        // A snapshot proves the helper works; retry briskly after it goes.
+        // Otherwise back off exponentially, sleeping the current delay
+        // before doubling it for the next consecutive failure.
+        if saw_snapshot {
+            restart_delay = RESTART_DELAY;
+        }
+        std::thread::sleep(restart_delay);
+        if !saw_snapshot {
+            restart_delay = next_restart_delay(restart_delay);
+        }
     }
 }
 
@@ -271,20 +312,26 @@ fn helper_dir() -> PathBuf {
 }
 
 /// The helper Bloom spawns: the embedded worker, materialized into the
-/// private app folder. A write failure falls back to a bare name so the
-/// supervisor records the miss instead of panicking the notch open.
-fn helper_exe() -> PathBuf {
-    place_helper(&helper_dir(), EMBEDDED_HELPER).unwrap_or_else(|_| PathBuf::from("agentquota.exe"))
+/// private app folder. A write failure is returned to the supervisor, which
+/// backs off and retries, so a transient `%LOCALAPPDATA%` lock cannot
+/// permanently disable quota.
+pub(crate) fn helper_exe() -> std::io::Result<PathBuf> {
+    place_helper(&helper_dir(), EMBEDDED_HELPER)
 }
 
 /// One helper lifetime: spawn, say hello, consume stdout until EOF or bye,
 /// then reap. A kill is only sent on abnormal ends — after `bye` the child
 /// is already on its way out and killing it could interrupt its cleanup.
-fn run_once(exe: &Path, app: &AppHandle, state: &mut HelperState) -> std::io::Result<()> {
+fn run_once(
+    exe: &Path,
+    app: &AppHandle,
+    state: &mut HelperState,
+    saw_snapshot: &mut bool,
+) -> std::io::Result<()> {
     let hidden = current_hidden_ids();
     let agents = hello_line(&hidden);
     let mut child = helper_command(exe).spawn()?;
-    let result = pump(&mut child, app, state, &agents);
+    let result = pump(&mut child, app, state, saw_snapshot, &agents);
     if result.is_err() {
         let _ = child.kill();
     }
@@ -320,6 +367,7 @@ fn pump(
     child: &mut Child,
     app: &AppHandle,
     state: &mut HelperState,
+    saw_snapshot: &mut bool,
     agents: &str,
 ) -> std::io::Result<()> {
     // Parked at pump scope: when HELPER_STDIN is poisoned the pipe comes
@@ -333,9 +381,14 @@ fn pump(
     };
     for line in BufReader::new(stdout).lines() {
         let line = line?;
+        let was_unavailable = state.unavailable;
         match apply_line(state, &line) {
             Apply::Snapshot => {
+                *saw_snapshot = true;
                 let _ = app.emit(EVENT_SNAPSHOT, state.readings.clone());
+                if was_unavailable {
+                    let _ = app.emit(EVENT_STATUS, serde_json::json!({ "unavailable": false }));
+                }
             }
             // The message field is a reason, never a reading body, and the
             // protocol carries no credentials — it is safe to log.
@@ -524,6 +577,35 @@ mod tests {
     fn clamp_height_bounds_between_normal_and_monitor() {
         assert_eq!(clamp_height(2000, 1080), 1080);
         assert_eq!(clamp_height(0, 1080), NORMAL_HEIGHT);
+    }
+
+    #[test]
+    fn restart_delay_doubles_and_caps() {
+        assert_eq!(next_restart_delay(RESTART_DELAY), Duration::from_secs(2));
+        assert_eq!(
+            next_restart_delay(Duration::from_secs(2)),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            next_restart_delay(Duration::from_secs(30)),
+            MAX_RESTART_DELAY
+        );
+        assert_eq!(next_restart_delay(MAX_RESTART_DELAY), MAX_RESTART_DELAY);
+    }
+
+    #[test]
+    fn note_exit_sets_unavailable_only_without_readings() {
+        let mut empty = HelperState::default();
+        note_exit(&mut empty);
+        assert!(empty.unavailable);
+
+        let mut with_snapshot = HelperState {
+            readings: vec![serde_json::json!({ "id": "codex", "state": "ok" })],
+            unavailable: false,
+        };
+        note_exit(&mut with_snapshot);
+        assert!(!with_snapshot.readings.is_empty());
+        assert!(!with_snapshot.unavailable);
     }
 
     #[test]

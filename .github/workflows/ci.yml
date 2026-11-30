@@ -51,7 +51,7 @@ jobs:
         working-directory: bloom/src-tauri
 
       - name: Clippy
-        run: cargo clippy --locked --all-targets
+        run: cargo clippy --locked --all-targets -- -D warnings
         working-directory: bloom/src-tauri
 
       - name: Test frontend and connectors
@@ -71,7 +71,7 @@ jobs:
         working-directory: .
         run: |
           $root = @(Get-ChildItem -File -Filter *.go).FullName
-          $bad = gofmt -l $root quota internal widget
+          $bad = gofmt -l $root cmd quota internal widget
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($bad) {
             Write-Error ("Go files need formatting (run gofmt -w):`n" + ($bad -join "`n"))
@@ -81,6 +81,6 @@ jobs:
       - name: Test and vet Go
         working-directory: .
         run: |
-          go test -timeout 120s . ./quota ./internal/core ./internal/proc ./internal/raster ./internal/text ./internal/marks ./internal/win ./widget
+          go test -timeout 120s . ./cmd/quota-service ./quota ./internal/core ./internal/proc ./internal/raster ./internal/text ./internal/marks ./internal/win ./widget
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go vet . ./quota ./internal/core ./internal/proc ./internal/raster ./internal/text ./internal/marks ./internal/win ./widget
+          go vet . ./cmd/quota-service ./quota ./internal/core ./internal/proc ./internal/raster ./internal/text ./internal/marks ./internal/win ./widget

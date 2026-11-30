@@ -20,14 +20,14 @@ Usage is read from each agent's own local credentials and CLIs, then shown in th
 
 ## Operating Context
 
-Windows desktop. Bloom replaces the taskbar and draws a centered notch at the top of the primary monitor. The user works in Cursor and the other agents at the same time. Quota readings arrive from a helper process. Bloom no longer draws a clock because MyDockFinder's bar already shows one.
+Windows desktop. Bloom preserves the native Windows taskbar and draws a centered notch at the top of the primary monitor. The user works in Cursor and the other agents at the same time. Quota readings arrive from a helper process. Bloom no longer draws a clock because MyDockFinder's bar already shows one.
 
 ## Capabilities and Constraints
 
-- Agents: Claude, Kiro, Codex, Cursor, Copilot, Devin, Antigravity, Grok Bot, Command Code, and Qoder. A missing or failed reader shows as failed with a reason. The others keep working.
+- Agents: Claude, Kiro, Codex, Open Design, Copilot, Devin, Antigravity, Grok Bot, Command Code, Qoder, and OpenCode. A missing or failed reader shows as failed with a reason. The others keep working.
 - The only quota UI is the Bloom notch. Do not launch the floating `agentquota.exe` window.
 - The helper runs as `--quota-service` at `%LOCALAPPDATA%\com.sehaz.bloom\agentquota.exe`.
-- The Bloom he runs is `%LOCALAPPDATA%\Programs\Bloom\bloom.exe`. Closing it must restore the Windows taskbar through `restore_taskbar_and_exit`.
+- The Bloom he runs is `%LOCALAPPDATA%\bloom\bloom.exe`, as `bloom/scripts/dev-app.mjs` assumes. It keeps the native taskbar visible; closing still goes through `restore_taskbar_and_exit` to unregister AppBars and restore any legacy taskbar state cleanly.
 - The notch is focus-free: no activation, no Escape, no click-outside dismissal.
 - Credentials are read-only. They are not cached and not written to logs.
 - Quota rows are flat: a usage bar and percent beside the label, the reset on the right. The footer says "Just checked". There is no global "1 failed" count.

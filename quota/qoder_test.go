@@ -59,8 +59,8 @@ func TestQoderSuccessMapping(t *testing.T) {
 		t.Fatalf("ResetLabel = %q, want empty", r.ResetLabel)
 	}
 
-	if len(r.Details) != 3 {
-		t.Fatalf("details = %+v, want 3 details (plan, add-on, plan ends)", r.Details)
+	if len(r.Details) != 5 {
+		t.Fatalf("details = %+v, want usage, expiration, and two balances", r.Details)
 	}
 	if r.Details[0].Label != "Plan credits" || r.Details[0].Value != "72% used · 215 / 300 credits" {
 		t.Errorf("details[0] = %+v", r.Details[0])
@@ -71,9 +71,31 @@ func TestQoderSuccessMapping(t *testing.T) {
 	if r.Details[2].Label != "Plan ends" || !r.Details[2].ResetAt.IsZero() || r.Details[2].ResetText != "" || r.Details[2].Value == "" {
 		t.Errorf("details[2] = %+v", r.Details[2])
 	}
+	if r.Details[3].Label != "Plan credits remaining" || r.Details[3].Value != "85" {
+		t.Errorf("details[3] = %+v", r.Details[3])
+	}
+	if r.Details[4].Label != "Add-on credits remaining" || r.Details[4].Value != "288" {
+		t.Errorf("details[4] = %+v", r.Details[4])
+	}
 
 	if !strings.Contains(r.Detail, "Pro Trial") || !strings.Contains(r.Detail, "72% of plan") || !strings.Contains(r.Detail, " · ends ") || strings.Contains(r.Detail, "resets") {
 		t.Errorf("detail = %q", r.Detail)
+	}
+}
+
+func TestQoderBalanceRequiresCreditUnitAndPreservesZero(t *testing.T) {
+	raw := `{"qoderUsage":{"usageType":"credits","userQuota":{"unit":"credits","used":1,"total":1,"remaining":0},"addOnQuota":{"unit":"tokens","used":1,"total":2,"remaining":1}}}`
+	r := ParseQoderUsage(raw, time.Now())
+	if !r.OK() || len(r.Details) != 3 ||
+		r.Details[2] != (Detail{Label: "Plan credits remaining", Value: "0"}) {
+		t.Fatalf("Qoder details = %#v", r.Details)
+	}
+
+	raw = `{"qoderUsage":{"usageType":"credits","userQuota":{"unit":"credits","used":2,"total":9},"addOnQuota":{"unit":"tokens","used":1,"total":2}}}`
+	r = ParseQoderUsage(raw, time.Now())
+	if !r.OK() || len(r.Details) != 3 ||
+		r.Details[2] != (Detail{Label: "Plan credits remaining", Value: "7"}) {
+		t.Fatalf("Qoder pair fallback details = %#v", r.Details)
 	}
 }
 

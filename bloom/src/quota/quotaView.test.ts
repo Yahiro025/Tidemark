@@ -1,11 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import type { QuotaAgent } from "./protocol";
 import {
+	agentArcs,
 	anyBusy,
+	arcMetricRow,
 	basis,
 	defaultSelection,
 	detailLines,
-	nextAgent
+	nextAgent,
+	taskbarInlineLimits
 } from "./quotaView";
 
 // Mirrors widget/seam.go seamBasis, widget/seam_test.go and
@@ -62,7 +65,7 @@ describe("basis", () => {
 
 	test("per-agent fallbacks", () => {
 		expect(basis(agent({ id: "kiro" }))).toBe("Credits");
-		expect(basis(agent({ id: "cursor" }))).toBe("Plan");
+		expect(basis(agent({ id: "opendesign" }))).toBe("Usage");
 		expect(basis(agent({ id: "grokbot" }))).toBe("Week");
 		expect(basis(agent({ id: "copilot" }))).toBe("Premium");
 		expect(basis(agent({ id: "qoder" }))).toBe("Credits");
@@ -157,6 +160,199 @@ describe("detailLines", () => {
 	});
 });
 
+describe("agentArcs", () => {
+	const sessionReset = "2026-10-23T04:00:00Z";
+	const weekReset = "2026-10-28T06:00:00Z";
+	const dayReset = "2026-10-23T06:18:00Z";
+
+	test("5h and week become Session and Weekly with the reader's own resets", () => {
+		const arcs = agentArcs(
+			agent({
+				used: 10,
+				windows: [
+					{ label: "5h", used: 20 },
+					{ label: "week", used: 80 }
+				],
+				reset5h: sessionReset,
+				details: [{ label: "Week", value: "80% used", resetAt: weekReset }]
+			})
+		);
+		expect(arcs.inner).toBe(20);
+		expect(arcs.outer).toBe(80);
+		expect(arcs.upper).toEqual({ label: "Session", used: 20, resetAt: sessionReset });
+		expect(arcs.lower).toEqual({ label: "Weekly", used: 80, resetAt: weekReset });
+	});
+
+	test("a day window keeps its Day label and only the week arc is Weekly", () => {
+		const arcs = agentArcs(
+			agent({
+				used: 56,
+				windows: [
+					{ label: "week", used: 28 },
+					{ label: "day", used: 56 }
+				],
+				details: [
+					{ label: "Day", value: "56% used", resetAt: dayReset },
+					{ label: "Week", value: "28% used", resetAt: weekReset }
+				]
+			})
+		);
+		expect(arcs.upper).toEqual({ label: "Day", used: 56, resetAt: dayReset });
+		expect(arcs.lower).toEqual({ label: "Weekly", used: 28, resetAt: weekReset });
+	});
+
+	test("pooled groups keep the fullest 5h and week but drop conflicting resets", () => {
+		const arcs = agentArcs(
+			agent({
+				used: 100,
+				groups: [
+					{
+						name: "Gemini Models",
+						windows: [
+							{ label: "week", used: 46 },
+							{ label: "5h", used: 0 }
+						]
+					},
+					{
+						name: "Claude and GPT models",
+						windows: [
+							{ label: "week", used: 100 },
+							{ label: "5h", used: 20 }
+						]
+					}
+				],
+				details: [
+					{ label: "Gemini Models / Week", value: "46% used", resetAt: weekReset },
+					{
+						label: "Claude and GPT models / Week",
+						value: "100% used",
+						resetAt: "2026-10-29T06:00:00Z"
+					}
+				]
+			})
+		);
+		expect(arcs.upper).toEqual({ label: "Session", used: 20, resetAt: undefined });
+		expect(arcs.lower).toEqual({ label: "Weekly", used: 100, resetAt: undefined });
+	});
+
+	test("two group details that agree keep their one reset", () => {
+		const arcs = agentArcs(
+			agent({
+				groups: [
+					{ name: "A", windows: [{ label: "5h", used: 0 }, { label: "week", used: 46 }] },
+					{ name: "B", windows: [{ label: "5h", used: 0 }, { label: "week", used: 46 }] }
+				],
+				details: [
+					{ label: "A / Week", value: "46% used", resetAt: weekReset },
+					{ label: "B / Week", value: "46% used", resetAt: weekReset }
+				]
+			})
+		);
+		expect(arcs.lower?.resetAt).toBe(weekReset);
+	});
+
+	test("one reset cannot stand for several pooled group windows", () => {
+		const arcs = agentArcs(
+			agent({
+				groups: [
+					{ name: "A", windows: [{ label: "5h", used: 0 }, { label: "week", used: 46 }] },
+					{ name: "B", windows: [{ label: "5h", used: 0 }, { label: "week", used: 46 }] }
+				],
+				details: [{ label: "A / Week", value: "46% used", resetAt: weekReset }]
+			})
+		);
+		expect(arcs.lower?.resetAt).toBeUndefined();
+	});
+
+	test("the mixed fallback paints values without claiming a session or week label", () => {
+		const monthly = agentArcs(
+			agent({
+				used: 56,
+				windows: [
+					{ label: "week", used: 28 },
+					{ label: "month", used: 56 }
+				]
+			})
+		);
+		expect(monthly.inner).toBe(56);
+		expect(monthly.outer).toBe(28);
+		expect(monthly.upper).toBeUndefined();
+		expect(monthly.lower).toBeUndefined();
+
+		const detailsOnly = agentArcs(
+			agent({
+				used: 72,
+				details: [
+					{ label: "Plan credits", value: "72% used" },
+					{ label: "Add-on credits", value: "4% used" }
+				]
+			})
+		);
+		expect(detailsOnly.inner).toBe(72);
+		expect(detailsOnly.outer).toBe(4);
+		expect(detailsOnly.upper).toBeUndefined();
+		expect(detailsOnly.lower).toBeUndefined();
+	});
+
+	test("a lone percentage stays on the upper track with no window claim", () => {
+		const arcs = agentArcs(agent({ used: 63 }));
+		expect(arcs.inner).toBe(63);
+		expect(arcs.outer).toBeUndefined();
+		expect(arcs.upper).toBeUndefined();
+		expect(arcs.lower).toBeUndefined();
+	});
+
+	test("true zero windows still keep both labels", () => {
+		const arcs = agentArcs(
+			agent({
+				used: 0,
+				windows: [
+					{ label: "5h", used: 0 },
+					{ label: "week", used: 0 }
+				]
+			})
+		);
+		expect(arcs.upper).toEqual({ label: "Session", used: 0, resetAt: undefined });
+		expect(arcs.lower).toEqual({ label: "Weekly", used: 0, resetAt: undefined });
+	});
+
+	test("waiting and failed agents have no arc targets", () => {
+		for (const state of ["waiting", "failed"] as const) {
+			expect(agentArcs(agent({ state }))).toEqual({
+				inner: undefined,
+				outer: undefined
+			});
+		}
+	});
+});
+
+describe("arcMetricRow", () => {
+	test("formats the one window with the same reset sentence as the panel", () => {
+		const row = arcMetricRow(
+			{ label: "Weekly", used: 28, resetAt: "2026-10-25T06:18:00Z" },
+			NOW
+		);
+		expect(row).toMatchObject({
+			label: "Weekly",
+			used: 28,
+			value: "28%",
+			reset: "resets in 2d 6h"
+		});
+		expect(row.resetClock).toBeDefined();
+	});
+
+	test("starts from the reading and caps paint values at 100", () => {
+		expect(arcMetricRow({ label: "Session", used: 0 }, NOW)).toMatchObject({
+			used: 0,
+			value: "0%"
+		});
+		expect(arcMetricRow({ label: "Session", used: 104.4 }, NOW)).toMatchObject({
+			used: 100,
+			value: "100%"
+		});
+	});
+});
+
 describe("anyBusy", () => {
 	test("true when any reading is busy", () => {
 		expect(anyBusy([agent({ busy: true })])).toBe(true);
@@ -194,13 +390,118 @@ describe("nextAgent", () => {
 	});
 
 	test("wraps to the first after the last", () => {
-		const readings = [row("claude"), row("codex"), row("cursor", "failed")];
+		const readings = [row("claude"), row("codex"), row("opendesign", "failed")];
 		expect(nextAgent(readings, "claude")).toBe("codex");
-		expect(nextAgent(readings, "cursor")).toBe("claude");
+		expect(nextAgent(readings, "opendesign")).toBe("claude");
 	});
 
 	test("a single agent stays put, and an empty list is undefined", () => {
 		expect(nextAgent([row("codex")], "codex")).toBe("codex");
 		expect(nextAgent([])).toBeUndefined();
+	});
+});
+
+describe("taskbarInlineLimits", () => {
+	test("reports both 5h and Wk for dual-pool agents", () => {
+		expect(
+			taskbarInlineLimits(
+				agent({
+					id: "codex",
+					used: 100,
+					windows: [
+						{ label: "5h", used: 100 },
+						{ label: "week", used: 18 }
+					]
+				})
+			)
+		).toEqual({
+			status: "ok",
+			items: [
+				{ label: "5h", used: 100 },
+				{ label: "Wk", used: 18 }
+			]
+		});
+	});
+
+	test("reports Day and Wk when day+week exist", () => {
+		expect(
+			taskbarInlineLimits(
+				agent({
+					id: "devin",
+					used: 12,
+					windows: [
+						{ label: "day", used: 12 },
+						{ label: "week", used: 44 }
+					]
+				})
+			)
+		).toEqual({
+			status: "ok",
+			items: [
+				{ label: "Day", used: 12 },
+				{ label: "Wk", used: 44 }
+			]
+		});
+	});
+
+	test("reports week-only agents such as Grok Bot", () => {
+		expect(
+			taskbarInlineLimits(
+				agent({
+					id: "grokbot",
+					used: 27,
+					windows: [{ label: "week", used: 27 }]
+				})
+			)
+		).toEqual({
+			status: "ok",
+			items: [{ label: "Wk", used: 27 }]
+		});
+	});
+
+	test("aggregates grouped Antigravity pools for 5h and Wk", () => {
+		expect(
+			taskbarInlineLimits(
+				agent({
+					id: "antigravity",
+					used: 40,
+					groups: [
+						{
+							name: "Claude",
+							windows: [
+								{ label: "5h", used: 10 },
+								{ label: "week", used: 25 }
+							]
+						},
+						{
+							name: "Gemini",
+							windows: [
+								{ label: "5h", used: 40 },
+								{ label: "week", used: 15 }
+							]
+						}
+					]
+				})
+			)
+		).toEqual({
+			status: "ok",
+			items: [
+				{ label: "5h", used: 40 },
+				{ label: "Wk", used: 25 }
+			]
+		});
+	});
+
+	test("handles Unlimited, waiting, and failed states", () => {
+		expect(
+			taskbarInlineLimits(agent({ id: "copilot", used: 0, detail: "Unlimited" }))
+		).toEqual({ status: "ok", text: "Unlimited" });
+		expect(taskbarInlineLimits({ id: "kiro", state: "waiting" })).toEqual({
+			status: "waiting",
+			text: "Checking…"
+		});
+		expect(
+			taskbarInlineLimits({ id: "qoder", state: "failed", err: "Auth expired" })
+		).toEqual({ status: "failed", text: "Unavailable" });
 	});
 });

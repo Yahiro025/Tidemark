@@ -57,12 +57,11 @@ function SettingsApp() {
 		}).catch(console.error);
 	}, [settings.scale]);
 
-	const handleClose = async (e: React.MouseEvent) => {
+	const handleClose = (e: React.MouseEvent) => {
 		e.preventDefault();
 		e.stopPropagation();
-		try {
-			await appWindow.hide();
-		} catch {}
+		// Destroys the window and its renderer; the next open creates it again.
+		invoke("close_settings_window").catch(console.error);
 	};
 
 	return (
@@ -162,6 +161,7 @@ function SettingsApp() {
 							toggleCompactGlow={settings.toggleCompactGlow}
 							statusWidgets={settings.statusWidgets}
 							handleWidgetsChange={settings.handleWidgetsChange}
+							additions={settings.additions}
 						/>
 					)}
 					{activeTab === "overlays" && (

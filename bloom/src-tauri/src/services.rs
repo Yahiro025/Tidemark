@@ -2,16 +2,14 @@ use crate::state::*;
 use crate::types::*;
 use crate::utils::*;
 use std::path::Path;
-use windows::core::Interface;
 use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
 use std::sync::{
-    atomic::{
-        AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicUsize, Ordering,
-    },
+    atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicUsize, Ordering},
     Mutex, OnceLock,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
+use windows::core::Interface;
 use windows::core::BOOL;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -21,8 +19,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetWindowLongW, GetWindowThreadProcessId, IsWindowVisible, SetWindowsHookExW,
-    GWL_EXSTYLE, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    GWL_EXSTYLE, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MOUSEMOVE, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use wmi::{COMLibrary, WMIConnection};
 
@@ -30,6 +28,159 @@ fn overlay_enabled(app: &AppHandle, key: &str) -> bool {
     crate::utils::get_setting_str(app, key)
         .map(|v| v != "false")
         .unwrap_or(true)
+}
+
+/// Windows' own media type, read once per session poll. A missing or failed
+/// read yields `None`, which never proves a track is music.
+fn playback_type(
+    props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
+) -> Option<windows::Media::MediaPlaybackType> {
+    props
+        .PlaybackType()
+        .ok()
+        .and_then(|value| value.Value().ok())
+}
+
+/// Only positive music evidence permits a lyric lookup. The enum's other
+/// members, a missing value and a failed read all refuse.
+fn lyrics_lookup_eligible_for(playback: Option<windows::Media::MediaPlaybackType>) -> bool {
+    playback == Some(windows::Media::MediaPlaybackType::Music)
+}
+
+fn lyrics_lookup_eligible(
+    props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
+) -> bool {
+    lyrics_lookup_eligible_for(playback_type(props))
+}
+
+/// A connector family already names its own track, so its Windows session is
+/// never a native lyric target even when Windows calls it music.
+fn native_lyrics_lookup_eligible(
+    family: Option<crate::media_queue::Source>,
+    playback: Option<windows::Media::MediaPlaybackType>,
+) -> bool {
+    family.is_none() && lyrics_lookup_eligible_for(playback)
+}
+
+/// Monotonic per-session revision for a Windows card's `track_key`. A content
+/// hash cannot tell A -> B -> A apart, so each observed evidence transition
+/// advances the counter instead.
+///
+/// Blind spot: repeat-one with no sampled intermediate transition keeps the
+/// key, and the previous sheet may then be reused for that replay. A content
+/// hash would instead reuse an old key across A -> B -> A, which is worse.
+#[derive(Default)]
+struct NativeTrackKeys {
+    #[allow(clippy::type_complexity)]
+    sessions: std::collections::HashMap<
+        usize,
+        (
+            String,
+            u64,
+            String,
+            String,
+            i64,
+            Option<windows::Media::MediaPlaybackType>,
+        ),
+    >,
+}
+
+impl NativeTrackKeys {
+    fn key(
+        &mut self,
+        identity: usize,
+        generation: &str,
+        title: &str,
+        artist: &str,
+        duration_ms: i64,
+        playback: Option<windows::Media::MediaPlaybackType>,
+    ) -> String {
+        let entry = self.sessions.entry(identity).or_insert_with(|| {
+            (
+                generation.into(),
+                0,
+                title.into(),
+                artist.into(),
+                duration_ms,
+                playback,
+            )
+        });
+        if entry.0 != generation {
+            // A new SMTC generation is a new session: revisions restart at 0.
+            *entry = (
+                generation.into(),
+                0,
+                title.into(),
+                artist.into(),
+                duration_ms,
+                playback,
+            );
+        } else if entry.2 != title
+            || entry.3 != artist
+            || entry.4 != duration_ms
+            || entry.5 != playback
+        {
+            entry.1 = entry.1.saturating_add(1);
+            entry.2 = title.into();
+            entry.3 = artist.into();
+            entry.4 = duration_ms;
+            entry.5 = playback;
+        }
+        format!("{}:r{}", entry.0, entry.1)
+    }
+    fn retain(&mut self, identities: &[usize]) {
+        self.sessions.retain(|id, _| identities.contains(id));
+    }
+}
+
+/// The `media-update` debounce key. Lyrics, identity and eligibility join it so
+/// a late sheet, a key change or a capability change reaches the notch even
+/// when the title and artist are identical.
+#[derive(Clone, PartialEq)]
+struct EmittedInfo {
+    title: String,
+    artist: String,
+    is_playing: bool,
+    has_media: bool,
+    artwork: Option<String>,
+    lyrics: Option<crate::media_queue::Lyrics>,
+    track_key: String,
+    lyrics_lookup_eligible: bool,
+    position_ms: i64,
+    duration_ms: i64,
+    target_generation: String,
+}
+
+impl EmittedInfo {
+    fn new(info: &MediaInfo, artwork: Option<String>) -> Self {
+        Self {
+            title: info.title.clone(),
+            artist: info.artist.clone(),
+            is_playing: info.is_playing,
+            has_media: info.has_media,
+            artwork,
+            lyrics: info.lyrics.clone(),
+            track_key: info.track_key.clone(),
+            lyrics_lookup_eligible: info.lyrics_lookup_eligible,
+            position_ms: info.position_ms,
+            duration_ms: info.duration_ms,
+            target_generation: info.target_generation.clone(),
+        }
+    }
+    fn differs(&self, other: &Self) -> bool {
+        self.title != other.title
+            || self.artist != other.artist
+            || self.is_playing != other.is_playing
+            || self.has_media != other.has_media
+            || self.artwork != other.artwork
+            || self.lyrics != other.lyrics
+            || self.track_key != other.track_key
+            || self.lyrics_lookup_eligible != other.lyrics_lookup_eligible
+            || self.duration_ms != other.duration_ms
+            || self.target_generation != other.target_generation
+            // Positions drift every poll; only a jump over one second matters.
+            || (self.position_ms - other.position_ms).abs() > 1000
+    }
 }
 
 pub fn setup_taskbar_hook() {
@@ -114,8 +265,13 @@ pub fn setup_window_change_hook(app_handle: AppHandle) {
             WINEVENT_OUTOFCONTEXT,
         );
         let finder_location = SetWinEventHook(
-            EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None,
-            Some(myfinder_event_proc), 0, 0, WINEVENT_OUTOFCONTEXT,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            None,
+            Some(myfinder_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
         );
         Box::leak(Box::new(finder_location));
         // MyFinder redraws its menu for each foreground app, and the menu's
@@ -171,6 +327,10 @@ pub fn setup_window_change_hook(app_handle: AppHandle) {
             };
             if let Some(monitor) = primary_monitor_rc() {
                 crate::myfinder::reconcile(app, monitor);
+                // The same worker observes the native taskbar, gated to its
+                // own cadence inside, so an Explorer restart or an edge move
+                // is picked up without extra hooks.
+                crate::taskbar::poll(app, monitor);
             }
             std::thread::park_timeout(crate::myfinder::next_wait());
             let Some(main_win) = app.get_webview_window("main") else {
@@ -183,8 +343,18 @@ pub fn setup_window_change_hook(app_handle: AppHandle) {
             let off_target = {
                 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
                 if GetWindowRect(frame, &mut rc).is_ok() {
-                    match main_notch_target(&main_win) {
-                        Some((tx, ty)) => rc.left != tx || rc.top != ty,
+                    match main_anchor_target(&main_win) {
+                        Some((tx, ty)) => {
+                            let size_ok = match crate::taskbar::anchor_size()
+                                .or_else(crate::taskbar::restore_size)
+                            {
+                                Some((w, h)) => {
+                                    rc.right - rc.left == w && rc.bottom - rc.top == h
+                                }
+                                None => true,
+                            };
+                            rc.left != tx || rc.top != ty || !size_ok
+                        }
                         None => false,
                     }
                 } else {
@@ -201,9 +371,18 @@ pub fn setup_window_change_hook(app_handle: AppHandle) {
 
 unsafe extern "system" fn myfinder_event_proc(
     _hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
-    _event: u32, hwnd: HWND, object: i32, child: i32, _thread: u32, _time: u32,
+    _event: u32,
+    hwnd: HWND,
+    object: i32,
+    child: i32,
+    _thread: u32,
+    _time: u32,
 ) {
-    if object == 0 && child == 0 { crate::myfinder::event(hwnd); }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if object == 0 && child == 0 {
+            crate::myfinder::event(hwnd);
+        }
+    }));
 }
 
 unsafe extern "system" fn myfinder_menu_proc(
@@ -215,7 +394,9 @@ unsafe extern "system" fn myfinder_menu_proc(
     _thread: u32,
     _time: u32,
 ) {
-    crate::myfinder::menu_may_change();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::myfinder::menu_may_change();
+    }));
 }
 
 unsafe extern "system" fn main_window_location_proc(
@@ -227,39 +408,41 @@ unsafe extern "system" fn main_window_location_proc(
     _event_thread: u32,
     _ms_event_time: u32,
 ) {
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, OBJID_WINDOW};
-    if hwnd.0.is_null() || id_object != OBJID_WINDOW.0 {
-        return;
-    }
-    let Some(app) = WINDOW_CHANGE_APP_HANDLE.get() else {
-        return;
-    };
-    let Some(main_win) = app.get_webview_window("main") else {
-        return;
-    };
-    // Evaluate the real frame (enum), not the event hwnd — the event may be
-    // the frame's own SHOW (which is exactly when it first needs pinning),
-    // while the stored/passed hwnd can be a different child-host window.
-    let Some(frame) = main_frame_hwnd() else {
-        return;
-    };
-    let stored = MAIN_PIN_HWND.load(Ordering::Relaxed);
-    if hwnd != frame && hwnd.0 as usize != stored {
-        return;
-    }
-    let mut rc = windows::Win32::Foundation::RECT::default();
-    if GetWindowRect(frame, &mut rc).is_err() {
-        return;
-    }
-    // Only correct a real drift: the pin's own SetWindowPos fires these
-    // events too, but it lands exactly on target, so the check breaks the
-    // cycle.
-    if let Some((tx, ty)) = main_notch_target(&main_win) {
-        if rc.left != tx || rc.top != ty {
-            pin_main_to_monitor_top(&main_win, frame);
-            re_assert_topmost(frame);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, OBJID_WINDOW};
+        if hwnd.0.is_null() || id_object != OBJID_WINDOW.0 {
+            return;
         }
-    }
+        let Some(app) = WINDOW_CHANGE_APP_HANDLE.get() else {
+            return;
+        };
+        let Some(main_win) = app.get_webview_window("main") else {
+            return;
+        };
+        // Evaluate the real frame (enum), not the event hwnd — the event may be
+        // the frame's own SHOW (which is exactly when it first needs pinning),
+        // while the stored/passed hwnd can be a different child-host window.
+        let Some(frame) = main_frame_hwnd() else {
+            return;
+        };
+        let stored = MAIN_PIN_HWND.load(Ordering::Relaxed);
+        if hwnd != frame && hwnd.0 as usize != stored {
+            return;
+        }
+        let mut rc = windows::Win32::Foundation::RECT::default();
+        if GetWindowRect(frame, &mut rc).is_err() {
+            return;
+        }
+        // Only correct a real drift: the pin's own SetWindowPos fires these
+        // events too, but it lands exactly on target, so the check breaks the
+        // cycle.
+        if let Some((tx, ty)) = main_anchor_target(&main_win) {
+            if rc.left != tx || rc.top != ty {
+                pin_main_to_monitor_top(&main_win, frame);
+                re_assert_topmost(frame);
+            }
+        }
+    }));
 }
 
 unsafe extern "system" fn window_change_event_proc(
@@ -271,6 +454,7 @@ unsafe extern "system" fn window_change_event_proc(
     _event_thread: u32,
     _ms_event_time: u32,
 ) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
     if hwnd.0.is_null() {
         return;
     }
@@ -345,47 +529,7 @@ unsafe extern "system" fn window_change_event_proc(
             }
         });
     }
-}
-
-
-const MAX_CACHED_THUMBNAILS: usize = 15;
-
-fn trim_thumbnail_cache(
-    cache: &mut std::collections::HashMap<isize, (String, i64)>,
-    newest: isize,
-    is_live: impl Fn(isize) -> bool,
-) {
-    cache.retain(|&key, _| is_live(key));
-    while cache.len() > MAX_CACHED_THUMBNAILS {
-        let oldest = cache
-            .iter()
-            .filter(|(key, _)| **key != newest)
-            .min_by_key(|(_, (_, timestamp))| *timestamp)
-            .map(|(key, _)| *key);
-        if let Some(key) = oldest {
-            cache.remove(&key);
-        } else {
-            break;
-        }
-    }
-}
-
-pub fn cache_thumbnail(hwnd: isize, image: String) {
-    let Some(cache) = crate::state::THUMBNAIL_CACHE.get() else {
-        return;
-    };
-    let Ok(mut guard) = cache.lock() else {
-        return;
-    };
-    guard.insert(hwnd, (image, crate::utils::get_now_ms()));
-    if guard.len() <= MAX_CACHED_THUMBNAILS {
-        return;
-    }
-
-    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
-    trim_thumbnail_cache(&mut guard, hwnd, |key| unsafe {
-        IsWindow(Some(HWND(key as *mut _))).as_bool()
-    });
+    }));
 }
 
 unsafe extern "system" fn taskbar_event_proc(
@@ -397,16 +541,18 @@ unsafe extern "system" fn taskbar_event_proc(
     _dw_event_thread: u32,
     _dwms_event_time: u32,
 ) {
-    if NATIVE_TASKBAR_HIDDEN.load(Ordering::Relaxed) {
-        let mut class_name = [0u8; 256];
-        let len = windows::Win32::UI::WindowsAndMessaging::GetClassNameA(hwnd, &mut class_name);
-        let class_str = std::str::from_utf8(&class_name[..len as usize]).unwrap_or("");
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if NATIVE_TASKBAR_HIDDEN.load(Ordering::Relaxed) {
+            let mut class_name = [0u8; 256];
+            let len = windows::Win32::UI::WindowsAndMessaging::GetClassNameA(hwnd, &mut class_name);
+            let class_str = std::str::from_utf8(&class_name[..len as usize]).unwrap_or("");
 
-        if class_str == "Shell_TrayWnd" || class_str == "Shell_SecondaryTrayWnd" {
-            // Taskbar is trying to show or move: slap it back down.
-            set_taskbar_visibility(false, false);
+            if class_str == "Shell_TrayWnd" || class_str == "Shell_SecondaryTrayWnd" {
+                // Taskbar is trying to show or move: slap it back down.
+                set_taskbar_visibility(false, false);
+            }
         }
-    }
+    }));
 }
 
 pub fn setup_audio_visualization(app_handle: AppHandle) {
@@ -426,7 +572,15 @@ pub fn setup_audio_visualization(app_handle: AppHandle) {
             let mut prev_values = [0.1f32; NUM_BANDS];
 
             loop {
-                let _: Result<(), String> = (|| {
+                if SHUTTING_DOWN.load(Ordering::Relaxed) {
+                    break;
+                }
+                // No WASAPI loopback client exists while every media source is silent.
+                if !ANY_MEDIA_PLAYING.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    continue;
+                }
+                let outcome: Result<(), String> = (|| {
                     let enumerator: IMMDeviceEnumerator = CoCreateInstance(
                         &windows::Win32::Media::Audio::MMDeviceEnumerator,
                         None,
@@ -501,8 +655,14 @@ pub fn setup_audio_visualization(app_handle: AppHandle) {
                     let fft = planner.plan_fft_forward(FFT_SIZE);
 
                     let mut last_device_check = std::time::Instant::now();
+                    let mut idle_since: Option<std::time::Instant> = None;
                     loop {
                         std::thread::sleep(std::time::Duration::from_millis(32));
+
+                        if SHUTTING_DOWN.load(Ordering::Relaxed) {
+                            let _ = audio_client.Stop();
+                            return Ok(());
+                        }
 
                         if last_device_check.elapsed().as_secs() >= 2 {
                             last_device_check = std::time::Instant::now();
@@ -521,8 +681,18 @@ pub fn setup_audio_visualization(app_handle: AppHandle) {
                             }
                         }
 
-                        // Skip all heavy processing if nothing is playing
+                        // Skip all heavy processing if nothing is playing. Two idle
+                        // seconds close the capture stream so the outer loop parks on a
+                        // 500 ms sleep until media resumes.
                         if !ANY_MEDIA_PLAYING.load(Ordering::Relaxed) {
+                            if idle_since
+                                .get_or_insert_with(std::time::Instant::now)
+                                .elapsed()
+                                >= std::time::Duration::from_secs(2)
+                            {
+                                let _ = audio_client.Stop();
+                                return Ok(());
+                            }
                             // Still gotta clear the buffer to avoid lag when it starts
                             loop {
                                 let len = match capture_client.GetNextPacketSize() {
@@ -553,6 +723,7 @@ pub fn setup_audio_visualization(app_handle: AppHandle) {
                             }
                             continue;
                         }
+                        idle_since = None;
 
                         let mut device_invalidated = false;
                         loop {
@@ -629,17 +800,13 @@ pub fn setup_audio_visualization(app_handle: AppHandle) {
                                         for (band_idx, &(bin_start, bin_end)) in
                                             band_ranges.iter().enumerate()
                                         {
+                                            let bins =
+                                                &fft_input[bin_start..bin_end.min(FFT_SIZE / 2)];
                                             let mut total_mag = 0.0f32;
-                                            let mut count = 0u32;
-                                            for bin in bin_start..bin_end {
-                                                if bin >= FFT_SIZE / 2 {
-                                                    break;
-                                                }
-                                                let mag = fft_input[bin].norm();
-                                                total_mag += mag;
-                                                count += 1;
+                                            for bin in bins {
+                                                total_mag += bin.norm();
                                             }
-                                            let avg_mag = total_mag / count.max(1) as f32;
+                                            let avg_mag = total_mag / bins.len().max(1) as f32;
                                             let mut scaled_mag = avg_mag;
                                             let weighting = [1.2, 1.2, 1.5, 2.8, 5.0];
                                             scaled_mag *= weighting[band_idx];
@@ -679,17 +846,22 @@ pub fn setup_audio_visualization(app_handle: AppHandle) {
                     }
                 })();
 
-                // Wait before retrying (increased to 2500ms to allow Windows to fully update default endpoint)
-                std::thread::sleep(std::time::Duration::from_millis(2500));
+                // Only a failed setup backs off. An idle Ok(()) re-arms immediately, so
+                // resuming playback waits at most the 500 ms park at the top.
+                if outcome.is_err() {
+                    // 2500 ms lets Windows fully update the default endpoint.
+                    std::thread::sleep(std::time::Duration::from_millis(2500));
+                }
             }
             // if com_initialized { CoUninitialize(); }
         }
     });
 }
 
-pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
+/// Spawns only the audio/SMTC worker.
+fn setup_media_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
     let (tx, rx) = channel::<SystemCommand>();
-    let handle_system = app_handle.clone();
+    let handle_system = app_handle;
     std::thread::spawn(move || {
         use base64::{engine::general_purpose, Engine as _};
         use windows::Media::Control::{
@@ -729,36 +901,32 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
             }
 
             let mut manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-                .and_then(|op| op.get())
+                .and_then(|op| op.join())
                 .ok();
             let mut last_processed_media = std::time::Instant::now();
             let mut last_device_check = std::time::Instant::now();
-            let mut displayed_session: Option<windows::Media::Control::GlobalSystemMediaTransportControlsSession> = None;
-            let mut displayed_identity=0usize;
-            let mut native_generation=uuid::Uuid::new_v4().simple().to_string();
+            let mut displayed_session: Option<
+                windows::Media::Control::GlobalSystemMediaTransportControlsSession,
+            > = None;
+            let mut displayed_identity = 0usize;
+            let mut native_generation = uuid::Uuid::new_v4().simple().to_string();
             // One stable generation per SMTC session, and the reverse map the
             // action handler dispatches through; both are rebuilt by each poll.
-            let mut session_generations: std::collections::HashMap<usize,String> = std::collections::HashMap::new();
-            let mut action_sessions: std::collections::HashMap<String, windows::Media::Control::GlobalSystemMediaTransportControlsSession> = std::collections::HashMap::new();
-            let mut native_art_cache=crate::media_artwork::NativeArtworkCache::default();
-            let mut art_gate=crate::media_artwork::ArtworkGate::default();
+            let mut session_generations: std::collections::HashMap<usize, String> =
+                std::collections::HashMap::new();
+            let mut action_sessions: std::collections::HashMap<
+                String,
+                windows::Media::Control::GlobalSystemMediaTransportControlsSession,
+            > = std::collections::HashMap::new();
+            let mut native_art_cache = crate::media_artwork::NativeArtworkCache::default();
+            let mut art_gate = crate::media_artwork::ArtworkGate::default();
             #[allow(clippy::type_complexity)]
-            let mut last_emitted_info: Option<(
-                String,
-                String,
-                bool,
-                bool,
-                Option<String>,
-                Option<crate::media_queue::Lyrics>,
-                i64,
-                i64,
-                String,
-            )> = None;
+            let mut last_emitted_info: Option<EmittedInfo> = None;
             let mut last_emitted_list: Option<crate::media_bridge::MediaList> = None;
+            let mut native_track_keys = NativeTrackKeys::default();
             let mut last_volume: f32 = -1.0;
             let mut last_muted: bool = false;
 
-            // Only hide the native flyout when Bloom's matching overlay replaces it.
             let hide_osd = |overlay_key: &str| {
                 if !overlay_enabled(&handle_system, overlay_key) {
                     return;
@@ -798,26 +966,49 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
 
                 if manager.is_none() {
                     manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-                        .and_then(|op| op.get())
+                        .and_then(|op| op.join())
                         .ok();
                 }
                 while let Ok(cmd) = rx.try_recv() {
                     // Only the volume commands need the audio endpoint. Media, brightness and
                     // visibility commands must keep working when there is no output device.
                     match (cmd, audio_endpoint_volume.as_ref()) {
-                        (SystemCommand::MediaTarget{generation,op,position_ms},_)=>{
+                        (
+                            SystemCommand::MediaTarget {
+                                generation,
+                                op,
+                                position_ms,
+                            },
+                            _,
+                        ) => {
                             if crate::media_bridge::native_allowed(&generation) {
                                 // A card names its own SMTC session; the primary
                                 // keeps falling back to the displayed one.
-                                let target=action_sessions.get(&generation).cloned()
-                                    .or_else(||(generation==native_generation).then(||displayed_session.clone()).flatten());
-                                if let Some(session)=target {
-                                    match op.as_str(){
-                                        "playPause"=>{let _=session.TryTogglePlayPauseAsync();},
-                                        "next"=>{let _=session.TrySkipNextAsync();},
-                                        "previous"=>{let _=session.TrySkipPreviousAsync();},
-                                        "seek"=>{if let Some(ms)=position_ms{let _=session.TryChangePlaybackPositionAsync(ms.saturating_mul(10_000));}},
-                                        _=>{}
+                                let target =
+                                    action_sessions.get(&generation).cloned().or_else(|| {
+                                        (generation == native_generation)
+                                            .then(|| displayed_session.clone())
+                                            .flatten()
+                                    });
+                                if let Some(session) = target {
+                                    match op.as_str() {
+                                        "playPause" => {
+                                            let _ = session.TryTogglePlayPauseAsync();
+                                        }
+                                        "next" => {
+                                            let _ = session.TrySkipNextAsync();
+                                        }
+                                        "previous" => {
+                                            let _ = session.TrySkipPreviousAsync();
+                                        }
+                                        "seek" => {
+                                            if let Some(ms) = position_ms {
+                                                let _ = session.TryChangePlaybackPositionAsync(
+                                                    ms.saturating_mul(10_000),
+                                                );
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -894,7 +1085,9 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                         }
                     }
                 }
-                if last_processed_media.elapsed().as_millis() >= 2000 || crate::media_bridge::take_refresh() {
+                if last_processed_media.elapsed().as_millis() >= 2000
+                    || crate::media_bridge::take_refresh()
+                {
                     last_processed_media = std::time::Instant::now();
                     // Every titled session is kept so each playing player can get
                     // a card; only the displayed one pays for artwork and timeline.
@@ -910,26 +1103,33 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
 										.and_then(|p| p.PlaybackStatus().ok())
 										== Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
                                     if let Ok(props) =
-                                        session.TryGetMediaPropertiesAsync().and_then(|op| op.get())
+                                        session.TryGetMediaPropertiesAsync().and_then(|op| op.join())
                                     {
                                         let title = props.Title().unwrap_or_default().to_string();
                                         if !title.is_empty() {
                                             let artist =
                                                 props.Artist().unwrap_or_default().to_string();
-                                            titled.push((session, props, title, artist, is_playing));
+                                            titled
+                                                .push((session, props, title, artist, is_playing));
                                         }
                                     }
                                 }
                             }
                         }
                     }
+                    // One playback-type read per titled session; eligibility and
+                    // the revision token both consume it.
+                    let playbacks: Vec<Option<windows::Media::MediaPlaybackType>> = titled
+                        .iter()
+                        .map(|(_, props, ..)| playback_type(props))
+                        .collect();
                     // First playing wins, else the first titled session, exactly
                     // as the old break-at-first-playing loop chose it.
-                    let chosen=titled.iter().position(|s|s.4).unwrap_or(0);
-                    let best=titled.get(chosen);
+                    let chosen = titled.iter().position(|s| s.4).unwrap_or(0);
+                    let best = titled.get(chosen);
                     let mut best_info: Option<MediaInfo> = None;
-                    let mut best_session=None;
-                    let mut best_album=(String::new(),String::new());
+                    let mut best_session = None;
+                    let mut best_album = (String::new(), String::new());
                     let timeline=|session:&windows::Media::Control::GlobalSystemMediaTransportControlsSession|{
                         let defaults = (0i64, 0i64, false);
                         match session.GetTimelineProperties() {
@@ -969,13 +1169,13 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                     // One thumbnail read, shared by the displayed player and by
                     // any playing player that needs its own card's cover.
                     let thumbnail=|props:&windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties|->Option<Vec<String>>{
-                        let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.get().ok()?;
+                        let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.join().ok()?;
                         let content_type = stream.ContentType().ok()?.to_string().split(',').next().unwrap_or("image/jpeg").trim().to_string();
                         let reader = DataReader::CreateDataReader(&stream).ok()?;
                         let mut all_bytes = Vec::new();
                         let chunk_size = 65536u32;
                         loop {
-                            let loaded = reader.LoadAsync(chunk_size).ok()?.get().ok()?;
+                            let loaded = reader.LoadAsync(chunk_size).ok()?.join().ok()?;
                             if loaded == 0 {
                                 break;
                             }
@@ -992,8 +1192,8 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                             general_purpose::STANDARD.encode(all_bytes)
                         )])
                     };
-                    if let Some((session,props,title,artist,is_playing))=best {
-                        let mut artwork = native_art_cache.get(title,artist);
+                    if let Some((session, props, title, artist, is_playing)) = best {
+                        let mut artwork = native_art_cache.get(title, artist);
                         let got_art_from_cache = artwork.is_some();
 
                         if !got_art_from_cache {
@@ -1008,11 +1208,11 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                             .map(|d| d.as_millis() as u64)
                             .unwrap_or(0);
                         let info = MediaInfo {
-                            target_generation:String::new(),
-                            app:String::new(),
-                            title:title.clone(),
-                            artist:artist.clone(),
-                            is_playing:*is_playing,
+                            target_generation: String::new(),
+                            app: String::new(),
+                            title: title.clone(),
+                            artist: artist.clone(),
+                            is_playing: *is_playing,
                             has_media: true,
                             artwork,
                             position_ms,
@@ -1020,29 +1220,63 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                             seek_enabled,
                             position_updated_at: now_ms,
                             lyrics: None,
+                            track_key: String::new(),
+                            lyrics_lookup_eligible: false,
                         };
-                        let album=(props.AlbumTitle().map(|s|s.to_string()).unwrap_or_default(),
-                            props.AlbumArtist().map(|s|s.to_string()).unwrap_or_default());
-                        best_session=Some(session.clone());
+                        let album = (
+                            props
+                                .AlbumTitle()
+                                .map(|s| s.to_string())
+                                .unwrap_or_default(),
+                            props
+                                .AlbumArtist()
+                                .map(|s| s.to_string())
+                                .unwrap_or_default(),
+                        );
+                        best_session = Some(session.clone());
                         best_info = Some(info);
-                        best_album=album;
+                        best_album = album;
                     }
-                    let family_of=|app_id:&str|{
-                        let app_id=app_id.to_ascii_lowercase();
-                        if app_id=="spotify.exe" || app_id=="spotify" || app_id.starts_with("spotifyab.spotify") {Some(crate::media_queue::Source::Spotify)}
-                        else if app_id=="brave.exe" || app_id=="brave" || app_id.starts_with("brave."){Some(crate::media_queue::Source::Youtube)}else{None}
+                    let family_of = |app_id: &str| {
+                        let app_id = app_id.to_ascii_lowercase();
+                        if app_id == "spotify.exe"
+                            || app_id == "spotify"
+                            || app_id.starts_with("spotifyab.spotify")
+                        {
+                            Some(crate::media_queue::Source::Spotify)
+                        } else if app_id == "brave.exe"
+                            || app_id == "brave"
+                            || app_id.starts_with("brave.")
+                        {
+                            Some(crate::media_queue::Source::Youtube)
+                        } else {
+                            None
+                        }
                     };
                     // One AUMID read per titled session; the cards reuse it for
                     // their family and for their app name.
-                    let aumids: Vec<String>=titled.iter().map(|(session,..)|session.SourceAppUserModelId().ok().map(|s|s.to_string()).unwrap_or_default()).collect();
-                    let families: Vec<Option<crate::media_queue::Source>>=aumids.iter().map(|id|family_of(id)).collect();
+                    let aumids: Vec<String> = titled
+                        .iter()
+                        .map(|(session, ..)| {
+                            session
+                                .SourceAppUserModelId()
+                                .ok()
+                                .map(|s| s.to_string())
+                                .unwrap_or_default()
+                        })
+                        .collect();
+                    let families: Vec<Option<crate::media_queue::Source>> =
+                        aumids.iter().map(|id| family_of(id)).collect();
                     let identity=best_session.as_ref().and_then(|s:&windows::Media::Control::GlobalSystemMediaTransportControlsSession|s.cast::<windows::core::IUnknown>().ok()).map(|s|s.as_raw() as usize).unwrap_or(0);
-                    if identity!=displayed_identity {displayed_identity=identity;native_generation=uuid::Uuid::new_v4().simple().to_string();}
-                    let family=families.get(chosen).copied().flatten();
-                    displayed_session=best_session;
+                    if identity != displayed_identity {
+                        displayed_identity = identity;
+                        native_generation = uuid::Uuid::new_v4().simple().to_string();
+                    }
+                    let family = families.get(chosen).copied().flatten();
+                    displayed_session = best_session;
                     let mut current = best_info.unwrap_or(MediaInfo {
-                        target_generation:String::new(),
-                        app:String::new(),
+                        target_generation: String::new(),
+                        app: String::new(),
                         title: "".into(),
                         artist: "".into(),
                         is_playing: false,
@@ -1053,43 +1287,104 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                         seek_enabled: false,
                         position_updated_at: 0,
                         lyrics: None,
+                        track_key: String::new(),
+                        lyrics_lookup_eligible: false,
                     });
                     // The native SMTC app stays the volume target even when a
                     // connector owns the track (YouTube in Brave -> Brave).
                     current.app = crate::media_bridge::app_display_name(
                         aumids.get(chosen).map(String::as_str).unwrap_or(""),
                     );
-                    crate::media_bridge::native_update(crate::media_queue::NativeHint{source:family,playing:current.is_playing,has_media:current.has_media},&native_generation);
-                    current.target_generation=native_generation.clone();
-                    let connector=crate::media_bridge::active();
+                    crate::media_bridge::native_update(
+                        crate::media_queue::NativeHint {
+                            source: family,
+                            playing: current.is_playing,
+                            has_media: current.has_media,
+                        },
+                        &native_generation,
+                    );
+                    current.target_generation = native_generation.clone();
+                    // The native identity is decided before a connector may
+                    // replace the text, so the key follows the SMTC session and
+                    // not the connector's track. The card loop computes the same
+                    // key from the same evidence, so one pass never disagrees.
+                    let playback = playbacks.get(chosen).copied().flatten();
+                    current.lyrics_lookup_eligible =
+                        native_lyrics_lookup_eligible(family, playback);
+                    current.track_key = native_track_keys.key(
+                        identity,
+                        &native_generation,
+                        &current.title,
+                        &current.artist,
+                        current.duration_ms,
+                        playback,
+                    );
+                    let connector = crate::media_bridge::active();
                     // Captured before the snapshot below moves the target.
-                    let connector_family=connector.as_ref().map(|target|target.source);
+                    let connector_family = connector.as_ref().map(|target| target.source);
                     // Only the connector target can own the list's primary card.
-                    let connector_primary=connector.is_some();
+                    let connector_primary = connector.is_some();
                     // A connector names each queue entry, so a switch between duplicates is still
                     // a track change; native-only playback has nothing finer than its text.
-                    let track=match &connector{
-                        Some(target)=>format!("connector\n{}\n{}",target.generation,target.snapshot.current_id),
-                        None=>format!("native\n{}\n{}\n{}",native_generation,current.title,current.artist),
+                    let track = match &connector {
+                        Some(target) => format!(
+                            "connector\n{}\n{}",
+                            target.generation, target.snapshot.current_id
+                        ),
+                        None => format!(
+                            "native\n{}\n{}\n{}",
+                            native_generation, current.title, current.artist
+                        ),
                     };
-                    if let Some(target)=&connector{
+                    if let Some(target) = &connector {
                         // Artwork may be reused for identical content; routing never uses text.
-                        if current.title!=target.snapshot.title || current.artist!=target.snapshot.artist{current.artwork=None;}
+                        if current.title != target.snapshot.title
+                            || current.artist != target.snapshot.artist
+                        {
+                            current.artwork = None;
+                        }
                     }
-                    let art_context=crate::media_artwork::ArtContext{title:current.title.clone(),artist:current.artist.clone(),album:best_album.0,album_artist:best_album.1};
-                    current.artwork=art_gate.filter(&track,&art_context,current.artwork.take(),crate::media_bridge::now());
+                    let art_context = crate::media_artwork::ArtContext {
+                        title: current.title.clone(),
+                        artist: current.artist.clone(),
+                        album: best_album.0,
+                        album_artist: best_album.1,
+                    };
+                    current.artwork = art_gate.filter(
+                        &track,
+                        &art_context,
+                        current.artwork.take(),
+                        crate::media_bridge::now(),
+                    );
                     // The displayed player's own cover, as the gate accepted it. A
                     // connector snapshot that disagrees with the native text has
                     // already blanked it, so a stale SMTC cover never lands on a
                     // card.
-                    let displayed_art=current.artwork.clone();
-                    if !art_gate.is_provisional(){native_art_cache.remember(&current.title,&current.artist,current.artwork.as_deref());}
-                    if let Some(target)=connector{
-                        current.title=target.snapshot.title;current.artist=target.snapshot.artist;
-                        current.lyrics=crate::media_bridge::lyrics_for(&target.generation,&target.snapshot.current_id);
-                        current.target_generation=target.generation;current.is_playing=target.snapshot.is_playing;current.has_media=true;
-                        current.position_ms=target.snapshot.position_ms;current.duration_ms=target.snapshot.duration_ms;
-                        current.seek_enabled=target.snapshot.seek_enabled;current.position_updated_at=crate::media_bridge::now();
+                    let displayed_art = current.artwork.clone();
+                    if !art_gate.is_provisional() {
+                        native_art_cache.remember(
+                            &current.title,
+                            &current.artist,
+                            current.artwork.as_deref(),
+                        );
+                    }
+                    if let Some(target) = connector {
+                        current.title = target.snapshot.title;
+                        current.artist = target.snapshot.artist;
+                        current.lyrics = crate::media_bridge::lyrics_for(
+                            &target.generation,
+                            &target.snapshot.current_id,
+                        );
+                        // A connector track is never a native lyric target.
+                        current.track_key = target.snapshot.current_id;
+                        current.lyrics_lookup_eligible = false;
+                        current.target_generation = target.generation;
+                        current.is_playing = target.snapshot.is_playing;
+                        current.has_media = true;
+                        current.position_ms = target.snapshot.position_ms;
+                        current.duration_ms = target.snapshot.duration_ms;
+                        current.seek_enabled = target.snapshot.seek_enabled;
+                        current.position_updated_at = crate::media_bridge::now();
                     }
                     // Windows-only players get a card each; publish them before the
                     // list so the emitted media-list carries them. The generation
@@ -1098,57 +1393,103 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                     // Every card carries its own cover. A thumbnail is read only
                     // on a cache miss, so a repeat poll with nothing new costs
                     // nothing, and a paused player is never read at all.
-                    let session_art: Vec<Option<Vec<String>>> = titled.iter().enumerate().map(|(index,(_,props,title,artist,is_playing))|{
-                        if index==chosen {displayed_art.clone()}
-                        else if *is_playing {
-                            native_art_cache.get(title,artist).or_else(||{
-                                let art=thumbnail(props);
-                                native_art_cache.remember(title,artist,art.as_deref());
-                                art
-                            })
-                        } else {None}
-                    }).collect();
-                    let identities: Vec<usize> = titled.iter().map(|(session,..)|session.cast::<windows::core::IUnknown>().ok().map(|s|s.as_raw() as usize).unwrap_or(0)).collect();
-                    session_generations.retain(|id,_|identities.contains(id));
+                    let session_art: Vec<Option<Vec<String>>> = titled
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (_, props, title, artist, is_playing))| {
+                            if index == chosen {
+                                displayed_art.clone()
+                            } else if *is_playing {
+                                native_art_cache.get(title, artist).or_else(|| {
+                                    let art = thumbnail(props);
+                                    native_art_cache.remember(title, artist, art.as_deref());
+                                    art
+                                })
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    let identities: Vec<usize> = titled
+                        .iter()
+                        .map(|(session, ..)| {
+                            session
+                                .cast::<windows::core::IUnknown>()
+                                .ok()
+                                .map(|s| s.as_raw() as usize)
+                                .unwrap_or(0)
+                        })
+                        .collect();
+                    session_generations.retain(|id, _| identities.contains(id));
+                    native_track_keys.retain(&identities);
                     action_sessions.clear();
-                    let playing=crate::media_bridge::playing_sources_now(crate::media_bridge::now());
-                    let mut native_cards=Vec::new();
-                    for (index,identity) in identities.iter().enumerate() {
-                        let (session,_,title,artist,is_playing)=&titled[index];
-                        if !is_playing {continue;}
-                        let generation=if index==chosen {native_generation.clone()} else {
-                            session_generations.entry(*identity).or_insert_with(||uuid::Uuid::new_v4().simple().to_string()).clone()
+                    let playing =
+                        crate::media_bridge::playing_sources_now(crate::media_bridge::now());
+                    let mut native_cards = Vec::new();
+                    for (index, identity) in identities.iter().enumerate() {
+                        let (session, props, title, artist, is_playing) = &titled[index];
+                        if !is_playing {
+                            continue;
+                        }
+                        let generation = if index == chosen {
+                            native_generation.clone()
+                        } else {
+                            session_generations
+                                .entry(*identity)
+                                .or_insert_with(|| uuid::Uuid::new_v4().simple().to_string())
+                                .clone()
                         };
-                        action_sessions.insert(generation.clone(),session.clone());
-                        if crate::media_bridge::connector_represented(families[index],&playing) {continue;}
-                        let (position_ms,duration_ms,seek_enabled)=timeline(session);
-                        native_cards.push(crate::media_bridge::MediaCard{
+                        action_sessions.insert(generation.clone(), session.clone());
+                        if crate::media_bridge::connector_represented(families[index], &playing) {
+                            continue;
+                        }
+                        let (position_ms, duration_ms, seek_enabled) = timeline(session);
+                        let playback = playbacks[index];
+                        // Same evidence as the MediaInfo key above, so one pass
+                        // never gives the card and the single player two keys.
+                        let track_key = native_track_keys.key(
+                            *identity,
+                            &generation,
+                            title,
+                            artist,
+                            duration_ms,
+                            playback,
+                        );
+                        native_cards.push(crate::media_bridge::MediaCard {
                             generation,
-                            source:"Windows".into(),
-                            app:crate::media_bridge::app_display_name(&aumids[index]),
-                            title:title.clone(),
-                            artist:artist.clone(),
-                            is_playing:true,
-                            artwork:session_art[index].clone(),
+                            source: "Windows".into(),
+                            app: crate::media_bridge::app_display_name(&aumids[index]),
+                            title: title.clone(),
+                            artist: artist.clone(),
+                            is_playing: true,
+                            artwork: session_art[index].clone(),
                             position_ms,
                             duration_ms,
                             seek_enabled,
-                            position_updated_at:crate::media_bridge::now(),
-                            queue:false,
-                            primary:index==chosen && !connector_primary,
-                            kind:"player".into(),
-                            muted:false,
-                            family:families[index],
+                            position_updated_at: crate::media_bridge::now(),
+                            lyrics: None,
+                            track_key,
+                            lyrics_lookup_eligible: families[index].is_none()
+                                && lyrics_lookup_eligible(props),
+                            queue: false,
+                            primary: index == chosen && !connector_primary,
+                            kind: "player".into(),
+                            muted: false,
+                            family: families[index],
                         });
                     }
                     crate::media_bridge::set_native_cards(native_cards);
-                    let mut list=crate::media_bridge::media_list(crate::media_bridge::now());
+                    let mut list = crate::media_bridge::media_list(crate::media_bridge::now());
                     // The Spotify card borrows the cover of the one Spotify
                     // player; YouTube cards keep none. The family chose it.
-                    if let Some(index)=crate::media_bridge::spotify_art_session(&families) {
-                        if let Some(art)=session_art.get(index).cloned().flatten() {
-                            if let Some(card)=list.cards.iter_mut().find(|c|c.source=="Spotify") {
-                                if card.artwork.is_none(){card.artwork=Some(art);}
+                    if let Some(index) = crate::media_bridge::spotify_art_session(&families) {
+                        if let Some(art) = session_art.get(index).cloned().flatten() {
+                            if let Some(card) =
+                                list.cards.iter_mut().find(|c| c.source == "Spotify")
+                            {
+                                if card.artwork.is_none() {
+                                    card.artwork = Some(art);
+                                }
                             }
                         }
                     }
@@ -1157,37 +1498,48 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                     // primary target's source is the displayed session's family.
                     // Text is not identity, and every other card already carries
                     // its own cover, so nothing else is filled here.
-                    let displayed_player_card=matches!((connector_family,families.get(chosen).copied().flatten()),(Some(connector_family),Some(family)) if connector_family==family);
+                    let displayed_player_card = matches!((connector_family,families.get(chosen).copied().flatten()),(Some(connector_family),Some(family)) if connector_family==family);
                     if displayed_player_card {
-                        if let Some(card)=list.cards.iter_mut().find(|c|c.primary){
-                            if card.artwork.is_none(){card.artwork=current.artwork.clone();}
+                        if let Some(card) = list.cards.iter_mut().find(|c| c.primary) {
+                            if card.artwork.is_none() {
+                                card.artwork = current.artwork.clone();
+                            }
                         }
                     }
                     // Same debounce as media-update: positions drift every poll.
-                    if last_emitted_list.as_ref().is_none_or(|last|!crate::media_bridge::same_list(last,&list)){
-                        let _=handle_system.emit("media-list",list.clone());
-                        last_emitted_list=Some(list);
+                    if last_emitted_list
+                        .as_ref()
+                        .is_none_or(|last| !crate::media_bridge::same_list(last, &list))
+                    {
+                        let _ = handle_system.emit("media-list", list.clone());
+                        last_emitted_list = Some(list);
                     }
                     let art_str = current.artwork.as_ref().and_then(|a| a.first()).cloned();
                     // A sheet arriving after the track's first emit must still
-                    // reach the notch, so its identity joins the debounce.
-                    let lyrics_key=current.lyrics.clone();
-                    if last_emitted_info.as_ref().is_none_or(|(t, a, p, h, art, lyr, pos, dur, generation)| {
-                        t != &current.title || a != &current.artist || p != &current.is_playing || h != &current.has_media || art != &art_str ||
-                        lyr != &lyrics_key ||
-                        generation!=&current.target_generation || dur!=&current.duration_ms ||
-                        // For position: emit if >1s difference (avoid spamming on every poll)
-                        (*pos - current.position_ms).abs() > 1000
-                    }) {
+                    // reach the notch, so its identity joins the debounce, as do
+                    // the key and the eligibility the surfaces now display.
+                    let emitted = EmittedInfo::new(&current, art_str);
+                    if last_emitted_info
+                        .as_ref()
+                        .is_none_or(|last| last.differs(&emitted))
+                    {
                         let _ = handle_system.emit("media-update", current.clone());
                         ANY_MEDIA_PLAYING.store(current.is_playing, Ordering::Relaxed);
-                        last_emitted_info = Some((current.title, current.artist, current.is_playing, current.has_media, art_str, lyrics_key, current.position_ms, current.duration_ms,current.target_generation));
+                        last_emitted_info = Some(emitted);
                     }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(64));
             }
         }
     });
+
+    tx
+}
+
+/// Starts Bloom's production system workers: the audio/SMTC worker plus the
+/// brightness WMI subscription and the window visibility/capture worker.
+pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
+    let tx = setup_media_worker(app_handle.clone());
 
     let handle_brightness = app_handle.clone();
     std::thread::spawn(move || {
@@ -1251,19 +1603,11 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
     let tx_clone = tx.clone();
     let handle_visibility = app_handle.clone();
     std::thread::spawn(move || {
-        use windows::Win32::Foundation::{POINT, RECT};
-        use windows::Win32::Graphics::Gdi::ClientToScreen;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetClientRect, GetForegroundWindow, GetWindowLongW, GetWindowRect, IsIconic, IsWindow,
-            IsZoomed, GWL_STYLE, WS_CAPTION, WS_MAXIMIZE,
-        };
         let mut last_visible = true;
         let mut last_notch_hidden = false;
         let mut last_notch_overlap: Option<bool> = None;
-        let mut last_fg_maximized = false;
-        let mut last_hwnd = HWND(std::ptr::null_mut());
         let last_emit = Instant::now();
-        let mut is_known_shell = false;
+        let mut foreground_tracker = ForegroundTracker::default();
         let my_process_id = std::process::id();
         let mut last_monitor_update = Instant::now() - Duration::from_secs(5);
         let mut cached_scale = 1.0f64;
@@ -1276,7 +1620,7 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                 std::thread::sleep(std::time::Duration::from_millis(150));
                 continue;
             }
-            unsafe {
+            {
                 let now = Instant::now();
                 if now.duration_since(last_monitor_update) > Duration::from_millis(1000) {
                     if let Some(m) = handle_visibility.primary_monitor().ok().flatten() {
@@ -1284,249 +1628,22 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                         last_monitor_update = now;
                     }
                 }
-                use windows::Win32::Graphics::Gdi::{
-                    GetMonitorInfoA, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-                };
-                let mut hwnd = GetForegroundWindow();
-
-                // Bloom's HUD and menus can briefly become the foreground
-                // window while the user drags a control or right-clicks the
-                // dock. Walking the Z-order from that window may select a
-                // different app on every tick, making the smart dock flash.
-                // Keep evaluating the last real foreground window until an
-                // external app actually takes focus. Native popup menus use
-                // the #32768 class and need the same treatment.
-                let mut foreground_pid = 0u32;
-                if !hwnd.is_invalid() {
-                    GetWindowThreadProcessId(hwnd, Some(&mut foreground_pid));
-                }
-                let mut foreground_class = [0u8; 256];
-                let foreground_class_len = if hwnd.is_invalid() {
-                    0
-                } else {
-                    windows::Win32::UI::WindowsAndMessaging::GetClassNameA(
-                        hwnd,
-                        &mut foreground_class,
-                    )
-                };
-                let is_popup_menu = &foreground_class[..foreground_class_len as usize] == b"#32768";
-                if (foreground_pid == my_process_id || is_popup_menu)
-                    && !last_hwnd.is_invalid()
-                    && IsWindow(Some(last_hwnd)).as_bool()
-                    && IsWindowVisible(last_hwnd).as_bool()
-                    && !IsIconic(last_hwnd).as_bool()
-                {
-                    hwnd = last_hwnd;
-                }
-
-                // Find the first meaningful window for overlap detection.
-                // We skip Bloom windows, invisible windows, minimized windows, and 'cloaked' system ghosts.
-                // On systems with many top-level shell/helper windows, the app can be
-                // far down the Z-order. Keep a generous bound, but never treat the
-                // unchecked window at the bound as a valid foreground window.
-                let mut check_count = 0;
-                let mut found_window = false;
-                while !hwnd.is_invalid() && check_count < 512 {
-                    let mut process_id = 0u32;
-                    GetWindowThreadProcessId(hwnd, Some(&mut process_id));
-
-                    let mut class_name = [0u8; 256];
-                    let len = windows::Win32::UI::WindowsAndMessaging::GetClassNameA(
-                        hwnd,
-                        &mut class_name,
-                    );
-                    let class_str = std::str::from_utf8(&class_name[..len as usize]).unwrap_or("");
-
-                    let is_bloom = process_id == my_process_id || class_str.contains("Bloom");
-                    let is_popup_menu = class_str == "#32768";
-                    let is_visible = IsWindowVisible(hwnd).as_bool();
-                    let is_iconic = IsIconic(hwnd).as_bool();
-
-                    let mut cloaked = 0u32;
-                    let is_cloaked = DwmGetWindowAttribute(
-                        hwnd,
-                        windows::Win32::Graphics::Dwm::DWMWA_CLOAKED,
-                        &mut cloaked as *mut _ as *mut _,
-                        4,
-                    )
-                    .is_ok()
-                        && cloaked != 0;
-
-                    let mut rect = RECT::default();
-                    let has_valid_rect = GetWindowRect(hwnd, &mut rect).is_ok()
-                        && (rect.right - rect.left) > 0
-                        && (rect.bottom - rect.top) > 0;
-
-                    if is_bloom
-                        || is_popup_menu
-                        || !is_visible
-                        || is_iconic
-                        || is_cloaked
-                        || !has_valid_rect
-                    {
-                        hwnd = windows::Win32::UI::WindowsAndMessaging::GetWindow(
-                            hwnd,
-                            windows::Win32::UI::WindowsAndMessaging::GW_HWNDNEXT,
-                        )
-                        .unwrap_or_default();
-                        check_count += 1;
-                    } else {
-                        found_window = true;
-                        break;
-                    }
-                }
-                if !found_window {
-                    hwnd = HWND(std::ptr::null_mut());
-                }
-
-                let mut should_notch_overlap = false;
-                let mut current_is_fs = false;
-
-                // Cheap check every tick: the foreground hwnd doesn't change when
-                // the user clicks maximize, so without this the adaptive dock
-                // would wait for the 3s fallback recompute to react.
-                let fg_is_maximized = !hwnd.is_invalid() && IsZoomed(hwnd).as_bool();
-
-                if !hwnd.is_invalid()
-                    && (hwnd != last_hwnd
-                        || fg_is_maximized != last_fg_maximized
-                        || last_emit.elapsed() >= Duration::from_secs(3))
-                {
-                    last_hwnd = hwnd;
-                    last_fg_maximized = fg_is_maximized;
-                    let mut class_name = [0u8; 256];
-                    let len = windows::Win32::UI::WindowsAndMessaging::GetClassNameA(
-                        hwnd,
-                        &mut class_name,
-                    );
-                    let class_str = std::str::from_utf8(&class_name[..len as usize]).unwrap_or("");
-                    let mut text = [0u16; 512];
-                    let text_len =
-                        windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(hwnd, &mut text);
-                    let title = String::from_utf16_lossy(&text[..text_len as usize]);
-
-                    let is_desktop = class_str == "Progman" || class_str == "WorkerW";
-                    let is_start_class =
-                        class_str == "Windows.UI.Core.CoreWindow" || class_str == "SimpleWindow";
-                    let mut process_id = 0u32;
-                    GetWindowThreadProcessId(hwnd, Some(&mut process_id));
-                    let is_start = is_start_class
-                        && ((title == "Start" || title == "Search")
-                            || is_start_menu_process(process_id));
-                    let is_shell = class_str == "Shell_TrayWnd"
-                        || class_str == "Shell_SecondaryTrayWnd"
-                        || is_start;
-
-                    is_known_shell = is_desktop || is_shell;
-                }
-
-                if !hwnd.is_invalid() {
-                    if is_known_shell {
-                        current_is_fs = false;
-                    } else {
-                        // Current hwnd is now guaranteed to be visible, non-iconic and non-cloaked
-                        use windows::Win32::UI::WindowsAndMessaging::{
-                            GWL_EXSTYLE, WS_EX_TOOLWINDOW,
-                        };
-                        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-                        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-
-                        let is_transient = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
-
-                        if !is_transient {
-                            let mut rect = RECT::default();
-                            let dwm_res = DwmGetWindowAttribute(
-                                hwnd,
-                                DWMWA_EXTENDED_FRAME_BOUNDS,
-                                &mut rect as *mut _ as *mut _,
-                                std::mem::size_of::<RECT>() as u32,
-                            );
-                            let has_rect =
-                                dwm_res.is_ok() || GetWindowRect(hwnd, &mut rect).is_ok();
-
-                            if has_rect {
-                                let h_monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                                let mut mi = MONITORINFO {
-                                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                                    ..Default::default()
-                                };
-
-                                if GetMonitorInfoA(h_monitor, &mut mi).as_bool() {
-                                    let screen_rect = mi.rcMonitor;
-                                    let is_primary = is_primary_monitor(mi.dwFlags);
-                                    let is_maximized =
-                                        IsZoomed(hwnd).as_bool() || (style & WS_MAXIMIZE.0) != 0;
-                                    let is_maximized_standard =
-                                        is_maximized && (style & WS_CAPTION.0) != 0;
-
-                                    let mut is_client_fullscreen = false;
-                                    let mut client_rect = RECT::default();
-                                    if GetClientRect(hwnd, &mut client_rect).is_ok() {
-                                        let mut top_left = POINT {
-                                            x: client_rect.left,
-                                            y: client_rect.top,
-                                        };
-                                        let mut bottom_right = POINT {
-                                            x: client_rect.right,
-                                            y: client_rect.bottom,
-                                        };
-                                        let _ = ClientToScreen(hwnd, &mut top_left);
-                                        let _ = ClientToScreen(hwnd, &mut bottom_right);
-
-                                        is_client_fullscreen = top_left.x <= screen_rect.left
-                                            && top_left.y <= screen_rect.top
-                                            && bottom_right.x >= screen_rect.right
-                                            && bottom_right.y >= screen_rect.bottom;
-                                    }
-
-                                    let is_matches_screen = rect.left <= screen_rect.left
-                                        && rect.top <= screen_rect.top
-                                        && rect.right >= screen_rect.right
-                                        && rect.bottom >= screen_rect.bottom;
-
-                                    // Truly fullscreen means client covers screen, OR window matches screen but is not just a standard maximized window
-                                    current_is_fs = is_primary
-                                        && (is_client_fullscreen || is_matches_screen)
-                                        && !is_maximized_standard;
-
-                                    if is_primary && (current_is_fs || is_maximized) {
-                                        should_notch_overlap = true;
-                                        // Standard maximized windows leave the dock's
-                                        // reserved strip empty on both sides, so the dock
-                                        // can stretch to a full taskbar. True fullscreen
-                                        // windows cover the screen and should not.
-                                    } else if is_primary {
-
-
-                                        if let Ok(notch_rect_lock) = NOTCH_RECT.lock() {
-                                            if let Some(nr) = *notch_rect_lock {
-                                                let scale = cached_scale;
-                                                let n_left = (nr.x as f64 * scale) as i32;
-                                                let n_right =
-                                                    n_left + (nr.width as f64 * scale) as i32;
-                                                let res_h = (36.0 * scale) as i32;
-                                                let trigger_y = screen_rect.top + res_h;
-
-                                                if rect.left < n_right - 4
-                                                    && rect.right > n_left + 4
-                                                    && rect.top < trigger_y - 4
-                                                {
-                                                    should_notch_overlap = true;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            current_is_fs = false;
-                        }
-                    }
-                } else {
-                    last_hwnd = hwnd;
-                    current_is_fs = false;
-                    is_known_shell = false;
-                }
+                let (_hwnd, fg_state) = foreground_tracker.poll(
+                    my_process_id,
+                    last_emit.elapsed() >= Duration::from_secs(3),
+                    |screen_rect| {
+                        let notch_rect_lock = NOTCH_RECT.lock().ok()?;
+                        let nr = (*notch_rect_lock)?;
+                        let scale = cached_scale;
+                        let n_left = (nr.x as f64 * scale) as i32;
+                        let n_right = n_left + (nr.width as f64 * scale) as i32;
+                        let res_h = (36.0 * scale) as i32;
+                        let trigger_y = screen_rect.top + res_h;
+                        Some((n_left, n_right, trigger_y))
+                    },
+                );
+                let should_notch_overlap = fg_state.overlapped;
+                let current_is_fs = fg_state.fullscreen;
 
                 CURRENT_NOTCH_OVERLAP
                     .store(if should_notch_overlap { 1 } else { 0 }, Ordering::Relaxed);
@@ -1550,16 +1667,8 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
 
                 // Hide the main notch window outright only over exclusive D3D
                 // fullscreen; other fullscreen apps just retract it via
-                // visibility-change. The probe re-reads this tick's hwnd; a
-                // missing window means keep the notch. hide()/show() never
-                // move focus, and the dock is not touched.
-                let notch_hidden = if hwnd.is_invalid() {
-                    false
-                } else {
-                    crate::fullscreen::ForegroundProbe::from_hwnd(hwnd)
-                        .map(|p| crate::fullscreen::notch_hidden_for(&p))
-                        .unwrap_or(false)
-                };
+                // visibility-change.
+                let notch_hidden = fg_state.exclusive_hidden;
                 if notch_hidden != last_notch_hidden {
                     if let Some(main_win) = handle_visibility.get_webview_window("main") {
                         if notch_hidden {
@@ -1620,6 +1729,7 @@ fn set_physical_monitors_brightness(brightness: u32) {
             _: *mut RECT,
             lparam: LPARAM,
         ) -> BOOL {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             let brightness = lparam.0 as u32;
             #[repr(C)]
             #[derive(Clone, Copy)]
@@ -1660,6 +1770,8 @@ fn set_physical_monitors_brightness(brightness: u32) {
                 }
             }
             true.into()
+            }))
+            .unwrap_or(BOOL(0))
         }
 
         let _ = EnumDisplayMonitors(
@@ -1786,7 +1898,7 @@ pub fn setup_brightness_worker() {
         let locator: IWbemLocator = match CoCreateInstance(&WbemLocator, None, CLSCTX_ALL) {
             Ok(l) => l,
             Err(_) => {
-                let _ = CoUninitialize();
+                CoUninitialize();
                 return;
             }
         };
@@ -1803,7 +1915,7 @@ pub fn setup_brightness_worker() {
         ) {
             Ok(s) => s,
             Err(_) => {
-                let _ = CoUninitialize();
+                CoUninitialize();
                 return;
             }
         };
@@ -1920,7 +2032,7 @@ pub fn setup_brightness_worker() {
             // 2. Desktop external monitor via Physical Monitor API (DXVA2 DDC/CI)
             set_physical_monitors_brightness(brightness);
         }
-        let _ = CoUninitialize();
+        CoUninitialize();
     });
 }
 
@@ -2110,10 +2222,36 @@ pub fn refresh_main_interaction(app_handle: &AppHandle) {
     update_main_interaction(app_handle, pt, now_ms(), fg_fs);
 }
 
+/// Pure classifier for Windows screen-capture UI (Snipping Tool / Screen
+/// Clipping) windows shared by `capture_ui_enum_proc` and unit tests.
+pub(crate) fn is_capture_ui_window_identity(
+    visible: bool,
+    iconic: bool,
+    same_process: bool,
+    process_image_path: Option<&str>,
+    class_name: &str,
+) -> bool {
+    if !visible || iconic || same_process {
+        return false;
+    }
+    if let Some(path) = process_image_path {
+        let lower = path.to_lowercase();
+        let name = lower.rsplit('\\').next().unwrap_or("");
+        if name == "snippingtool.exe"
+            || name == "screenclippinghost.exe"
+            || name == "screensketch.exe"
+        {
+            return true;
+        }
+    }
+    class_name.to_lowercase().contains("snipping")
+}
+
 /// True while a screen-capture UI (Windows Snipping Tool) has a visible window.
 /// Bloom's notch sits exactly where that toolbar lives, so it must get out of
 /// the way even if the capture window isn't recognised as fullscreen.
 unsafe extern "system" fn capture_ui_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
     use windows::Win32::UI::WindowsAndMessaging::IsIconic;
     let found = &mut *(lparam.0 as *mut bool);
     if *found {
@@ -2125,7 +2263,12 @@ unsafe extern "system" fn capture_ui_enum_proc(hwnd: HWND, lparam: LPARAM) -> BO
 
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if pid != 0 && pid != std::process::id() {
+    if pid != 0 && pid == std::process::id() {
+        return BOOL(1);
+    }
+
+    let mut process_image_path = None;
+    if pid != 0 {
         if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
             let mut buf = [0u16; 512];
             let mut len = buf.len() as u32;
@@ -2137,35 +2280,31 @@ unsafe extern "system" fn capture_ui_enum_proc(hwnd: HWND, lparam: LPARAM) -> BO
             )
             .is_ok()
             {
-                let path = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
-                let name = path.rsplit('\\').next().unwrap_or("");
-                if name == "snippingtool.exe"
-                    || name == "screenclippinghost.exe"
-                    || name == "screensketch.exe"
-                {
-                    *found = true;
-                }
+                process_image_path = Some(String::from_utf16_lossy(&buf[..len as usize]));
             }
             let _ = CloseHandle(handle);
         }
     }
 
-    if !*found {
-        use windows::Win32::UI::WindowsAndMessaging::GetClassNameA;
-        let mut class_buf = [0u8; 256];
-        let len = GetClassNameA(hwnd, &mut class_buf);
-        let class = std::str::from_utf8(&class_buf[..len as usize])
-            .unwrap_or("")
-            .to_lowercase();
-        if class.contains("snipping") {
-            *found = true;
-        }
+    if is_capture_ui_window_identity(true, false, false, process_image_path.as_deref(), "") {
+        *found = true;
+        return BOOL(1);
+    }
+
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameA;
+    let mut class_buf = [0u8; 256];
+    let len = GetClassNameA(hwnd, &mut class_buf);
+    let class = std::str::from_utf8(&class_buf[..len as usize]).unwrap_or("");
+    if is_capture_ui_window_identity(true, false, false, None, class) {
+        *found = true;
     }
 
     BOOL(1)
+    }))
+    .unwrap_or(BOOL(0))
 }
 
-fn is_capture_ui_present() -> bool {
+pub(crate) fn is_capture_ui_present() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
     let mut found = false;
     unsafe {
@@ -2343,12 +2482,67 @@ fn run_mouse_hook_thread() {
 }
 
 /// Top-edge hover-intent delay in milliseconds. `0` disables the gate so the
-/// notch reveals the moment the band is touched (the pre-fix behavior).
-fn top_edge_dwell_ms(app_handle: &AppHandle) -> i64 {
-    crate::utils::get_setting_str(app_handle, "bloom-notch-edge-delay")
-        .and_then(|s| s.parse::<i64>().ok())
+/// notch reveals the moment the band is touched.
+pub(crate) fn parse_notch_edge_delay_ms(raw: Option<&str>) -> i64 {
+    raw.and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(TOP_EDGE_DWELL_MS)
         .clamp(0, 2000)
+}
+
+/// Top-edge hover-intent delay in milliseconds. `0` disables the gate so the
+/// notch reveals the moment the band is touched (the pre-fix behavior).
+fn top_edge_dwell_ms(app_handle: &AppHandle) -> i64 {
+    parse_notch_edge_delay_ms(
+        crate::utils::get_setting_str(app_handle, "bloom-notch-edge-delay").as_deref(),
+    )
+}
+
+/// True when `(cursor_x, cursor_y)` lies inside the primary monitor's top-edge
+/// hot band. Shared by the WebView dwell gate, hit-testing continuity, and the
+/// hosted native notch.
+pub(crate) fn in_top_edge_band_for_bounds(
+    cursor_x: i32,
+    cursor_y: i32,
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: i32,
+    scale: f64,
+) -> bool {
+    cursor_y <= (mon_y + (TOP_EDGE_BAND_PX * scale) as i32)
+        && cursor_x >= mon_x
+        && cursor_x <= (mon_x + mon_w)
+}
+
+/// Pure dwell-state step shared by the WebView watchdog and hosted native
+/// notch top-edge monitor.
+pub(crate) fn step_top_edge_dwell(
+    enter_ms: &mut i64,
+    armed: &mut bool,
+    in_band: bool,
+    dwell_ms: i64,
+    now_ms: i64,
+) -> bool {
+    if !in_band {
+        *enter_ms = 0;
+        *armed = false;
+        return false;
+    }
+    if *armed {
+        return true;
+    }
+    if dwell_ms <= 0 {
+        *armed = true;
+        return true;
+    }
+    if *enter_ms == 0 {
+        *enter_ms = now_ms;
+        return false;
+    }
+    if now_ms - *enter_ms >= dwell_ms {
+        *armed = true;
+        return true;
+    }
+    false
 }
 
 /// True when the cursor sits inside the top-edge hot band on the primary
@@ -2366,9 +2560,7 @@ fn in_top_edge_band(cursor: windows::Win32::Foundation::POINT, scale: f64) -> bo
         .map(|s| s.0 as i32)
         .unwrap_or(1920);
 
-    cursor.y <= (mon_y + (TOP_EDGE_BAND_PX * scale) as i32)
-        && cursor.x >= mon_x
-        && cursor.x <= (mon_x + mon_w)
+    in_top_edge_band_for_bounds(cursor.x, cursor.y, mon_x, mon_y, mon_w, scale)
 }
 
 /// True once the cursor has stayed inside the top band long enough to count as
@@ -2385,29 +2577,14 @@ fn top_edge_armed_for(
     now: i64,
     scale: f64,
 ) -> bool {
-    if !in_top_edge_band(cursor, scale) {
-        MH_TOP_EDGE_ENTER_MS.store(0, Ordering::Relaxed);
-        MH_TOP_EDGE_ARMED.store(false, Ordering::Relaxed);
-        return false;
-    }
-    if MH_TOP_EDGE_ARMED.load(Ordering::Relaxed) {
-        return true;
-    }
+    let in_band = in_top_edge_band(cursor, scale);
     let dwell_ms = top_edge_dwell_ms(app_handle);
-    if dwell_ms <= 0 {
-        MH_TOP_EDGE_ARMED.store(true, Ordering::Relaxed);
-        return true;
-    }
-    let enter = MH_TOP_EDGE_ENTER_MS.load(Ordering::Relaxed);
-    if enter == 0 {
-        MH_TOP_EDGE_ENTER_MS.store(now, Ordering::Relaxed);
-        return false;
-    }
-    if now - enter >= dwell_ms {
-        MH_TOP_EDGE_ARMED.store(true, Ordering::Relaxed);
-        return true;
-    }
-    false
+    let mut enter = MH_TOP_EDGE_ENTER_MS.load(Ordering::Relaxed);
+    let mut armed = MH_TOP_EDGE_ARMED.load(Ordering::Relaxed);
+    let next = step_top_edge_dwell(&mut enter, &mut armed, in_band, dwell_ms, now);
+    MH_TOP_EDGE_ENTER_MS.store(enter, Ordering::Relaxed);
+    MH_TOP_EDGE_ARMED.store(armed, Ordering::Relaxed);
+    next
 }
 
 /// Hover + click-through state for the notch window. Shared by the mouse hook
@@ -2433,9 +2610,10 @@ fn update_main_interaction(
     // and must stay immediate. Fullscreen retracts even a fixed notch, so the
     // dwell is the only way back to it there.
     let finder_hidden = crate::myfinder::hidden();
-    let edge_armed = if finder_hidden || (!fg_fs
-        && notch_mode_is_fixed(get_setting_str(app_handle, "bloom-notch-mode").as_deref())
-    ) {
+    let edge_armed = if finder_hidden
+        || (!fg_fs
+            && notch_mode_is_fixed(get_setting_str(app_handle, "bloom-notch-mode").as_deref()))
+    {
         MH_TOP_EDGE_ENTER_MS.store(0, Ordering::Relaxed);
         MH_TOP_EDGE_ARMED.store(false, Ordering::Relaxed);
         false
@@ -2462,69 +2640,26 @@ fn update_main_interaction(
     let mut is_click_interactive = false;
     let main_rect_val = MAIN_WINDOW_RECT.lock().ok().and_then(|g| *g);
 
-    let finder = crate::myfinder::get_myfinder_state();
-    if finder.available {
-        // Use the same split silhouette as native clipping. A bounding box
-        // would claim MyFinder's neighbouring menu items while panels open.
-        if let Some((position, _)) = main_rect_val {
-            let inside = crate::window_region::main_contains(cursor.x - position.x, cursor.y - position.y);
-            is_click_interactive = inside && (NOTCH_IS_VISIBLE.load(Ordering::Relaxed) || (drag_held && !finder_hidden));
-            if inside && NOTCH_IS_VISIBLE.load(Ordering::Relaxed) {
-                is_notch_hovered = true;
-                MH_TOPBAR_EXPIRY_MS.store(now + 500, Ordering::Relaxed);
-            }
-        }
-    }
-
-    if let Some((win_pos, _)) = main_rect_val.filter(|_| !finder.available) {
-        if let Ok(region) = NOTCH_RECT.try_lock() {
-            if let Some(r) = *region {
-                let pad_x = (20.0 * scale) as i32;
-                let pad_y_bottom = (5.0 * scale) as i32;
-                // Hysteresis keeps the notch interactive a little past its
-                // bounds once grabbed, so removing the edge-forced
-                // interactivity doesn't reintroduce boundary flicker.
-                let hyst = if MH_LAST_MAIN_IGNORE.load(Ordering::Relaxed) == 0 {
-                    (10.0 * scale) as i32
-                } else {
-                    0
-                };
-                let rx = win_pos.x + (r.x as f64 * scale) as i32 - pad_x - hyst;
-                let rw = (r.width as f64 * scale) as i32 + (pad_x * 2) + (hyst * 2);
-                let ry_top = win_pos.y;
-                let ry_bottom = win_pos.y + (r.height as f64 * scale) as i32 + pad_y_bottom + hyst;
-
-                let in_notch_rect = cursor.x >= rx
-                    && cursor.x <= (rx + rw)
-                    && cursor.y >= ry_top
-                    && cursor.y <= ry_bottom;
-
-                // Approaching along the top edge keeps the window interactive
-                // while near the notch's horizontal span. This must stay
-                // immediate (never dwell-gated): NOTCH_RECT lags the expand/
-                // contract animation, and letting click-through flip mid-hover
-                // makes the notch expand/contract repeatedly. It is gated on
-                // the notch being on screen (or a live hover) so a hidden
-                // notch still can't swallow pass-by clicks.
-                let edge_pad = (60.0 * scale) as i32;
-                let in_top_span = in_top_edge_band(cursor, scale)
-                    && cursor.x >= rx - edge_pad
-                    && cursor.x <= rx + rw + edge_pad;
-
-                let notch_visible = NOTCH_IS_VISIBLE.load(Ordering::Relaxed);
-                let hover_active =
-                    is_notch_hovered || now < MH_TOPBAR_EXPIRY_MS.load(Ordering::Relaxed);
-                if (notch_visible || hover_active) && (in_notch_rect || in_top_span) {
-                    is_click_interactive = true;
-                }
-
-                // A held left button means a possible OS drag: OLE cannot
-                // hit-test a click-through window, so force interactivity over
-                // the notch or the drop target is unreachable.
-                if drag_held && (in_notch_rect || in_top_span) {
-                    is_click_interactive = true;
-                }
-            }
+    // One decision in both modes: the exact boxes the webview reported with
+    // SetWindowRgn, which the frontend refreshes during motion and
+    // hover-card animation. The previous fallback read NOTCH_RECT, a single
+    // bounding box that goes stale mid-animation and ignores hover cards, so
+    // click-through turned on while a painted surface was still under the
+    // cursor. With MyDockFinder active this is unchanged: the same split
+    // silhouette native clipping already uses.
+    if let Some((position, _)) = main_rect_val {
+        let finder = crate::myfinder::get_myfinder_state();
+        let inside =
+            crate::window_region::main_contains(cursor.x - position.x, cursor.y - position.y);
+        let notch_visible = NOTCH_IS_VISIBLE.load(Ordering::Relaxed);
+        // A held left button means a possible OS drag: OLE cannot hit-test a
+        // click-through window, so the drag stays interactive while it is
+        // over a painted box. A hidden MyDockFinder bar does not count.
+        is_click_interactive = inside
+            && (notch_visible || (drag_held && (!finder.available || !finder_hidden)));
+        if inside && notch_visible {
+            is_notch_hovered = true;
+            MH_TOPBAR_EXPIRY_MS.store(now + 500, Ordering::Relaxed);
         }
     }
 
@@ -2604,6 +2739,7 @@ unsafe extern "system" fn mouse_hook_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
     if code >= 0 && wparam.0 == WM_MOUSEMOVE as usize && !SHUTTING_DOWN.load(Ordering::Relaxed) {
         let cursor = (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt;
         queue_cursor(cursor);
@@ -2616,6 +2752,7 @@ unsafe extern "system" fn mouse_hook_proc(
     if code >= 0 && wparam.0 == WM_LBUTTONDOWN as usize {
         START_OPEN_AT_PRESS.store(crate::commands::is_start_menu_open(), Ordering::Relaxed);
     }
+    }));
     CallNextHookEx(None, code, wparam, lparam)
 }
 
@@ -2657,14 +2794,22 @@ fn process_mouse_position(app_handle: &AppHandle, cursor: windows::Win32::Founda
             if let Ok(Some(monitor)) = app_handle.primary_monitor() {
                 let pos = *monitor.position();
                 let size = *monitor.size();
-                *MH_CACHED_MON_POS.lock().unwrap() = Some((pos.x, pos.y));
-                *MH_CACHED_MON_SIZE.lock().unwrap() = Some((size.width, size.height));
+                *MH_CACHED_MON_POS.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((pos.x, pos.y));
+                *MH_CACHED_MON_SIZE.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((size.width, size.height));
                 MH_LAST_MONITOR_UPDATE_MS.store(now, Ordering::Relaxed);
             }
         }
 
-        let cached_pos = MH_CACHED_MON_POS.lock().unwrap().unwrap_or((0, 0));
-        let cached_size = MH_CACHED_MON_SIZE.lock().unwrap().unwrap_or((1920, 1080));
+        let cached_pos = MH_CACHED_MON_POS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or((0, 0));
+        let cached_size = MH_CACHED_MON_SIZE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or((1920, 1080));
         let mon_x = cached_pos.0;
         let mon_y = cached_pos.1;
         let mon_w = cached_size.0 as i32;
@@ -3116,7 +3261,7 @@ fn set_main_appbar_reservation(main_win: tauri::WebviewWindow, _reserve: bool) {
 /// The primary monitor's physical rect — MONITORINFO.rcMonitor, never the
 /// work area: a Monitor::position()/size() that reflects the work area would
 /// land the notch below a top appbar (the very bug this fixes).
-fn primary_monitor_rc() -> Option<windows::Win32::Foundation::RECT> {
+pub(crate) fn primary_monitor_rc() -> Option<windows::Win32::Foundation::RECT> {
     unsafe {
         use windows::Win32::Foundation::POINT;
         use windows::Win32::Graphics::Gdi::{
@@ -3134,16 +3279,26 @@ fn primary_monitor_rc() -> Option<windows::Win32::Foundation::RECT> {
     }
 }
 
-/// Where the notch's top-left corner belongs: centred on the primary
-/// monitor's physical top edge.
-fn main_notch_target(main_win: &tauri::WebviewWindow) -> Option<(i32, i32)> {
-    let size = main_win.outer_size().ok()?;
+/// Where the main window's top-left corner belongs. A taskbar host surface
+/// owns the position (the observed slot); every other surface — MyFinder or
+/// standalone — keeps the centred notch target on the primary monitor's
+/// physical top edge.
+fn main_anchor_target(main_win: &tauri::WebviewWindow) -> Option<(i32, i32)> {
+    if let Some((x, y)) = crate::taskbar::anchor_target() {
+        return Some((x, y));
+    }
+    // A monitor-sized taskbar frame must be centred on the notch canvas it is
+    // about to restore to, not on its current width, so leaving the taskbar
+    // lands in one frame instead of jumping on the next worker pass.
+    let width = crate::taskbar::restore_size()
+        .map(|(w, _)| w)
+        .or_else(|| main_win.outer_size().ok().map(|size| size.width as i32))?;
     let rc = primary_monitor_rc()?;
     Some(notch_top_left(
         rc.left,
         rc.top,
         rc.right - rc.left,
-        size.width as i32,
+        width,
     ))
 }
 
@@ -3162,6 +3317,7 @@ fn main_frame_hwnd() -> Option<windows::Win32::Foundation::HWND> {
             found: HWND,
         }
         unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             let ctx = &mut *(lp.0 as *mut Ctx);
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -3178,6 +3334,8 @@ fn main_frame_hwnd() -> Option<windows::Win32::Foundation::HWND> {
                 }
             }
             BOOL(1)
+            }))
+            .unwrap_or(BOOL(0))
         }
         let mut ctx = Ctx {
             pid: std::process::id(),
@@ -3192,7 +3350,10 @@ fn main_frame_hwnd() -> Option<windows::Win32::Foundation::HWND> {
     }
 }
 
-fn pin_main_to_monitor_top(main_win: &tauri::WebviewWindow, hwnd: windows::Win32::Foundation::HWND) {
+fn pin_main_to_monitor_top(
+    main_win: &tauri::WebviewWindow,
+    hwnd: windows::Win32::Foundation::HWND,
+) {
     // hwnd() may resolve to a child host rather than the visible frame —
     // pin the frame we can enumerate, falling back to the root ancestor.
     let enum_hwnd = main_frame_hwnd();
@@ -3204,7 +3365,8 @@ fn pin_main_to_monitor_top(main_win: &tauri::WebviewWindow, hwnd: windows::Win32
         "main_appbar",
         &format!(
             "hwnd-resolve: raw={:p} root={:p} enum={:?}",
-            hwnd.0, root_hwnd.0,
+            hwnd.0,
+            root_hwnd.0,
             enum_hwnd.map(|h| format!("{:p}", h.0)),
         ),
     );
@@ -3216,16 +3378,37 @@ fn pin_main_to_monitor_top(main_win: &tauri::WebviewWindow, hwnd: windows::Win32
         }
     });
     MAIN_PIN_HWND.store(hwnd.0 as usize, Ordering::Relaxed);
-    let Some((x, y)) = main_notch_target(main_win) else {
+    let Some((x, y)) = main_anchor_target(main_win) else {
         return;
     };
+    // Taskbar mode uses the whole monitor as its canvas, so the dropdown can
+    // show every row without scrolling; leaving the taskbar restores the
+    // notch's own frame size captured at startup.
+    let desired = crate::taskbar::anchor_size().or_else(crate::taskbar::restore_size);
     unsafe {
         use windows::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER, SWP_NOSIZE,
+            SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
         };
         let mut before = windows::Win32::Foundation::RECT::default();
         let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut before);
-        let ok = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
+        let resize = desired.is_some_and(|(w, h)| {
+            before.right - before.left != w || before.bottom - before.top != h
+        });
+        let (w, h) = desired.unwrap_or((0, 0));
+        let flags = if resize {
+            SWP_NOZORDER | SWP_NOACTIVATE
+        } else {
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE
+        };
+        let ok = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            if resize { w } else { 0 },
+            if resize { h } else { 0 },
+            flags,
+        );
         let mut after = windows::Win32::Foundation::RECT::default();
         let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut after);
         crate::diagnostics::record(
@@ -3233,8 +3416,14 @@ fn pin_main_to_monitor_top(main_win: &tauri::WebviewWindow, hwnd: windows::Win32
             &format!(
                 "pin: hwnd={:p} target={x},{y} ok={ok:?} before={},{}-{},{} after={},{}-{},{}",
                 hwnd.0,
-                before.left, before.top, before.right, before.bottom,
-                after.left, after.top, after.right, after.bottom,
+                before.left,
+                before.top,
+                before.right,
+                before.bottom,
+                after.left,
+                after.top,
+                after.right,
+                after.bottom,
             ),
         );
     }
@@ -3249,16 +3438,368 @@ fn notch_mode_reserves_work_area(_mode: Option<&str>) -> bool {
     false
 }
 
+/// Shipped `bloom-notch-mode` configuration values (`auto-hide` is a legacy
+/// alias for `smart`; missing or unknown values default to `fixed`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum NotchMode {
+    #[default]
+    Fixed,
+    Smart,
+    Peek,
+}
+
+/// Parses `bloom-notch-mode` matching `App.tsx` and `SETTINGS.md`.
+pub(crate) fn parse_notch_mode(raw: Option<&str>) -> NotchMode {
+    match raw {
+        Some("smart") | Some("auto-hide") => NotchMode::Smart,
+        Some("peek") => NotchMode::Peek,
+        _ => NotchMode::Fixed,
+    }
+}
+
+/// Classified foreground state relevant to notch visibility and overlap rules.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ForegroundState {
+    /// Exclusive D3D fullscreen covers the primary monitor (`SHQueryUserNotificationState == 3`).
+    pub exclusive_hidden: bool,
+    /// Borderless/fullscreen window covers the primary monitor.
+    pub fullscreen: bool,
+    /// Primary monitor maximized/fullscreen app or window intersecting the collapsed notch band.
+    pub overlapped: bool,
+}
+
+/// Pure foreground-window geometry and style classifier shared between the
+/// WebView system worker and hosted native notch controller.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classify_window_overlap(
+    is_known_shell: bool,
+    is_transient: bool,
+    is_primary: bool,
+    is_maximized: bool,
+    has_caption: bool,
+    window_rect: windows::Win32::Foundation::RECT,
+    client_screen_rect: Option<windows::Win32::Foundation::RECT>,
+    screen_rect: windows::Win32::Foundation::RECT,
+    notch_band: Option<(i32, i32, i32)>,
+) -> (bool, bool) {
+    if is_known_shell || is_transient || !is_primary {
+        return (false, false);
+    }
+
+    let is_maximized_standard = is_maximized && has_caption;
+    let is_client_fullscreen = client_screen_rect.is_some_and(|client| {
+        client.left <= screen_rect.left
+            && client.top <= screen_rect.top
+            && client.right >= screen_rect.right
+            && client.bottom >= screen_rect.bottom
+    });
+    let is_matches_screen = window_rect.left <= screen_rect.left
+        && window_rect.top <= screen_rect.top
+        && window_rect.right >= screen_rect.right
+        && window_rect.bottom >= screen_rect.bottom;
+
+    // Truly fullscreen means client covers screen, OR window matches screen but
+    // is not just a standard maximized window.
+    let current_is_fs = (is_client_fullscreen || is_matches_screen) && !is_maximized_standard;
+
+    let should_notch_overlap = if current_is_fs || is_maximized {
+        true
+    } else if let Some((n_left, n_right, trigger_y)) = notch_band {
+        window_rect.left < n_right - 4
+            && window_rect.right > n_left + 4
+            && window_rect.top < trigger_y - 4
+    } else {
+        false
+    };
+
+    (current_is_fs, should_notch_overlap)
+}
+
+/// Stateful Z-order foreground sampler that preserves the last external window
+/// while Bloom's own surfaces or native `#32768` popup menus momentarily hold focus.
+pub(crate) struct ForegroundTracker {
+    last_hwnd: HWND,
+    last_fg_maximized: bool,
+    is_known_shell: bool,
+    last_meta_refresh: Instant,
+}
+
+impl Default for ForegroundTracker {
+    fn default() -> Self {
+        Self {
+            last_hwnd: HWND(std::ptr::null_mut()),
+            last_fg_maximized: false,
+            is_known_shell: false,
+            last_meta_refresh: Instant::now() - Duration::from_secs(5),
+        }
+    }
+}
+
+impl ForegroundTracker {
+    pub(crate) fn poll(
+        &mut self,
+        my_process_id: u32,
+        force_meta_refresh: bool,
+        notch_band_for_screen: impl FnOnce(windows::Win32::Foundation::RECT) -> Option<(i32, i32, i32)>,
+    ) -> (HWND, ForegroundState) {
+        use windows::Win32::Foundation::{POINT, RECT};
+        use windows::Win32::Graphics::Gdi::{
+            ClientToScreen, GetMonitorInfoA, MonitorFromWindow, MONITORINFO,
+            MONITOR_DEFAULTTONEAREST,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetClientRect, GetForegroundWindow, GetWindowRect, IsIconic, IsWindow, IsZoomed,
+            GWL_STYLE, WS_CAPTION, WS_MAXIMIZE,
+        };
+
+        unsafe {
+            let mut hwnd = GetForegroundWindow();
+
+            // Bloom's HUD and menus can briefly become the foreground
+            // window while the user drags a control or right-clicks the
+            // dock. Walking the Z-order from that window may select a
+            // different app on every tick, making the smart dock flash.
+            // Keep evaluating the last real foreground window until an
+            // external app actually takes focus. Native popup menus use
+            // the #32768 class and need the same treatment.
+            let mut foreground_pid = 0u32;
+            if !hwnd.is_invalid() {
+                GetWindowThreadProcessId(hwnd, Some(&mut foreground_pid));
+            }
+            let mut foreground_class = [0u8; 256];
+            let foreground_class_len = if hwnd.is_invalid() {
+                0
+            } else {
+                windows::Win32::UI::WindowsAndMessaging::GetClassNameA(hwnd, &mut foreground_class)
+            };
+            let is_popup_menu = &foreground_class[..foreground_class_len as usize] == b"#32768";
+            if (foreground_pid == my_process_id || is_popup_menu)
+                && !self.last_hwnd.is_invalid()
+                && IsWindow(Some(self.last_hwnd)).as_bool()
+                && IsWindowVisible(self.last_hwnd).as_bool()
+                && !IsIconic(self.last_hwnd).as_bool()
+            {
+                hwnd = self.last_hwnd;
+            }
+
+            // Find the first meaningful window for overlap detection.
+            // We skip Bloom windows, invisible windows, minimized windows, and 'cloaked' system ghosts.
+            // On systems with many top-level shell/helper windows, the app can be
+            // far down the Z-order. Keep a generous bound, but never treat the
+            // unchecked window at the bound as a valid foreground window.
+            let mut check_count = 0;
+            let mut found_window = false;
+            while !hwnd.is_invalid() && check_count < 512 {
+                let mut process_id = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut process_id));
+
+                let mut class_name = [0u8; 256];
+                let len =
+                    windows::Win32::UI::WindowsAndMessaging::GetClassNameA(hwnd, &mut class_name);
+                let class_str = std::str::from_utf8(&class_name[..len as usize]).unwrap_or("");
+
+                let is_bloom = process_id == my_process_id || class_str.contains("Bloom");
+                let is_popup_menu = class_str == "#32768";
+                let is_visible = IsWindowVisible(hwnd).as_bool();
+                let is_iconic = IsIconic(hwnd).as_bool();
+
+                let mut cloaked = 0u32;
+                let is_cloaked = DwmGetWindowAttribute(
+                    hwnd,
+                    windows::Win32::Graphics::Dwm::DWMWA_CLOAKED,
+                    &mut cloaked as *mut _ as *mut _,
+                    4,
+                )
+                .is_ok()
+                    && cloaked != 0;
+
+                let mut rect = RECT::default();
+                let has_valid_rect = GetWindowRect(hwnd, &mut rect).is_ok()
+                    && (rect.right - rect.left) > 0
+                    && (rect.bottom - rect.top) > 0;
+
+                if is_bloom
+                    || is_popup_menu
+                    || !is_visible
+                    || is_iconic
+                    || is_cloaked
+                    || !has_valid_rect
+                {
+                    hwnd = windows::Win32::UI::WindowsAndMessaging::GetWindow(
+                        hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::GW_HWNDNEXT,
+                    )
+                    .unwrap_or_default();
+                    check_count += 1;
+                } else {
+                    found_window = true;
+                    break;
+                }
+            }
+            if !found_window {
+                hwnd = HWND(std::ptr::null_mut());
+            }
+
+            let mut should_notch_overlap = false;
+            let mut current_is_fs = false;
+
+            // Cheap check every tick: the foreground hwnd doesn't change when
+            // the user clicks maximize, so without this the adaptive dock
+            // would wait for the 3s fallback recompute to react.
+            let fg_is_maximized = !hwnd.is_invalid() && IsZoomed(hwnd).as_bool();
+            let periodic_refresh =
+                force_meta_refresh || self.last_meta_refresh.elapsed() >= Duration::from_secs(3);
+
+            if !hwnd.is_invalid()
+                && (hwnd != self.last_hwnd
+                    || fg_is_maximized != self.last_fg_maximized
+                    || periodic_refresh)
+            {
+                self.last_hwnd = hwnd;
+                self.last_fg_maximized = fg_is_maximized;
+                self.last_meta_refresh = Instant::now();
+                let mut class_name = [0u8; 256];
+                let len =
+                    windows::Win32::UI::WindowsAndMessaging::GetClassNameA(hwnd, &mut class_name);
+                let class_str = std::str::from_utf8(&class_name[..len as usize]).unwrap_or("");
+                let mut text = [0u16; 512];
+                let text_len =
+                    windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(hwnd, &mut text);
+                let title = String::from_utf16_lossy(&text[..text_len as usize]);
+
+                let is_desktop = class_str == "Progman" || class_str == "WorkerW";
+                let is_start_class =
+                    class_str == "Windows.UI.Core.CoreWindow" || class_str == "SimpleWindow";
+                let mut process_id = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut process_id));
+                let is_start = is_start_class
+                    && ((title == "Start" || title == "Search")
+                        || is_start_menu_process(process_id));
+                let is_shell = class_str == "Shell_TrayWnd"
+                    || class_str == "Shell_SecondaryTrayWnd"
+                    || is_start;
+
+                self.is_known_shell = is_desktop || is_shell;
+            }
+
+            if !hwnd.is_invalid() {
+                if self.is_known_shell {
+                    current_is_fs = false;
+                } else {
+                    let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+                    let is_transient = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
+
+                    if !is_transient {
+                        let mut rect = RECT::default();
+                        let dwm_res = DwmGetWindowAttribute(
+                            hwnd,
+                            DWMWA_EXTENDED_FRAME_BOUNDS,
+                            &mut rect as *mut _ as *mut _,
+                            std::mem::size_of::<RECT>() as u32,
+                        );
+                        let has_rect = dwm_res.is_ok() || GetWindowRect(hwnd, &mut rect).is_ok();
+
+                        if has_rect {
+                            let h_monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                            let mut mi = MONITORINFO {
+                                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                                ..Default::default()
+                            };
+
+                            if GetMonitorInfoA(h_monitor, &mut mi).as_bool() {
+                                let screen_rect = mi.rcMonitor;
+                                let is_primary = is_primary_monitor(mi.dwFlags);
+                                let is_maximized =
+                                    IsZoomed(hwnd).as_bool() || (style & WS_MAXIMIZE.0) != 0;
+                                let has_caption = (style & WS_CAPTION.0) != 0;
+
+                                let mut client_rect = RECT::default();
+                                let client_screen_rect =
+                                    if GetClientRect(hwnd, &mut client_rect).is_ok() {
+                                        let mut top_left = POINT {
+                                            x: client_rect.left,
+                                            y: client_rect.top,
+                                        };
+                                        let mut bottom_right = POINT {
+                                            x: client_rect.right,
+                                            y: client_rect.bottom,
+                                        };
+                                        let _ = ClientToScreen(hwnd, &mut top_left);
+                                        let _ = ClientToScreen(hwnd, &mut bottom_right);
+                                        Some(RECT {
+                                            left: top_left.x,
+                                            top: top_left.y,
+                                            right: bottom_right.x,
+                                            bottom: bottom_right.y,
+                                        })
+                                    } else {
+                                        None
+                                    };
+
+                                let notch_band = if is_primary {
+                                    notch_band_for_screen(screen_rect)
+                                } else {
+                                    None
+                                };
+                                (current_is_fs, should_notch_overlap) = classify_window_overlap(
+                                    false,
+                                    false,
+                                    is_primary,
+                                    is_maximized,
+                                    has_caption,
+                                    rect,
+                                    client_screen_rect,
+                                    screen_rect,
+                                    notch_band,
+                                );
+                            }
+                        }
+                    } else {
+                        current_is_fs = false;
+                    }
+                }
+            } else {
+                self.last_hwnd = hwnd;
+                current_is_fs = false;
+                self.is_known_shell = false;
+            }
+
+            let exclusive_hidden = if hwnd.is_invalid() {
+                false
+            } else {
+                crate::fullscreen::ForegroundProbe::from_hwnd(hwnd)
+                    .map(|p| crate::fullscreen::notch_hidden_for(&p))
+                    .unwrap_or(false)
+            };
+
+            (
+                hwnd,
+                ForegroundState {
+                    exclusive_hidden,
+                    fullscreen: current_is_fs,
+                    overlapped: should_notch_overlap,
+                },
+            )
+        }
+    }
+}
+
 /// Fixed mode keeps the notch always visible, so the top-edge reveal has
 /// nothing to reveal. An unset mode defaults to fixed, matching SETTINGS.md.
 fn notch_mode_is_fixed(mode: Option<&str>) -> bool {
-    mode.map(|m| m == "fixed").unwrap_or(true)
+    parse_notch_mode(mode) == NotchMode::Fixed
 }
 
 /// Top-left corner for the notch on the primary monitor's physical rect
 /// (`rcMonitor`), horizontally centred — never the work area, which a top
 /// appbar can shrink.
-fn notch_top_left(monitor_x: i32, monitor_y: i32, monitor_width: i32, window_width: i32) -> (i32, i32) {
+fn notch_top_left(
+    monitor_x: i32,
+    monitor_y: i32,
+    monitor_width: i32,
+    window_width: i32,
+) -> (i32, i32) {
     (
         monitor_x + (monitor_width - window_width).max(0) / 2,
         monitor_y,
@@ -3290,12 +3831,12 @@ pub fn apply_main_appbar_mode(app: &AppHandle, reserve: bool) {
     }
 }
 
-
 /// True when a top-level dialog is a Windows property sheet, detected by its
 /// tab-control child. This is locale-independent, unlike matching the
 /// "Properties" window title.
 unsafe fn dialog_has_tab_control(hwnd: HWND) -> bool {
     unsafe extern "system" fn child_proc(child: HWND, lparam: LPARAM) -> BOOL {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         let found = &mut *(lparam.0 as *mut bool);
         let mut class_name = [0u8; 64];
         let len = windows::Win32::UI::WindowsAndMessaging::GetClassNameA(child, &mut class_name);
@@ -3304,6 +3845,8 @@ unsafe fn dialog_has_tab_control(hwnd: HWND) -> bool {
             return BOOL(0);
         }
         BOOL(1)
+        }))
+        .unwrap_or(BOOL(0))
     }
 
     let mut found = false;
@@ -3323,6 +3866,7 @@ unsafe fn has_visible_owner(hwnd: HWND) -> bool {
 }
 
 pub unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
     let apps = &mut *(lparam.0 as *mut Vec<AppInfo>);
 
     if IsWindowVisible(hwnd).as_bool() {
@@ -3464,7 +4008,7 @@ pub unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> B
                     let is_browser_pwa = is_browser_host
                         && window_aumid
                             .as_deref()
-                            .map_or(false, crate::commands::is_browser_pwa_aumid);
+                            .is_some_and(crate::commands::is_browser_pwa_aumid);
 
                     let final_name = if ((is_browser_host
                         && (is_browser_pwa || window_aumid.is_none()))
@@ -3521,6 +4065,8 @@ pub unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> B
         }
     }
     true.into()
+    }))
+    .unwrap_or(BOOL(0))
 }
 
 pub fn unregister_appbar_native(hwnd: HWND) {
@@ -3550,7 +4096,6 @@ fn reposition_all_windows(app_handle: &AppHandle) {
             re_assert_topmost(frame_hwnd(hwnd));
         }
     }
-
 }
 
 static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
@@ -3615,6 +4160,7 @@ unsafe extern "system" fn display_monitor_proc(
     wparam: windows::Win32::Foundation::WPARAM,
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
     use windows::Win32::Foundation::LRESULT;
     use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -3688,13 +4234,12 @@ unsafe extern "system" fn display_monitor_proc(
                 } else {
                     let mut color = 0u32;
                     let mut opaque = windows::core::BOOL(0);
-                    if unsafe {
-                        windows::Win32::Graphics::Dwm::DwmGetColorizationColor(
-                            &mut color,
-                            &mut opaque,
-                        )
-                        .is_ok()
-                    } {
+                    if windows::Win32::Graphics::Dwm::DwmGetColorizationColor(
+                        &mut color,
+                        &mut opaque,
+                    )
+                    .is_ok()
+                    {
                         let r = ((color >> 16) & 0xff) as u8;
                         let g = ((color >> 8) & 0xff) as u8;
                         let b = (color & 0xff) as u8;
@@ -3709,6 +4254,8 @@ unsafe extern "system" fn display_monitor_proc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+    }))
+    .unwrap_or(windows::Win32::Foundation::LRESULT(0))
 }
 
 static WEBVIEWS_WATCHED_AT: OnceLock<Instant> = OnceLock::new();
@@ -3721,41 +4268,59 @@ static RECOVERING_FROM_WEBVIEW_FAILURE: AtomicBool = AtomicBool::new(false);
 pub fn watch_webview_processes(app: &AppHandle) {
     let _ = WEBVIEWS_WATCHED_AT.set(Instant::now());
     for (_, window) in app.webview_windows() {
-        let handle = app.clone();
-        let _ = window.with_webview(move |webview| unsafe {
-            use webview2_com::Microsoft::Web::WebView2::Win32::{
-                COREWEBVIEW2_PROCESS_FAILED_KIND,
-                COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
-                COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
-            };
-            use webview2_com::ProcessFailedEventHandler;
-
-            let Ok(core) = webview.controller().CoreWebView2() else {
-                return;
-            };
-            let mut token = 0i64;
-            let _ = core.add_ProcessFailed(
-                &ProcessFailedEventHandler::create(Box::new(move |_, args| {
-                    let Some(args) = args else {
-                        return Ok(());
-                    };
-                    let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
-                    args.ProcessFailedKind(&mut kind)?;
-                    if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
-                        || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
-                    {
-                        crate::diagnostics::record(
-                            "webview_failure",
-                            &format!("process_kind={kind:?}"),
-                        );
-                        recover_from_webview_failure(&handle);
-                    }
-                    Ok(())
-                })),
-                &mut token,
-            );
-        });
+        watch_window_processes(app, &window, None);
     }
+}
+
+/// Attaches the crash watcher to one webview. Settings is created on demand,
+/// so it gets this watcher when it is created as well. `closing` is that
+/// window's own flag: it is set just before the app destroys the window on
+/// purpose, and that exit is not a failure.
+pub fn watch_window_processes(
+    app: &AppHandle,
+    window: &tauri::WebviewWindow,
+    closing: Option<std::sync::Arc<AtomicBool>>,
+) {
+    let handle = app.clone();
+    let _ = window.with_webview(move |webview| unsafe {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_PROCESS_FAILED_KIND,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+        };
+        use webview2_com::ProcessFailedEventHandler;
+
+        let Ok(core) = webview.controller().CoreWebView2() else {
+            return;
+        };
+        let mut token = 0i64;
+        let _ = core.add_ProcessFailed(
+            &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                if closing
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                {
+                    return Ok(());
+                }
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                args.ProcessFailedKind(&mut kind)?;
+                if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+                    || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+                {
+                    crate::diagnostics::record(
+                        "webview_failure",
+                        &format!("process_kind={kind:?}"),
+                    );
+                    recover_from_webview_failure(&handle);
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
+    });
 }
 
 fn recover_from_webview_failure(handle: &AppHandle) {
@@ -3785,9 +4350,12 @@ fn recover_from_webview_failure(handle: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::{
-        controls_card_physical_rect, is_helper_name, is_launchable_entry, is_primary_monitor,
-        is_start_menu_process_path, notch_mode_is_fixed, notch_mode_reserves_work_area,
-        notch_top_left, pack_cursor, right_edge_band, trim_thumbnail_cache, unpack_cursor,
+        classify_window_overlap, controls_card_physical_rect, in_top_edge_band_for_bounds,
+        is_capture_ui_window_identity, is_helper_name, is_launchable_entry, is_primary_monitor,
+        is_start_menu_process_path, lyrics_lookup_eligible_for, native_lyrics_lookup_eligible,
+        notch_mode_is_fixed, notch_mode_reserves_work_area, notch_top_left, pack_cursor,
+        parse_notch_edge_delay_ms, parse_notch_mode, right_edge_band, step_top_edge_dwell,
+        unpack_cursor, EmittedInfo, MediaInfo, NativeTrackKeys, NotchMode, TOP_EDGE_DWELL_MS,
     };
 
     #[test]
@@ -3852,14 +4420,63 @@ mod tests {
     }
 
     #[test]
-    fn thumbnail_cache_evicts_oldest_live_windows() {
-        let mut cache = (0..20)
-            .map(|key| (key, (String::new(), key as i64)))
-            .collect();
-        trim_thumbnail_cache(&mut cache, 19, |_| true);
-        assert_eq!(cache.len(), 15);
-        assert!(cache.contains_key(&19));
-        assert!((0..5).all(|key| !cache.contains_key(&key)));
+    fn capture_ui_identity_matches_snipping_tool_windows_only() {
+        assert!(is_capture_ui_window_identity(
+            true,
+            false,
+            false,
+            Some(r"C:\Windows\SystemApps\SnippingTool.exe"),
+            "ApplicationFrameWindow"
+        ));
+        assert!(is_capture_ui_window_identity(
+            true,
+            false,
+            false,
+            Some(r"C:\Windows\System32\ScreenClippingHost.exe"),
+            "Windows.UI.Core.CoreWindow"
+        ));
+        assert!(is_capture_ui_window_identity(
+            true,
+            false,
+            false,
+            Some(r"C:\Program Files\WindowsApps\ScreenSketch.exe"),
+            ""
+        ));
+        assert!(is_capture_ui_window_identity(
+            true,
+            false,
+            false,
+            None,
+            "Microsoft-Windows-SnippingTool"
+        ));
+        assert!(!is_capture_ui_window_identity(
+            false,
+            false,
+            false,
+            Some(r"C:\Windows\SystemApps\SnippingTool.exe"),
+            "SnippingTool"
+        ));
+        assert!(!is_capture_ui_window_identity(
+            true,
+            true,
+            false,
+            Some(r"C:\Windows\SystemApps\SnippingTool.exe"),
+            "SnippingTool"
+        ));
+        assert!(!is_capture_ui_window_identity(
+            true,
+            false,
+            true,
+            Some(r"C:\Windows\SystemApps\SnippingTool.exe"),
+            "SnippingTool"
+        ));
+        assert!(!is_capture_ui_window_identity(
+            true,
+            false,
+            false,
+            Some(r"C:\Windows\explorer.exe"),
+            "Shell_TrayWnd"
+        ));
     }
 
     #[test]
@@ -3893,6 +4510,144 @@ mod tests {
     }
 
     #[test]
+    fn shared_notch_mode_edge_delay_dwell_and_overlap_predicates_match_shipped_rules() {
+        assert_eq!(parse_notch_mode(None), NotchMode::Fixed);
+        assert_eq!(parse_notch_mode(Some("fixed")), NotchMode::Fixed);
+        assert_eq!(parse_notch_mode(Some("unknown")), NotchMode::Fixed);
+        assert_eq!(parse_notch_mode(Some("smart")), NotchMode::Smart);
+        assert_eq!(parse_notch_mode(Some("auto-hide")), NotchMode::Smart);
+        assert_eq!(parse_notch_mode(Some("peek")), NotchMode::Peek);
+
+        assert_eq!(parse_notch_edge_delay_ms(None), TOP_EDGE_DWELL_MS);
+        assert_eq!(parse_notch_edge_delay_ms(Some("bad")), TOP_EDGE_DWELL_MS);
+        assert_eq!(parse_notch_edge_delay_ms(Some("-50")), 0);
+        assert_eq!(parse_notch_edge_delay_ms(Some("450")), 450);
+        assert_eq!(parse_notch_edge_delay_ms(Some("5000")), 2000);
+
+        assert!(in_top_edge_band_for_bounds(960, 0, 0, 0, 1920, 1.0));
+        assert!(in_top_edge_band_for_bounds(960, 12, 0, 0, 1920, 1.5));
+        assert!(!in_top_edge_band_for_bounds(960, 13, 0, 0, 1920, 1.5));
+        assert!(!in_top_edge_band_for_bounds(-10, 0, 0, 0, 1920, 1.0));
+
+        let mut enter = 0;
+        let mut armed = false;
+        assert!(!step_top_edge_dwell(
+            &mut enter, &mut armed, true, 200, 1000
+        ));
+        assert_eq!(enter, 1000);
+        assert!(!armed);
+        assert!(!step_top_edge_dwell(
+            &mut enter, &mut armed, true, 200, 1199
+        ));
+        assert!(step_top_edge_dwell(&mut enter, &mut armed, true, 200, 1200));
+        assert!(!step_top_edge_dwell(
+            &mut enter, &mut armed, false, 200, 1250
+        ));
+        assert_eq!(enter, 0);
+        assert!(!armed);
+        assert!(step_top_edge_dwell(&mut enter, &mut armed, true, 0, 1300));
+
+        let screen = windows::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let band = Some((740, 1180, 52));
+        let full = screen;
+        assert_eq!(
+            classify_window_overlap(
+                true,
+                false,
+                true,
+                false,
+                false,
+                full,
+                Some(full),
+                screen,
+                band
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            classify_window_overlap(
+                false,
+                true,
+                true,
+                false,
+                false,
+                full,
+                Some(full),
+                screen,
+                band
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            classify_window_overlap(
+                false,
+                false,
+                false,
+                false,
+                false,
+                full,
+                Some(full),
+                screen,
+                band
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            classify_window_overlap(
+                false,
+                false,
+                true,
+                true,
+                true,
+                full,
+                Some(full),
+                screen,
+                band
+            ),
+            (false, true)
+        );
+        assert_eq!(
+            classify_window_overlap(
+                false,
+                false,
+                true,
+                false,
+                false,
+                full,
+                Some(full),
+                screen,
+                band
+            ),
+            (true, true)
+        );
+        let touching = windows::Win32::Foundation::RECT {
+            left: 800,
+            top: 40,
+            right: 1100,
+            bottom: 600,
+        };
+        assert_eq!(
+            classify_window_overlap(false, false, true, false, true, touching, None, screen, band),
+            (false, true)
+        );
+        let side = windows::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: 700,
+            bottom: 600,
+        };
+        assert_eq!(
+            classify_window_overlap(false, false, true, false, true, side, None, screen, band),
+            (false, false)
+        );
+    }
+
+    #[test]
     fn notch_top_left_centres_on_the_monitor_not_the_work_area() {
         // Full-width primary monitor: top-left of rcMonitor, y = 0.
         assert_eq!(notch_top_left(0, 0, 1536, 1536), (0, 0));
@@ -3920,6 +4675,171 @@ mod tests {
         assert!(is_launchable_entry(
             "Brave",
             "C:\\Program Files\\Brave\\brave.exe"
+        ));
+    }
+
+    fn media_info(track_key: &str, eligible: bool) -> MediaInfo {
+        MediaInfo {
+            target_generation: "generation".into(),
+            app: "Spotify".into(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            is_playing: true,
+            has_media: true,
+            artwork: None,
+            position_ms: 0,
+            duration_ms: 180_000,
+            seek_enabled: true,
+            position_updated_at: 0,
+            lyrics: None,
+            track_key: track_key.into(),
+            lyrics_lookup_eligible: eligible,
+        }
+    }
+
+    #[test]
+    fn same_title_different_key_emits_media_update() {
+        let first = media_info("a", false);
+        let last = EmittedInfo::new(&first, None);
+        // Identical text, key and capability stay quiet.
+        assert!(!last.differs(&EmittedInfo::new(&first, None)));
+        // A key change must emit even though title and artist did not move.
+        let moved = media_info("b", false);
+        assert!(last.differs(&EmittedInfo::new(&moved, None)));
+    }
+
+    #[test]
+    fn eligibility_change_emits_media_update() {
+        let last = EmittedInfo::new(&media_info("a", false), None);
+        let eligible = media_info("a", true);
+        assert!(last.differs(&EmittedInfo::new(&eligible, None)));
+        assert!(!last.differs(&EmittedInfo::new(&media_info("a", false), None)));
+    }
+
+    #[test]
+    fn lyrics_lookup_eligibility_maps_each_playback_type() {
+        use windows::Media::MediaPlaybackType;
+        assert!(lyrics_lookup_eligible_for(Some(MediaPlaybackType::Music)));
+        for playback in [
+            MediaPlaybackType::Video,
+            MediaPlaybackType::Image,
+            MediaPlaybackType::Unknown,
+        ] {
+            assert!(
+                !lyrics_lookup_eligible_for(Some(playback)),
+                "playback={playback:?}"
+            );
+        }
+        // A missing or errored read proves nothing.
+        assert!(!lyrics_lookup_eligible_for(None));
+    }
+
+    #[test]
+    fn connector_families_are_never_lyrics_eligible() {
+        use crate::media_queue::Source;
+        use windows::Media::MediaPlaybackType;
+        assert!(!native_lyrics_lookup_eligible(
+            Some(Source::Spotify),
+            Some(MediaPlaybackType::Music)
+        ));
+        assert!(!native_lyrics_lookup_eligible(
+            Some(Source::Youtube),
+            Some(MediaPlaybackType::Music)
+        ));
+        assert!(native_lyrics_lookup_eligible(
+            None,
+            Some(MediaPlaybackType::Music)
+        ));
+        assert!(!native_lyrics_lookup_eligible(
+            None,
+            Some(MediaPlaybackType::Video)
+        ));
+    }
+
+    #[test]
+    fn native_track_key_changes_on_a_b_a() {
+        use windows::Media::MediaPlaybackType;
+        let mut keys = NativeTrackKeys::default();
+        let first = keys.key(1, "g", "A", "Artist", 100, Some(MediaPlaybackType::Music));
+        let second = keys.key(1, "g", "B", "Artist", 100, Some(MediaPlaybackType::Music));
+        let third = keys.key(1, "g", "A", "Artist", 100, Some(MediaPlaybackType::Music));
+        assert_eq!(first, "g:r0");
+        assert_eq!(second, "g:r1");
+        assert_eq!(third, "g:r2");
+    }
+
+    #[test]
+    fn native_track_key_is_stable_without_observed_change() {
+        use windows::Media::MediaPlaybackType;
+        let mut keys = NativeTrackKeys::default();
+        let first = keys.key(1, "g", "A", "Artist", 100, Some(MediaPlaybackType::Music));
+        for _ in 0..3 {
+            assert_eq!(
+                keys.key(1, "g", "A", "Artist", 100, Some(MediaPlaybackType::Music)),
+                first
+            );
+        }
+        // A new SMTC generation restarts the revision at zero.
+        assert_eq!(
+            keys.key(
+                1,
+                "other",
+                "A",
+                "Artist",
+                100,
+                Some(MediaPlaybackType::Music)
+            ),
+            "other:r0"
+        );
+    }
+
+    #[test]
+    fn native_track_key_changes_on_duration_or_playback_type() {
+        use windows::Media::MediaPlaybackType;
+        let mut keys = NativeTrackKeys::default();
+        assert_eq!(
+            keys.key(1, "g", "A", "Artist", 100, Some(MediaPlaybackType::Music)),
+            "g:r0"
+        );
+        assert_eq!(
+            keys.key(1, "g", "A", "Artist", 101, Some(MediaPlaybackType::Music)),
+            "g:r1"
+        );
+        assert_eq!(
+            keys.key(1, "g", "A", "Artist", 101, Some(MediaPlaybackType::Video)),
+            "g:r2"
+        );
+    }
+
+    #[test]
+    fn native_card_and_media_info_share_key_and_eligibility() {
+        use windows::Media::MediaPlaybackType;
+        let mut keys = NativeTrackKeys::default();
+        let from_info = keys.key(
+            7,
+            "g",
+            "Song",
+            "Artist",
+            100,
+            Some(MediaPlaybackType::Music),
+        );
+        let from_card = keys.key(
+            7,
+            "g",
+            "Song",
+            "Artist",
+            100,
+            Some(MediaPlaybackType::Music),
+        );
+        assert_eq!(from_info, from_card);
+        // Both surfaces gate on the same helper with the same evidence.
+        assert!(native_lyrics_lookup_eligible(
+            None,
+            Some(MediaPlaybackType::Music)
+        ));
+        assert!(!native_lyrics_lookup_eligible(
+            Some(crate::media_queue::Source::Spotify),
+            Some(MediaPlaybackType::Music)
         ));
     }
 }

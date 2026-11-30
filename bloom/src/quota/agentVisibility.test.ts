@@ -10,11 +10,11 @@ const agent = (id: string): QuotaAgent => ({ id, state: "ok" });
 
 describe("parseHiddenAgents", () => {
 	test("reads the persisted JSON array", () => {
-		expect(parseHiddenAgents('["cursor","devin"]')).toEqual(["cursor", "devin"]);
+		expect(parseHiddenAgents('["opendesign","devin"]')).toEqual(["opendesign", "devin"]);
 	});
 
 	test("reads an already-parsed array", () => {
-		expect(parseHiddenAgents(["cursor"])).toEqual(["cursor"]);
+		expect(parseHiddenAgents(["opendesign"])).toEqual(["opendesign"]);
 	});
 
 	test("treats absent, blank and invalid values as nothing hidden", () => {
@@ -22,21 +22,21 @@ describe("parseHiddenAgents", () => {
 		expect(parseHiddenAgents(undefined)).toEqual([]);
 		expect(parseHiddenAgents("")).toEqual([]);
 		expect(parseHiddenAgents("not json")).toEqual([]);
-		expect(parseHiddenAgents('{"cursor":true}')).toEqual([]);
+		expect(parseHiddenAgents('{"opendesign":true}')).toEqual([]);
 	});
 
 	test("drops non-string entries", () => {
-		expect(parseHiddenAgents('["cursor",3,null,""]')).toEqual(["cursor"]);
+		expect(parseHiddenAgents('["opendesign",3,null,""]')).toEqual(["opendesign"]);
 	});
 });
 
 describe("toggleHiddenAgent", () => {
 	test("hides an agent that is showing", () => {
-		expect(toggleHiddenAgent([], "cursor")).toEqual(["cursor"]);
+		expect(toggleHiddenAgent([], "opendesign")).toEqual(["opendesign"]);
 	});
 
 	test("shows an agent that is hidden without reordering the rest", () => {
-		expect(toggleHiddenAgent(["cursor", "devin"], "cursor")).toEqual(["devin"]);
+		expect(toggleHiddenAgent(["opendesign", "devin"], "opendesign")).toEqual(["devin"]);
 	});
 });
 

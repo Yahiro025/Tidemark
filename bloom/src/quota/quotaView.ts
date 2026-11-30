@@ -32,6 +32,14 @@ export interface QuotaMetricRow {
 	resetClock?: string;
 }
 
+// A model family and the quota windows under it. The reader already names
+// the family in every detail label; grouping removes that repetition from
+// the hover card while preserving the detail's own reset and value.
+export interface QuotaMetricGroup {
+	name: string;
+	rows: QuotaMetricRow[];
+}
+
 export interface QuotaRow {
 	id: string;
 	state: QuotaAgent["state"];
@@ -152,7 +160,6 @@ export function basis(a: QuotaAgent): string {
 		return windowName(w.label);
 	}
 	if (a.id === "kiro") return "Credits";
-	if (a.id === "cursor") return "Plan";
 	if (a.id === "copilot") return "Premium";
 	if (a.id === "grokbot") return "Week";
 	if (a.id === "qoder") return "Credits";
@@ -275,6 +282,37 @@ export function detailRows(a: QuotaAgent, now: Date, clock: boolean): QuotaMetri
 		return [{ label: basis(a), value: a.summary || a.detail || "" }];
 	}
 	return [];
+}
+
+// Group detail rows by the model-family names the reader already reports.
+// All-or-nothing: a row that does not name a known group keeps the flat list,
+// so a reader with incomplete labels never loses a quota row.
+export function groupDetailRows(
+	a: QuotaAgent,
+	rows: QuotaMetricRow[]
+): QuotaMetricGroup[] | undefined {
+	const declared = (a.groups ?? []).map((group) => group.name.trim()).filter(Boolean);
+	if (declared.length === 0 || rows.length === 0) return undefined;
+	if (new Set(declared).size !== declared.length) return undefined;
+
+	const byName = new Map<string, QuotaMetricRow[]>(declared.map((name) => [name, []]));
+	// Longest first keeps "Gemini 4 Argon" from matching a shorter family.
+	const names = [...declared].sort((left, right) => right.length - left.length);
+	for (const row of rows) {
+		const name = names.find(
+			(candidate) => row.label === candidate || row.label.startsWith(candidate + " / ")
+		);
+		if (!name) return undefined;
+		const label = row.label === name ? "Usage" : row.label.slice(name.length + 3);
+		byName.get(name)!.push({ ...row, label: label.trim() || row.label });
+	}
+
+	const grouped = (a.groups ?? []).map((group) => {
+		const name = group.name.trim();
+		return { name, rows: byName.get(name) ?? [] };
+	});
+	if (grouped.some((group) => !group.name || group.rows.length === 0)) return undefined;
+	return grouped;
 }
 
 export function anyBusy(readings: QuotaAgent[]): boolean {
@@ -401,24 +439,117 @@ export function nextAgent(readings: QuotaAgent[], currentId?: string): string | 
 	return readings[(index + 1) % readings.length]?.id;
 }
 
-// The two concentric arcs around an agent mark: inner is the shorter
-// window (5h, or Devin's day), outer the longer one (week). With fewer
-// than two usage metrics the outer track stays empty; a waiting or failed
-// agent draws both tracks empty. Windows are pooled from `a.windows` and
-// `a.groups[].windows` like pools.go, and detail rows can donate their
-// leading percentage when the windows alone can't fill two rings.
-export function agentRings(a: QuotaAgent): {
+export type QuotaArcSide = "upper" | "lower";
+
+// A window an arc actually draws, with the reader's own label and the reset
+// instant only when exactly one observation belongs to that window. The
+// compact taskbar card draws this instead of guessing from percentages.
+export interface QuotaArcWindow {
+	label: string;
+	used: number;
+	resetAt?: string;
+}
+
+export interface QuotaArcs {
 	inner: number | undefined;
 	outer: number | undefined;
-} {
+	upper?: QuotaArcWindow;
+	lower?: QuotaArcWindow;
+}
+
+// The last path segment of a grouped detail label: "Gemini Models / Week"
+// names the Week window; an ungrouped "Week" names itself.
+const detailWindowLabel = (label: string): string => {
+	const trimmed = label.trim();
+	const slash = trimmed.lastIndexOf("/");
+	return (slash >= 0 ? trimmed.slice(slash + 1) : trimmed).trim();
+};
+
+const validReset = (iso: string | undefined): string | undefined => {
+	if (!iso) return undefined;
+	const instant = new Date(iso);
+	return Number.isNaN(instant.getTime()) ? undefined : iso;
+};
+
+// How many reader windows carry one label: the top-level list plus every
+// model group. A pooled arc needs this many matching detail resets before
+// its one instant can be called known.
+const windowCount = (a: QuotaAgent, label: string): number => {
+	let count = 0;
+	const visit = (windows: QuotaWindow[] | undefined) => {
+		for (const w of windows ?? []) if (w.label === label) count++;
+	};
+	visit(a.windows);
+	for (const group of a.groups ?? []) visit(group.windows);
+	return count;
+};
+
+// Pooled group windows can each carry their own reset; several different
+// instants, or fewer than one per contributing window, cannot be attributed
+// to the one pooled arc, so omit the reset rather than show another group's
+// time.
+const windowReset = (a: QuotaAgent, matcher: RegExp, label: string): string | undefined => {
+	const found = new Map<number, string>();
+	let matches = 0;
+	for (const detail of a.details ?? []) {
+		if (!matcher.test(detailWindowLabel(detail.label))) continue;
+		const iso = validReset(detail.resetAt);
+		if (!iso) continue;
+		matches++;
+		const time = new Date(iso).getTime();
+		if (!found.has(time)) found.set(time, iso);
+	}
+	if (found.size !== 1 || matches < windowCount(a, label)) return undefined;
+	return [...found.values()][0];
+};
+
+// The 5h reset instant is the plan's one session reset, so it fills in when
+// no detail carries a single matching reset.
+const sessionReset = (a: QuotaAgent): string | undefined =>
+	windowReset(a, /^(?:session|5h)$/i, "5h") ??
+	(a.state === "ok" || a.state === "stale" ? validReset(a.reset5h) : undefined);
+
+// The two arcs around an agent mark: inner is the shorter window (5h, or
+// Devin's day) and draws the upper arc; outer is the longer one (week) and
+// draws the lower arc. `upper`/`lower` exist only for the two associations
+// the reader states outright (5h+week, day+week, including pooled groups);
+// the mixed fallback below still paints values but carries no label, so the
+// taskbar never calls a monthly or detail-only percentage a session or week.
+export function agentArcs(a: QuotaAgent): QuotaArcs {
 	if (a.state === "waiting" || a.state === "failed") {
 		return { inner: undefined, outer: undefined };
 	}
 	const fiveH = poolWindow(a, "5h");
 	const week = poolWindow(a, "week");
-	if (fiveH !== undefined && week !== undefined) return { inner: fiveH, outer: week };
+	if (fiveH !== undefined && week !== undefined) {
+		return {
+			inner: fiveH,
+			outer: week,
+			upper: { label: "Session", used: fiveH, resetAt: sessionReset(a) },
+			lower: {
+				label: "Weekly",
+				used: week,
+				resetAt: windowReset(a, /^(?:week|weekly|7d)$/i, "week")
+			}
+		};
+	}
 	const day = poolWindow(a, "day");
-	if (day !== undefined && week !== undefined) return { inner: day, outer: week };
+	if (day !== undefined && week !== undefined) {
+		return {
+			inner: day,
+			outer: week,
+			upper: {
+				label: "Day",
+				used: day,
+				resetAt: windowReset(a, /^(?:day|daily|24h)$/i, "day")
+			},
+			lower: {
+				label: "Weekly",
+				used: week,
+				resetAt: windowReset(a, /^(?:week|weekly|7d)$/i, "week")
+			}
+		};
+	}
 
 	// Distinct window values in reported order, then detail percentages.
 	const wins: number[] = [];
@@ -452,6 +583,33 @@ export function agentRings(a: QuotaAgent): {
 	return { inner: undefined, outer: undefined };
 }
 
+// The value-only half the ring painter and the strip's second number need.
+export function agentRings(a: QuotaAgent): {
+	inner: number | undefined;
+	outer: number | undefined;
+} {
+	const arcs = agentArcs(a);
+	return { inner: arcs.inner, outer: arcs.outer };
+}
+
+// One arc as the same row the full hover card draws, so its label, value and
+// reset formatting never disagree. The focused taskbar card starts HoverRow
+// at this value instead of letting the bar animate up from zero.
+export function arcMetricRow(arc: QuotaArcWindow, now: Date, clock = false): QuotaMetricRow {
+	const used = Math.min(Math.max(arc.used, 0), 100);
+	return withClock(
+		{
+			label: arc.label,
+			used,
+			value: `${wholePercent(used)}%`,
+			reset: isoResetText(arc.resetAt, now, clock) || undefined
+		},
+		arc.resetAt,
+		now,
+		clock
+	);
+}
+
 // The badge's tooltip: name and plan on the first line, then the same
 // detail lines the panel would draw (or the basis caption when there are
 // none), so the hover text never disagrees with the open space.
@@ -459,4 +617,67 @@ export function hoverQuotaTooltip(a: QuotaAgent, now: Date = new Date()): string
 	const head = agentName(a.id) + (a.plan ? ` · ${a.plan}` : "");
 	const lines = detailLines(a, now, false);
 	return [head, ...(lines.length > 0 ? lines : [basis(a)])].join("\n");
+}
+
+export interface TaskbarInlineLimit {
+	label: string;
+	used: number;
+}
+
+export interface TaskbarInlineSummary {
+	status: QuotaAgent["state"];
+	items?: TaskbarInlineLimit[];
+	text?: string;
+}
+
+// Inline hover readout for the taskbar strip: shows both short and weekly
+// windows side by side when reported, falling back to single-window or status.
+export function taskbarInlineLimits(a: QuotaAgent): TaskbarInlineSummary {
+	if (a.state === "waiting") return { status: "waiting", text: "Checking…" };
+	if (a.state === "failed") return { status: "failed", text: "Unavailable" };
+
+	const pct = (n: number) => Math.round(n);
+	const fiveH = poolWindow(a, "5h");
+	const day = poolWindow(a, "day");
+	const week = poolWindow(a, "week");
+	const month = poolWindow(a, "month");
+
+	if (fiveH !== undefined && week !== undefined) {
+		return {
+			status: a.state,
+			items: [
+				{ label: "5h", used: pct(fiveH) },
+				{ label: "Wk", used: pct(week) }
+			]
+		};
+	}
+	if (day !== undefined && week !== undefined) {
+		return {
+			status: a.state,
+			items: [
+				{ label: "Day", used: pct(day) },
+				{ label: "Wk", used: pct(week) }
+			]
+		};
+	}
+	if (fiveH !== undefined) {
+		return { status: a.state, items: [{ label: "5h", used: pct(fiveH) }] };
+	}
+	if (week !== undefined) {
+		return { status: a.state, items: [{ label: "Wk", used: pct(week) }] };
+	}
+	if (month !== undefined) {
+		return { status: a.state, items: [{ label: "Mo", used: pct(month) }] };
+	}
+	if (day !== undefined) {
+		return { status: a.state, items: [{ label: "Day", used: pct(day) }] };
+	}
+	if (a.detail === "Unlimited" || basis(a) === "Unlimited") {
+		return { status: a.state, text: "Unlimited" };
+	}
+	const headline = headlineUsed(a);
+	if (headline !== undefined) {
+		return { status: a.state, items: [{ label: "Used", used: pct(headline) }] };
+	}
+	return { status: a.state, text: basis(a) };
 }

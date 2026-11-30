@@ -19,6 +19,18 @@ export const NO_MYFINDER: MyFinderState = {
 	menuRight: 0
 };
 
+export type NotchMode = "fixed" | "smart" | "peek";
+
+/**
+ * Single source of truth for the persisted notch mode. Older builds wrote
+ * "auto-hide" for smart mode; any unknown or missing value is fixed.
+ */
+export function normalizeNotchMode(value: string | null | undefined): NotchMode {
+	if (value === "smart" || value === "peek") return value;
+	if (value === "auto-hide") return "smart";
+	return "fixed";
+}
+
 /** Local CSS units, before Bloom's zoom; never scale the whole app to fit. */
 export function fittedBarHeight(physicalHeight: number, dpi: number, scale: number): number {
 	return Math.max(24, physicalHeight / (Math.max(1, dpi) * Math.max(0.25, scale)));
@@ -34,20 +46,48 @@ export function constrainBarRegions(
 		const result: RegionRect[] = [];
 		const bottom = r.y + r.height;
 		if (r.y < boundary) {
-			const x = Math.max(r.x, strip.x);
-			const right = Math.min(r.x + r.width, strip.x + strip.width);
-			const top = Math.max(0, r.y, strip.y);
-			const end = Math.min(bottom, boundary, strip.y + strip.height);
+			// Rust `IntRect` rejects fractional JSON numbers; keep every edge integer.
+			const x = Math.round(Math.max(r.x, strip.x));
+			const right = Math.round(Math.min(r.x + r.width, strip.x + strip.width));
+			const top = Math.floor(Math.max(0, r.y, strip.y));
+			const end = Math.ceil(Math.min(bottom, boundary, strip.y + strip.height));
 			if (right > x && end > top) result.push({ x, y: top, width: right - x, height: end - top });
 		}
-		const y = Math.max(r.y, boundary);
-		if (bottom > y) result.push({ ...r, y, height: bottom - y });
+		const y = Math.floor(Math.max(r.y, boundary));
+		const b = Math.ceil(bottom);
+		const left = Math.floor(r.x);
+		const right = Math.ceil(r.x + r.width);
+		if (b > y && right > left) result.push({ x: left, y, width: right - left, height: b - y });
 		return result;
 	});
 }
 
 export function myfinderIdleHidden(state: MyFinderState, open: boolean, hovered: boolean): boolean {
 	return state.available && state.hidden && !open && !hovered;
+}
+
+/**
+ * The notch's own mode-based hiding (smart and peek). A pinned quota strip
+ * overrides it in both modes: the pin exists to keep the strip on screen and
+ * reachable, so hiding it would also take its Pin and Expand controls away
+ * with no way back but unpinned hovering. `interaction` is the notch's
+ * hover/grace state; "active" or "grace" means a pointer just used it.
+ */
+export function modeHidden(
+	notchMode: string,
+	overlapped: boolean,
+	interaction: "active" | "grace" | "none",
+	eventPeek: boolean,
+	quotaAlertHold: boolean,
+	quotaPinned: boolean
+): boolean {
+	if (notchMode === "smart") {
+		return overlapped && interaction === "none" && !quotaPinned;
+	}
+	if (notchMode === "peek") {
+		return interaction === "none" && !eventPeek && !quotaAlertHold && !quotaPinned;
+	}
+	return false;
 }
 
 function luminance(rgb: number[]): number {

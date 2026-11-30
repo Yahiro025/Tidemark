@@ -8,8 +8,8 @@ import (
 func TestPollingUsesThirtySecondsForLocalAPIAndFiveMinutesForSlowProviders(t *testing.T) {
 	b := NewBook()
 	now := time.Unix(1_000, 0)
-	on := ids(ItemCodex, ItemCursor, ItemCopilot, ItemDevin, ItemClaude, ItemKiro, ItemAntigravity, ItemCommandCode, ItemQoder)
-	cheap := on[:4]
+	on := ids(ItemCodex, ItemOpenDesign, ItemCopilot, ItemDevin, ItemClaude, ItemKiro, ItemAntigravity, ItemCommandCode, ItemQoder, ItemOpenCode)
+	cheap := ids(ItemCopilot, ItemDevin)
 	started(t, b, on, false, now, false, on)
 	for _, id := range on {
 		b.Finished(id, newReading(10, "ok"), true, now.Add(5*time.Second))
@@ -27,7 +27,7 @@ func TestPollingUsesThirtySecondsForLocalAPIAndFiveMinutesForSlowProviders(t *te
 	for _, id := range cheap {
 		b.Finished(id, newReading(10, "ok"), true, now.Add(300*time.Second))
 	}
-	started(t, b, on, false, now.Add(300*time.Second), false, ids(ItemClaude, ItemKiro, ItemAntigravity, ItemCommandCode, ItemQoder))
+	started(t, b, on, false, now.Add(300*time.Second), false, ids(ItemCodex, ItemOpenDesign, ItemClaude, ItemKiro, ItemAntigravity, ItemCommandCode, ItemQoder, ItemOpenCode))
 	started(t, b, on, true, now.Add(301*time.Second), false, cheap)
 	started(t, b, on, true, now.Add(302*time.Second), false, nil)
 }

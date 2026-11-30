@@ -62,82 +62,11 @@ static TASKBAR_OWNER_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::Atom
 static TASKBAR_OWNER_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 static TASKBAR_MARKER: OnceLock<PathBuf> = OnceLock::new();
-static TASKBAR_WATCHDOG_STARTED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
 
 /// Point the crash-recovery marker at this user's app config dir (called from setup).
 pub fn init_taskbar_marker(app: &tauri::AppHandle) {
     if let Ok(dir) = app.path().app_config_dir() {
         let _ = TASKBAR_MARKER.set(dir.join("taskbar_hidden.flag"));
-    }
-}
-
-/// A separate Bloom process restores Explorer's taskbar when this process is
-/// terminated without running Tauri's exit handlers.
-pub fn start_taskbar_watchdog() -> std::io::Result<()> {
-    let mut started = TASKBAR_WATCHDOG_STARTED
-        .lock()
-        .map_err(|_| std::io::Error::other("taskbar watchdog lock poisoned"))?;
-    if *started {
-        return Ok(());
-    }
-    let marker = TASKBAR_MARKER.get().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "taskbar marker path unavailable",
-        )
-    })?;
-    if let Some(dir) = marker.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::process::Command::new(std::env::current_exe()?)
-        .arg("--taskbar-watchdog")
-        .arg(std::process::id().to_string())
-        .arg(marker)
-        .spawn()?;
-    *started = true;
-    Ok(())
-}
-
-pub fn run_taskbar_watchdog(parent_pid: u32, marker: PathBuf) {
-    use windows::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0,
-    };
-    use windows::Win32::System::Threading::{
-        OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
-    };
-    // Only treat a missing PID as an already-exited parent. Access denied or
-    // another wait failure must not restore the taskbar over a live Bloom.
-    unsafe {
-        match OpenProcess(PROCESS_SYNCHRONIZE, false, parent_pid) {
-            Ok(parent) => {
-                let result = WaitForSingleObject(parent, INFINITE);
-                let _ = CloseHandle(parent);
-                if result != WAIT_OBJECT_0 {
-                    return;
-                }
-            }
-            Err(_) if GetLastError() == ERROR_INVALID_PARAMETER => {}
-            Err(_) => {
-                return;
-            }
-        }
-    }
-    let _ = TASKBAR_MARKER.set(marker.clone());
-    // Explorer can be restarting at the same time. Retry briefly, but never
-    // act on a marker owned by a replacement Bloom process.
-    for _ in 0..120 {
-        if std::fs::read_to_string(&marker)
-            .ok()
-            .and_then(|contents| parse_marker_pid(&contents))
-            != Some(parent_pid)
-        {
-            return;
-        }
-        restore_taskbar_after_crash();
-        if !marker.exists() {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(250));
     }
 }
 
@@ -149,6 +78,7 @@ pub fn taskbar_marker_exists() -> bool {
 /// The marker records the user's own taskbar state (`ABM_GETSTATE`) from
 /// before Bloom forced auto-hide, so a crash can't lose it. Markers written by
 /// older versions only contain "1" and carry no state.
+#[cfg(test)]
 fn marker_contents(
     original_state: i32,
     pid: u32,
@@ -183,6 +113,7 @@ fn parse_marker_state(contents: &str) -> Option<i32> {
         .ok()
 }
 
+#[cfg(test)]
 fn parse_marker_pid(contents: &str) -> Option<u32> {
     contents
         .lines()
@@ -347,7 +278,9 @@ fn is_placed_rect(rect: &windows::Win32::Foundation::RECT) -> bool {
 
 pub fn set_taskbar_visibility(visible: bool, always_on_top: bool) -> bool {
     // This build never takes over Explorer's taskbar. Recovery may only reveal it.
-    if !visible { return false; }
+    if !visible {
+        return false;
+    }
     refresh_taskbar_owner();
     unsafe {
         use windows::Win32::UI::Shell::{
@@ -356,12 +289,6 @@ pub fn set_taskbar_visibility(visible: bool, always_on_top: bool) -> bool {
         use windows::Win32::UI::WindowsAndMessaging::{
             FindWindowA, GetWindowRect, IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOW,
         };
-
-        // Startup retries and display/AppBar handlers can still try to hide the
-        // taskbar after shutdown restored it, leaving the user without one.
-        if !visible && crate::state::SHUTTING_DOWN.load(std::sync::atomic::Ordering::Relaxed) {
-            return false;
-        }
 
         let tray_class = windows::core::PCSTR(c"Shell_TrayWnd".as_ptr() as *const u8);
         let Ok(tray_hwnd) = FindWindowA(tray_class, windows::core::PCSTR::null()) else {
@@ -416,45 +343,6 @@ pub fn set_taskbar_visibility(visible: bool, always_on_top: bool) -> bool {
             let original_state = SHAppBarMessage(ABM_GETSTATE, &mut get_abd);
             ORIGINAL_TASKBAR_STATE
                 .store(original_state as i32, std::sync::atomic::Ordering::Relaxed);
-        }
-
-        // Persist the original state and placement before hiding. The watchdog
-        // restores it if this process is force-killed, and startup is a fallback.
-        // Written after the original state is known, so the marker can carry it.
-        if !visible {
-            if start_taskbar_watchdog().is_err() {
-                return false;
-            }
-            let Some(p) = TASKBAR_MARKER.get() else {
-                return false;
-            };
-            let original = ORIGINAL_TASKBAR_STATE.load(std::sync::atomic::Ordering::Relaxed);
-            let primary = ORIGINAL_TRAY_RECT.lock().ok().and_then(|guard| *guard);
-            let secondaries = ORIGINAL_SEC_TRAY_RECTS
-                .lock()
-                .ok()
-                .and_then(|guard| guard.clone())
-                .unwrap_or_default();
-            let contents = marker_contents(original, std::process::id(), primary, &secondaries);
-            let existing = std::fs::read_to_string(p).ok();
-            // Never take over a marker that another Bloom process owns.
-            if (existing.is_some() || p.exists())
-                && existing.as_deref().and_then(parse_marker_pid) != Some(std::process::id())
-            {
-                return false;
-            }
-            // Rewritten when a monitor added since the last hide brings another
-            // taskbar, so the watchdog can restore it as well.
-            if existing.as_deref() != Some(contents.as_str()) {
-                use std::io::Write;
-                let written = std::fs::File::create(p).and_then(|mut file| {
-                    file.write_all(contents.as_bytes())?;
-                    file.sync_all()
-                });
-                if written.is_err() {
-                    return false;
-                }
-            }
         }
 
         let state_val = if visible {
@@ -995,7 +883,12 @@ pub fn atomic_write_file(path: &std::path::Path, content: &[u8]) -> Result<(), S
         std::process::id(),
         NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
     ));
-    if let Err(e) = std::fs::write(&temp, content) {
+    use std::io::Write;
+    let write_result = std::fs::File::create(&temp).and_then(|mut file| {
+        file.write_all(content)?;
+        file.sync_all()
+    });
+    if let Err(e) = write_result {
         let _ = std::fs::remove_file(&temp);
         return Err(format!("Could not write {}: {e}", temp.display()));
     }
@@ -1089,11 +982,26 @@ pub fn get_setting_str(_app: &tauri::AppHandle, key: &str) -> Option<String> {
 /// style (it does on its own flag changes, such as show and hide). Returns
 /// whether it changed anything.
 pub fn set_click_through(hwnd: HWND, ignore: bool) -> bool {
+    use windows::Win32::Foundation::COLORREF;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE,
+        GetLayeredWindowAttributes, GetWindowLongPtrW, SetLayeredWindowAttributes,
+        SetWindowLongPtrW, GWL_EXSTYLE, LWA_ALPHA,
     };
     let hwnd = frame_hwnd(hwnd);
     unsafe {
+        // A layered window with no attributes is not hit-tested: clearing
+        // WS_EX_TRANSPARENT alone still lets every pixel pass clicks through.
+        // A uniform 255 alpha is a multiplier, so painted transparency stays
+        // transparent while the layer becomes eligible for mouse input. Set it
+        // before the style change so the window is hittable on the first move.
+        if !ignore {
+            let mut alpha = 0u8;
+            if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), None).is_err()
+                || alpha != 255
+            {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            }
+        }
         let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         let wanted = click_through_style(current, ignore);
         if wanted == current {
@@ -1167,146 +1075,6 @@ pub fn frame_hwnd(hwnd: HWND) -> HWND {
         } else {
             root
         }
-    }
-}
-
-/// Captures an HWND to a base64-encoded PNG thumbnail, scaling it down if it exceeds max_width x max_height.
-pub fn capture_hwnd_to_base64(hwnd: HWND, max_width: u32, max_height: u32) -> Option<String> {
-    unsafe {
-        use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
-        use windows::Win32::Graphics::Gdi::{
-            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-            ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowPlacement, IsWindow, WINDOWPLACEMENT,
-        };
-        #[link(name = "user32")]
-        extern "system" {
-            pub fn PrintWindow(hwnd: HWND, hdcBlt: HDC, nFlags: u32) -> i32;
-        }
-
-        if !IsWindow(Some(hwnd)).as_bool() {
-            return None;
-        }
-
-        let mut rect = RECT::default();
-        let _ = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut rect as *mut _ as *mut _,
-            std::mem::size_of::<RECT>() as u32,
-        );
-        if rect.right == 0
-            && rect.bottom == 0
-            && windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rect).is_err()
-        {
-            return None;
-        }
-        let mut width = rect.right - rect.left;
-        let mut height = rect.bottom - rect.top;
-        if width <= 10 || height <= 10 {
-            let mut wp = WINDOWPLACEMENT {
-                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-                ..Default::default()
-            };
-            if GetWindowPlacement(hwnd, &mut wp).is_ok() {
-                width = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
-                height = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
-            }
-        }
-        if width <= 100 || height <= 100 || width > 7680 || height > 4320 {
-            return None;
-        }
-
-        let hdc_screen = GetDC(None);
-        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
-        let hbm_mem = CreateCompatibleBitmap(hdc_screen, width, height);
-        let h_old = SelectObject(hdc_mem, hbm_mem.into());
-        let success = PrintWindow(hwnd, hdc_mem, 2);
-
-        let mut result = None;
-        if success != 0 {
-            let mut bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: width,
-                    biHeight: -height,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                },
-                bmiColors: [windows::Win32::Graphics::Gdi::RGBQUAD::default(); 1],
-            };
-            let mut pixels = vec![0u8; (width * height * 4) as usize];
-            if GetDIBits(
-                hdc_mem,
-                hbm_mem,
-                0,
-                height as u32,
-                Some(pixels.as_mut_ptr() as *mut _),
-                &mut bmi,
-                DIB_RGB_COLORS,
-            ) != 0
-            {
-                for chunk in pixels.chunks_exact_mut(4) {
-                    let b = chunk[0];
-                    let r = chunk[2];
-                    chunk[0] = r;
-                    chunk[2] = b;
-                    chunk[3] = 255;
-                }
-                if let Ok(Some(png_base64)) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        if let Some(mut img) =
-                            image::RgbaImage::from_raw(width as u32, height as u32, pixels)
-                        {
-                            if img.width() > max_width || img.height() > max_height {
-                                let dyn_img = image::DynamicImage::ImageRgba8(img);
-                                img = dyn_img
-                                    .resize(
-                                        max_width,
-                                        max_height,
-                                        image::imageops::FilterType::Triangle,
-                                    )
-                                    .into_rgba8();
-                            }
-                            let mut buf = std::io::Cursor::new(Vec::new());
-                            if image::write_buffer_with_format(
-                                &mut buf,
-                                &img,
-                                img.width(),
-                                img.height(),
-                                image::ColorType::Rgba8,
-                                image::ImageFormat::Png,
-                            )
-                            .is_ok()
-                            {
-                                use base64::Engine;
-                                let b64 = base64::engine::general_purpose::STANDARD
-                                    .encode(buf.into_inner());
-                                return Some(format!("data:image/png;base64,{}", b64));
-                            }
-                        }
-                        None
-                    }))
-                {
-                    result = Some(png_base64);
-                }
-            }
-        }
-        SelectObject(hdc_mem, h_old);
-        let _ = DeleteObject(hbm_mem.into());
-        let _ = DeleteDC(hdc_mem);
-        ReleaseDC(None, hdc_screen);
-
-        result
     }
 }
 
@@ -1406,6 +1174,43 @@ mod tests {
             click_through_style(NOACTIVATE | LAYERED | TRANSPARENT, false),
             NOACTIVATE | LAYERED
         );
+    }
+
+    #[test]
+    fn taking_clicks_gives_a_layered_window_a_uniform_alpha() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetLayeredWindowAttributes, GetWindowLongPtrW,
+            GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_POPUP,
+        };
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                w!("STATIC"),
+                w!("layered"),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create layered window");
+            assert!(super::set_click_through(hwnd, false));
+            let mut alpha = 0u8;
+            assert!(GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), None).is_ok());
+            assert_eq!(
+                alpha, 255,
+                "a layered window with no alpha is not hit-tested"
+            );
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            assert_eq!(ex & WS_EX_TRANSPARENT.0, 0);
+            assert_ne!(ex & WS_EX_LAYERED.0, 0);
+            let _ = DestroyWindow(hwnd);
+        }
     }
     use std::collections::HashMap;
     static TEST_SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1588,5 +1393,4 @@ mod tests {
             Some("true")
         );
     }
-
 }

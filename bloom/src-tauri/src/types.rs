@@ -44,10 +44,22 @@ pub struct MediaInfo {
     pub position_updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lyrics: Option<Lyrics>,
+    /// Identity of the displayed entry inside its generation. Classic and
+    /// Compact use it to reject a sheet that belongs to another track.
+    #[serde(default)]
+    pub track_key: String,
+    /// Backend authority for an online lyric lookup. Only a Windows music
+    /// session that passed the positive-evidence check sets it.
+    #[serde(default)]
+    pub lyrics_lookup_eligible: bool,
 }
 
 pub enum SystemCommand {
-    MediaTarget { generation: String, op: String, position_ms: Option<i64> },
+    MediaTarget {
+        generation: String,
+        op: String,
+        position_ms: Option<i64>,
+    },
     SetVolume(f32),
     MediaPlayPause,
     MediaNext,
@@ -85,7 +97,6 @@ pub struct VolumeChangeEvent {
     pub volume: f32,
     pub is_muted: bool,
 }
-
 
 #[derive(Clone, Serialize)]
 pub struct AudioSessionInfo {

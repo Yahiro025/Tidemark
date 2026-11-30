@@ -101,7 +101,23 @@ func CommandCodeWith(apiKey, baseURL string, now time.Time) Reading {
 		}
 	}
 
-	return ParseCommandCode(creditsBody, planId, currentPeriodEnd, now)
+	// The usage summary gives the billing-period spend. A failure here
+	// leaves the spend unknown and does not discard the credits reading.
+	var spend *float64
+	summaryURL := baseURL + "/alpha/usage/summary"
+	if sumBody, sumStatus, sumHeader, sumOK := commandCodeGet(ctx, summaryURL, apiKey); sumOK {
+		if sumStatus == 429 {
+			recordBackoff(summaryURL, "Command Code", sumHeader.Get("Retry-After"), now)
+		} else if sumStatus == 200 {
+			if root, ok := parse(sumBody); ok {
+				if total := numOf(root, "totalCost"); total != nil && validCreditAmount(*total) {
+					spend = total
+				}
+			}
+		}
+	}
+
+	return ParseCommandCode(creditsBody, planId, currentPeriodEnd, spend, now)
 }
 
 func commandCodeGet(ctx context.Context, url, apiKey string) (string, int, http.Header, bool) {
@@ -124,8 +140,9 @@ func commandCodeGet(ctx context.Context, url, apiKey string) (string, int, http.
 	return core.Lossy(b), res.StatusCode, res.Header, true
 }
 
-// ParseCommandCode parses the credits response into a Reading.
-func ParseCommandCode(creditsJSON, planId, currentPeriodEnd string, now time.Time) Reading {
+// ParseCommandCode parses the credits response into a Reading. The spend is
+// the billing-period totalCost from /alpha/usage/summary, nil when unknown.
+func ParseCommandCode(creditsJSON, planId, currentPeriodEnd string, spend *float64, now time.Time) Reading {
 	root, ok := parse(creditsJSON)
 	if !ok {
 		return Fail("Command Code’s answer couldn’t be read.")
@@ -149,29 +166,9 @@ func ParseCommandCode(creditsJSON, planId, currentPeriodEnd string, now time.Tim
 			r.Plan = plan
 			r.Summary = "Unlimited"
 			if creditsObj, hasCredits := objOf(root, "credits"); hasCredits {
-				monthly := 0.0
-				if m := numOf(creditsObj, "monthlyCredits"); m != nil {
-					monthly = *m
-				}
-				purchased := 0.0
-				if p := numOf(creditsObj, "purchasedCredits"); p != nil {
-					purchased = *p
-				}
-				free := 0.0
-				if f := numOf(creditsObj, "freeCredits"); f != nil {
-					free = *f
-				}
-				remaining := monthly + purchased + free
-				d := Detail{
-					Label: "Monthly credits",
-					Value: Custom(remaining, 2) + " remaining",
-				}
-				if currentPeriodEnd != "" {
-					if t, ok := ParseTime(currentPeriodEnd); ok {
-						d.ResetAt = t
-					}
-				}
-				r.Details = append(r.Details, d)
+				// Unlimited accounts have no windows, so the month row
+				// stays the balance text even when a spend is known.
+				r.Details = append(r.Details, commandCodeCreditDetails(creditsObj, currentPeriodEnd, nil)...)
 			}
 			return r
 		}
@@ -239,32 +236,20 @@ func ParseCommandCode(creditsJSON, planId, currentPeriodEnd string, now time.Tim
 		}
 	}
 
-	// Monthly credits detail: remaining = monthlyCredits + purchasedCredits + freeCredits
-	creditsObj, hasCredits := objOf(root, "credits")
-	if hasCredits {
-		monthly := 0.0
-		if m := numOf(creditsObj, "monthlyCredits"); m != nil {
-			monthly = *m
-		}
-		purchased := 0.0
-		if p := numOf(creditsObj, "purchasedCredits"); p != nil {
-			purchased = *p
-		}
-		free := 0.0
-		if f := numOf(creditsObj, "freeCredits"); f != nil {
-			free = *f
-		}
-		remaining := monthly + purchased + free
-		d := Detail{
-			Label: "Monthly credits",
-			Value: Custom(remaining, 2) + " remaining",
-		}
-		if currentPeriodEnd != "" {
-			if t, ok := ParseTime(currentPeriodEnd); ok {
-				d.ResetAt = t
+	// The month window comes from the billing-period spend plus every
+	// remaining credit, matching the Command Code CLI's own bundle. Accounts
+	// without a summary keep the balance-only Month text below.
+	if creditsObj, hasCredits := objOf(root, "credits"); hasCredits {
+		if mUsed, ok := commandCodeMonthUsage(creditsObj, spend); ok {
+			windows = append(windows, Window{Label: "month", Used: mUsed})
+			if mUsed > topUsed {
+				topUsed = mUsed
+				if end := commandCodePeriodEnd(currentPeriodEnd); end != nil {
+					topReset = end
+				}
 			}
 		}
-		details = append(details, d)
+		details = append(details, commandCodeCreditDetails(creditsObj, currentPeriodEnd, spend)...)
 	}
 
 	plan := parseCommandCodePlan(planId)
@@ -295,6 +280,97 @@ func ParseCommandCode(creditsJSON, planId, currentPeriodEnd string, now time.Tim
 	r.Windows = windows
 	r.Details = details
 	return r
+}
+
+// commandCodeMonthUsage mirrors the Command Code CLI's own bundle: the
+// monthly percent is the billing-period spend over that spend plus every
+// remaining credit balance. A missing or invalid balance counts as zero,
+// and a spent-out month reads 100% rather than dividing by zero.
+func commandCodeMonthUsage(creditsObj core.JSON, spend *float64) (float64, bool) {
+	if spend == nil || !validCreditAmount(*spend) {
+		return 0, false
+	}
+	remaining := 0.0
+	for _, field := range []string{"monthlyCredits", "purchasedCredits", "freeCredits"} {
+		if v := numOf(creditsObj, field); v != nil && validCreditAmount(*v) {
+			remaining += *v
+		}
+	}
+	total := *spend + remaining
+	if total <= 0 {
+		return 0, false
+	}
+	return min(max(*spend/total*100, 0), 100), true
+}
+
+// commandCodePeriodEnd is the subscription period end as a reset, nil when
+// the subscriptions call did not report a parseable one.
+func commandCodePeriodEnd(currentPeriodEnd string) *time.Time {
+	if currentPeriodEnd == "" {
+		return nil
+	}
+	if t, ok := ParseTime(currentPeriodEnd); ok {
+		return &t
+	}
+	return nil
+}
+
+func parseCommandCodeMonth(creditsObj core.JSON, currentPeriodEnd string, spend *float64) (Detail, bool) {
+	if spend != nil && validCreditAmount(*spend) {
+		used, ok := commandCodeMonthUsage(creditsObj, spend)
+		if !ok {
+			// A summary with zero spend and zero credits has no
+			// denominator, so there is no monthly percent to show.
+			return Detail{}, false
+		}
+		return percentDetail("month", used, commandCodePeriodEnd(currentPeriodEnd)), true
+	}
+	monthly := numOf(creditsObj, "monthlyCredits")
+	if monthly == nil || !validCreditAmount(*monthly) {
+		return Detail{}, false
+	}
+	d := Detail{Label: "Month"}
+	if granted := numOf(creditsObj, "monthlyCreditsGranted"); granted != nil &&
+		validCreditAmount(*granted) && *granted > 0 {
+		used := min(max((*granted-*monthly) / *granted * 100, 0), 100)
+		d.Value = Custom(used, 0) + "% used"
+	} else {
+		purchased, free := numOf(creditsObj, "purchasedCredits"), numOf(creditsObj, "freeCredits")
+		if purchased != nil && free != nil && validCreditAmount(*purchased) && validCreditAmount(*free) {
+			remaining := *monthly + *purchased + *free
+			if !validCreditAmount(remaining) {
+				return Detail{}, false
+			}
+			d.Value = Custom(remaining, 2) + " remaining"
+		} else {
+			d.Value = Custom(*monthly, 2) + " monthly credits remaining"
+		}
+	}
+	if currentPeriodEnd != "" {
+		if t, ok := ParseTime(currentPeriodEnd); ok {
+			d.ResetAt = t
+		}
+	}
+	return d, true
+}
+
+func commandCodeCreditDetails(creditsObj core.JSON, currentPeriodEnd string, spend *float64) []Detail {
+	var details []Detail
+	if month, ok := parseCommandCodeMonth(creditsObj, currentPeriodEnd, spend); ok {
+		details = append(details, month)
+	}
+	for _, component := range []struct{ field, label string }{
+		{"monthlyCredits", "Monthly"},
+		{"purchasedCredits", "Purchased"},
+		{"freeCredits", "Free"},
+	} {
+		if value := numOf(creditsObj, component.field); value != nil {
+			if d, ok := creditsRemainingDetail(component.label, *value); ok {
+				details = append(details, d)
+			}
+		}
+	}
+	return details
 }
 
 func parseCommandCodePlan(planId string) string {

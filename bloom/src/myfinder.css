@@ -85,6 +85,10 @@
 	color: #f4f2f6;
 	--quota-fill: 0%;
 	--quota-color: transparent;
+	--quota-mark-ink: #f4f2f6;
+	--quota-mark-muted-ink: #a8a3ae;
+	--quota-mark-inner-ink: #5a5858;
+	--quota-mark-mono-filter: none;
 }
 .quota-chip::before,
 .quota-chip::after {
@@ -164,6 +168,10 @@
 	cursor: pointer;
 	/* The ring track mixes from --bloom-text, which is dark ink on a light bar. */
 	--bloom-text: #f4f2f6;
+	--quota-mark-ink: #f4f2f6;
+	--quota-mark-muted-ink: #a8a3ae;
+	--quota-mark-inner-ink: #5a5858;
+	--quota-mark-mono-filter: none;
 }
 .myfinder-status .quota-housing .quota-seg {
 	width: auto;
@@ -183,11 +191,7 @@
 	height: 20px;
 }
 .quota-housing .qs-mark {
-	inset: 5px;
-}
-.quota-housing .qs-mark svg,
-.quota-housing .qs-mark img {
-	border-radius: 3px;
+	inset: 3px;
 }
 .quota-housing .quota-seg[data-state="failed"] .qs-ring-track {
 	stroke: #ff453a66;
@@ -272,13 +276,13 @@
 .myfinder-status .quota-housing .notch-quota-controls:has(.active),
 .myfinder-status:hover .quota-housing .notch-quota-controls,
 .myfinder-status .pill-cluster:hover .quota-housing .notch-quota-controls {
-	max-width: 48px;
+	max-width: var(--quota-controls-width, 48px);
 	opacity: 1;
 }
 @media (hover: hover) {
 	.myfinder-status:hover .quota-housing .notch-quota-controls,
 	.myfinder-status .pill-cluster:hover .quota-housing .notch-quota-controls {
-		max-width: 48px;
+		max-width: var(--quota-controls-width, 48px);
 		opacity: 1;
 	}
 	.myfinder-status .quota-housing .quota-seg:hover,
@@ -414,7 +418,7 @@
 		background: color-mix(in srgb, var(--bloom-text) 9%, transparent);
 		color: var(--bloom-text);
 	}
-	.myfinder-light .qs-menu .qs-icon-btn:hover,
+	:is(.myfinder-light, .taskbar-light, .taskbar-dark) .qs-menu .qs-icon-btn:hover,
 	.myfinder-light .myfinder-panel-body .qs-icon-btn:hover {
 		background: rgba(0, 0, 0, 0.08);
 		color: #202428;
@@ -427,12 +431,12 @@
 	background: color-mix(in srgb, var(--bloom-accent) 22%, transparent);
 	color: var(--bloom-text);
 }
-.myfinder-light .qs-menu .qs-icon-btn,
+:is(.myfinder-light, .taskbar-light) .qs-menu .qs-icon-btn,
 .myfinder-light .myfinder-panel-body .qs-icon-btn {
 	color: #50565e;
 }
-.myfinder-light .qs-menu .qs-icon-btn[aria-pressed="true"],
-.myfinder-light .qs-menu .qs-icon-btn.active,
+:is(.myfinder-light, .taskbar-light) .qs-menu .qs-icon-btn[aria-pressed="true"],
+:is(.myfinder-light, .taskbar-light) .qs-menu .qs-icon-btn.active,
 .myfinder-light .myfinder-panel-body .qs-icon-btn[aria-pressed="true"],
 .myfinder-light .myfinder-panel-body .qs-icon-btn.active {
 	background: #bec9d1 !important;
@@ -565,7 +569,7 @@
 	pointer-events: none;
 	background: rgba(255, 255, 255, 0.065);
 }
-.myfinder-light .qs-row-hover {
+:is(.myfinder-light, .taskbar-light, .taskbar-dark) .qs-row-hover {
 	background: rgba(0, 0, 0, 0.055);
 }
 .qs-menu-row[data-selected="true"],
@@ -573,14 +577,14 @@
 	background: rgba(255, 255, 255, 0.11);
 	box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
 }
-.myfinder-light .qs-menu-row {
-	color: #202428;
+:is(.myfinder-light, .taskbar-light, .taskbar-dark) .qs-menu-row {
+	color: #1c1917;
 }
-.myfinder-light .qs-menu-row[data-selected="true"],
-.myfinder-light .qs-menu-row[aria-pressed="true"] {
-	background: rgba(0, 0, 0, 0.085) !important;
-	box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.08);
-	color: #202428 !important;
+:is(.myfinder-light, .taskbar-light, .taskbar-dark) .qs-menu-row[data-selected="true"],
+:is(.myfinder-light, .taskbar-light, .taskbar-dark) .qs-menu-row[aria-pressed="true"] {
+	background: rgba(28, 25, 23, 0.085) !important;
+	box-shadow: inset 0 0 0 1px rgba(28, 25, 23, 0.08);
+	color: #1c1917 !important;
 }
 .qs-menu-identity,
 .qs-menu-reading > span,
@@ -600,8 +604,8 @@
 	font-weight: 600;
 }
 .qs-menu-mark {
-	width: 16px;
-	height: 16px;
+	width: 18px;
+	height: 18px;
 	flex-shrink: 0;
 }
 .qs-menu-reading {
@@ -621,18 +625,18 @@
 .qs-menu-bar {
 	grid-column: 2;
 }
-.myfinder-light .qs-menu-bar,
-.myfinder-light .qs-menu-rows .qs-menu-bar {
-	background: rgba(0, 0, 0, 0.14);
+:is(.myfinder-light, .taskbar-light, .taskbar-dark) .qs-menu-bar,
+:is(.myfinder-light, .taskbar-light, .taskbar-dark) .qs-menu-rows .qs-menu-bar {
+	background: rgba(28, 25, 23, 0.12);
 }
-.myfinder-light .qs-menu-rows .qs-meter[data-band="green"] > span {
-	background: #1f9d45;
+:is(.myfinder-light, .taskbar-light, .taskbar-dark) .qs-menu-rows .qs-meter[data-band="green"] > span {
+	background: #10b981;
 }
-.myfinder-light .qs-menu-rows .qs-meter[data-band="amber"] > span {
-	background: #c98800;
+:is(.myfinder-light, .taskbar-light, .taskbar-dark) .qs-menu-rows .qs-meter[data-band="amber"] > span {
+	background: #f97316;
 }
-.myfinder-light .qs-menu-rows .qs-meter[data-band="red"] > span {
-	background: #d9382e;
+:is(.myfinder-light, .taskbar-light, .taskbar-dark) .qs-menu-rows .qs-meter[data-band="red"] > span {
+	background: #dc2626;
 }
 .qs-menu-row[data-state="stale"] .qs-menu-bar {
 	opacity: 0.58;
@@ -645,7 +649,7 @@
 	text-align: right;
 	white-space: nowrap;
 }
-.myfinder-light .qs-menu-reading > span:last-child {
+:is(.myfinder-light, .taskbar-light) .qs-menu-reading > span:last-child {
 	color: #202428;
 }
 .qs-menu-reset {
@@ -656,7 +660,7 @@
 	font-variant-numeric: tabular-nums;
 	white-space: nowrap;
 }
-.myfinder-light .qs-menu-reset {
+:is(.myfinder-light, .taskbar-light) .qs-menu-reset {
 	color: #50565e;
 }
 .qs-menu .qs-display.spotlight-card,
@@ -672,6 +676,10 @@
 	--bloom-text: #f4f2f6;
 	--bloom-text-muted: #9898a0;
 	--bloom-border: rgba(255, 255, 255, 0.1);
+	--quota-mark-ink: #f4f2f6;
+	--quota-mark-muted-ink: #a8a3ae;
+	--quota-mark-inner-ink: #5a5858;
+	--quota-mark-mono-filter: none;
 	--usage-normal-text: #32D74B;
 	--usage-warning-text: #FFD60A;
 	--usage-critical-text: #FF453A;
@@ -903,47 +911,16 @@
 		background: color-mix(in srgb, var(--bloom-text) 8%, transparent);
 		color: var(--bloom-text);
 	}
-	.myfinder-light .qs-menu .qs-footer button:hover:not(:disabled) {
+	:is(.myfinder-light, .taskbar-light) .qs-menu .qs-footer button:hover:not(:disabled) {
 		background: rgba(0, 0, 0, 0.06);
 		color: #202428;
 	}
 }
-.myfinder-light .qs-menu .qs-footer {
+:is(.myfinder-light, .taskbar-light) .qs-menu .qs-footer {
 	color: #50565e;
 }
-.myfinder-light .qs-menu .qs-footer button {
+:is(.myfinder-light, .taskbar-light) .qs-menu .qs-footer button {
 	color: #50565e;
-}
-/* A mark's hover card is a tooltip, not a panel: it keeps the standalone
-   card's black surface so its ink reads on either MyFinder material. The
-   housing sets --bloom-text light for its own black fill, so a card that took
-   the bar's variables turned white-on-lavender in light mode. */
-.myfinder-integrated .qh {
-	background: #000;
-	color: #f4f2f6;
-	box-shadow:
-		0 10px 24px -10px #000a,
-		inset 0 0 0 1px #ffffff14;
-	border: 0;
-}
-.myfinder-integrated .qh-place,
-.myfinder-integrated .qh-plan,
-.myfinder-integrated .qh-reset,
-.myfinder-integrated .qh-line {
-	color: #a19aa9;
-}
-.myfinder-integrated .qh-reset-at {
-	color: #f4f2f6;
-}
-/* The bar keeps its band colours: they are the card's whole point. */
-.myfinder-integrated .qh-bar {
-	background: #ffffff1a;
-}
-.myfinder-integrated .qh-error {
-	color: #f4b2ab;
-}
-.myfinder-integrated .qh-stale {
-	color: #edc28b;
 }
 .myfinder-integrated .notch-ambient-glow {
 	display: none;

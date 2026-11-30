@@ -44,7 +44,7 @@ Edit `settings.json` with any text editor while Bloom is running. Changes are ap
 | ------------------------ | -------------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | `bloom-notch-mode`       | `"fixed"` / `"smart"` / `"peek"` | `"fixed"` | Notch (top bar) visibility behavior. Same modes as dock. **peek** shows the notch briefly on media events and notifications.   |
 | `bloom-notch-edge-delay` | milliseconds `"0"`–`"2000"`      | `"200"`   | In smart/peek mode, how long the cursor must rest against the top screen edge before the notch peeks. `"0"` reveals instantly. |
-| `bloom-quota-compact`    | `"true"` / `"false"`             | `"false"` | Draw the quota space as a strip of agent marks in the notch row, instead of the full panel below it.                            |
+| `bloom-quota-compact`    | `"true"` / `"false"`             | `"false"` | Draw the quota space as a strip of agent marks in the notch row. Click a mark to select it; double-click to open its full quota detail. |
 
 ### Modules
 
@@ -63,6 +63,19 @@ Edit `settings.json` with any text editor while Bloom is running. Changes are ap
 | --------------------- | -------------------- | --------- | -------------------------------------------------------------------------------------------------------------- |
 | `bloom-shelf-persist` | `"true"` / `"false"` | `"false"` | Keep notch shelf items across restarts. Off = items are cleared when Bloom closes. Max 10 items, newest first. |
 
+### Notch Additions
+
+All additions are off by default. Enable them from Settings; values are stored as strings.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `bloom-quota-watch-enabled` | `"true"` / `"false"` | `"false"` | Notify when a watched quota is confirmed below its limit by a fresh reading. |
+| `bloom-shelf-batch-enabled` | `"true"` / `"false"` | `"false"` | Enable explicit shelf grouping and batch drag-out. |
+| `bloom-presentation-enabled` | `"true"` / `"false"` | `"false"` | Enable the session-only presentation privacy controls. |
+| `bloom-wda-capture-exclusion` | `"true"` / `"false"` | `"false"` | Opt in to experimental Windows capture exclusion while presentation privacy is active. |
+| `bloom-camera-enabled` | `"true"` / `"false"` | `"false"` | Enable the manually started camera preview. |
+| `bloom-prompter-enabled` | `"true"` / `"false"` | `"false"` | Enable the memory-only teleprompter notes. |
+
 ### Music Appearance
 
 | Key                                | Type                      | Default     | Description                                                                                     |
@@ -72,6 +85,7 @@ Edit `settings.json` with any text editor while Bloom is running. Changes are ap
 | `bloom-media-compact-glow-enabled` | `"true"` / `"false"`      | `"true"`    | Glow effect around the collapsed compact thumbnail.                                             |
 | `bloom-media-visualizer-enabled`   | `"true"` / `"false"`      | `"true"`    | Audio visualizer bars in music mode. Also accepts `bloom-visualizer-enabled` (legacy alias).    |
 | `bloom-media-album-art-enabled`    | `"true"` / `"false"`      | `"true"`    | Show album artwork in the notch music display.                                                  |
+| `bloom-media-lyrics-online-enabled` | `"true"` / `"false"`     | `"false"`   | Opt in to the online lyric fallback for Windows players. Only runs after the user opens lyrics for an eligible track. |
 
 ### Overlays
 

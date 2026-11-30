@@ -297,7 +297,8 @@ impl Broker {
         unknown: bool,
         now: u64,
     ) -> bool {
-        self.try_update(client, source, snapshots, unknown, now).is_ok()
+        self.try_update(client, source, snapshots, unknown, now)
+            .is_ok()
     }
     pub fn resolve(&self, now: u64) -> Result<Target, NoTarget> {
         let clients: Vec<_> = self
@@ -1096,7 +1097,13 @@ mod tests {
     #[test]
     fn rejects_inventory_over_the_total_bound() {
         let mut b = Broker::default();
-        assert!(b.update("a", Source::Spotify, (0..16).map(fresh).collect(), false, 100));
+        assert!(b.update(
+            "a",
+            Source::Spotify,
+            (0..16).map(fresh).collect(),
+            false,
+            100
+        ));
         assert_eq!(
             b.try_update("b", Source::Spotify, vec![fresh(16)], false, 100),
             Err(Rejected::InventoryTooLarge)
@@ -1317,7 +1324,14 @@ mod tests {
         let mut playing = youtube();
         playing.is_playing = true;
         assert!(b
-            .try_update_tabs("youtube", Source::Youtube, vec![playing], vec![tab(9)], false, 102)
+            .try_update_tabs(
+                "youtube",
+                Source::Youtube,
+                vec![playing],
+                vec![tab(9)],
+                false,
+                102
+            )
             .is_ok());
         assert!(b.tab_for("youtube:tab/document/player", 103).is_none());
     }

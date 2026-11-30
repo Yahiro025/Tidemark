@@ -4,14 +4,9 @@ use windows::core::Interface;
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
 
-use crate::services::{
-    enum_windows_proc, sync_overlays,
-    unregister_appbar_native,
-};
+use crate::services::{enum_windows_proc, sync_overlays, unregister_appbar_native};
 use crate::state::*;
-use crate::types::{
-    AppInfo, AudioSessionInfo, BrightnessChangeEvent, IntRect, VolumeChangeEvent,
-};
+use crate::types::{AppInfo, AudioSessionInfo, BrightnessChangeEvent, IntRect, VolumeChangeEvent};
 use crate::utils::*;
 use std::collections::HashMap;
 
@@ -210,7 +205,11 @@ pub fn set_quota_panel_height(app: AppHandle, height: u32) -> Result<(), String>
         // 0 restores the resting notch; any other request is floored at the
         // resting height and capped at the monitor, so an over-tall quota
         // space scrolls instead of overflowing the screen.
-        let requested = if height == 0 { normal } else { height.max(normal) };
+        let requested = if height == 0 {
+            normal
+        } else {
+            height.max(normal)
+        };
         let target = crate::quota_helper::clamp_height(requested, m_size.height);
         let _ = main_win.set_position(tauri::PhysicalPosition::new(m_pos.x, m_pos.y));
         let _ = main_win.set_size(tauri::PhysicalSize::new(m_size.width, target));
@@ -224,23 +223,51 @@ pub fn set_quota_panel_height(app: AppHandle, height: u32) -> Result<(), String>
 #[tauri::command]
 pub fn media_panel_bounds(app: AppHandle, height: f64) -> Result<f64, String> {
     use windows::Win32::Foundation::POINT;
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
-    if !height.is_finite() || !(0.0..=2048.0).contains(&height) { return Err("Invalid media panel height.".into()); }
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    };
+    if !height.is_finite() || !(0.0..=2048.0).contains(&height) {
+        return Err("Invalid media panel height.".into());
+    }
     let window = app.get_webview_window("main").ok_or("Notch unavailable.")?;
-    let monitor = window.primary_monitor().map_err(|_|"Monitor unavailable.")?.ok_or("Monitor unavailable.")?;
+    let monitor = window
+        .primary_monitor()
+        .map_err(|_| "Monitor unavailable.")?
+        .ok_or("Monitor unavailable.")?;
     let origin = monitor.position();
-    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
     unsafe {
-        let native = MonitorFromPoint(POINT { x: origin.x, y: origin.y }, MONITOR_DEFAULTTOPRIMARY);
-        if !GetMonitorInfoW(native, &mut info).as_bool() { return Err("Work area unavailable.".into()); }
+        let native = MonitorFromPoint(
+            POINT {
+                x: origin.x,
+                y: origin.y,
+            },
+            MONITOR_DEFAULTTOPRIMARY,
+        );
+        if !GetMonitorInfoW(native, &mut info).as_bool() {
+            return Err("Work area unavailable.".into());
+        }
     }
     let factor = monitor.scale_factor() * crate::utils::get_bloom_scale(&app);
     let finder = crate::myfinder::get_myfinder_state();
-    let header = if finder.available { (finder.height as f64).max(24.0 * factor) + 8.0 * factor } else { 0.0 };
+    let header = if finder.available {
+        (finder.height as f64).max(24.0 * factor) + 8.0 * factor
+    } else {
+        0.0
+    };
     let available = ((info.rcWork.bottom - info.rcWork.top).max(1) as f64 - header).max(1.0);
-    let requested = if height == 0.0 { crate::quota_helper::NORMAL_HEIGHT as f64 } else { height.max(crate::quota_helper::NORMAL_HEIGHT as f64) };
+    let requested = if height == 0.0 {
+        crate::quota_helper::NORMAL_HEIGHT as f64
+    } else {
+        height.max(crate::quota_helper::NORMAL_HEIGHT as f64)
+    };
     let physical = ((requested * factor).min(available) + header).ceil() as u32;
-    window.set_size(tauri::PhysicalSize::new(monitor.size().width, physical)).map_err(|_|"Could not size media panel.")?;
+    window
+        .set_size(tauri::PhysicalSize::new(monitor.size().width, physical))
+        .map_err(|_| "Could not size media panel.")?;
     crate::services::apply_main_appbar_mode(&app, false);
     Ok(available / factor)
 }
@@ -435,44 +462,7 @@ fn is_bloom_launch_target(target: &str, identifier: &str) -> bool {
             .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("bloom.exe"))
 }
 
-/// Launches another instance of an app instead of focusing an existing window.
-/// Running browser PWAs are relaunched through their Start Menu shortcut so the
-/// new window belongs to the web app rather than the bare browser.
-#[tauri::command]
-pub async fn launch_new_instance(app_path: String, app_name: Option<String>) {
-    tauri::async_runtime::spawn_blocking(move || {
-        if app_path == "start" {
-            return;
-        }
-        let target = pwa_launch_target(&app_path, app_name.as_deref()).unwrap_or(app_path);
-        launch_path(&target);
-    });
-}
 
-/// Finds the Start Menu shortcut of an installed PWA that matches a running
-/// browser-host window: same web app title, hosted by the same browser.
-fn pwa_launch_target(path: &str, name: Option<&str>) -> Option<String> {
-    let name = name?.trim();
-    if name.is_empty() || !is_browser_host_process(path) {
-        return None;
-    }
-    let host_exe = std::path::Path::new(path)
-        .file_name()?
-        .to_str()?
-        .to_lowercase();
-    let apps = INSTALLED_APPS_CACHE.get()?.lock().ok()?;
-    apps.iter()
-        .find(|app| is_pwa_shortcut_for(app, name, &host_exe))
-        .map(|app| app.path.clone())
-}
-
-fn is_pwa_shortcut_for(app: &AppInfo, name: &str, host_exe: &str) -> bool {
-    app.name.eq_ignore_ascii_case(name)
-        && app
-            .executable
-            .as_deref()
-            .is_some_and(|exe| exe.eq_ignore_ascii_case(host_exe))
-}
 
 /// Opens a file path, shortcut, or shell application id through the shell.
 fn launch_path(path: &str) {
@@ -1768,18 +1758,7 @@ pub async fn load_pinned_apps(app: AppHandle) -> Vec<AppInfo> {
     ]
 }
 
-#[tauri::command]
-pub async fn clear_icon_cache(app: AppHandle) -> Result<(), String> {
-    let cache_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    let cache_path = cache_dir.join("icons_cache.json");
-    let _ = std::fs::remove_file(&cache_path);
-    if let Some(c) = ICON_CACHE.get() {
-        if let Ok(mut lock) = c.lock() {
-            lock.clear();
-        }
-    }
-    Ok(())
-}
+
 
 #[tauri::command]
 pub async fn set_custom_icon(
@@ -1789,6 +1768,10 @@ pub async fn set_custom_icon(
 ) -> Result<String, String> {
     use base64::Engine;
     use image::GenericImageView;
+
+    if icon_data.len() > 8 * 1024 * 1024 {
+        return Err("Icon data exceeds 8 MiB limit".to_string());
+    }
 
     // Validate and decode the base64 data URI
     let b64_str = if icon_data.starts_with("data:") {
@@ -1802,7 +1785,17 @@ pub async fn set_custom_icon(
         .map_err(|e| format!("Invalid base64: {}", e))?;
 
     // Decode image to validate and get dimensions
-    let img = image::load_from_memory(&raw_bytes).map_err(|e| format!("Invalid image: {}", e))?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&raw_bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Invalid image: {}", e))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(1024);
+    limits.max_image_height = Some(1024);
+    limits.max_alloc = Some(16 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader
+        .decode()
+        .map_err(|e| format!("Invalid image: {}", e))?;
 
     let (w, h) = img.dimensions();
     if w < 16 || h < 16 {
@@ -1894,38 +1887,7 @@ pub async fn remove_custom_icon(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn get_custom_icons(app: AppHandle) -> Result<HashMap<String, String>, String> {
-    let icons_dir = get_custom_icons_dir(&app)?;
-    let manifest_path = icons_dir.join("custom_icons.json");
-    let manifest: std::collections::HashMap<String, String> =
-        if let Ok(content) = std::fs::read_to_string(&manifest_path) {
-            serde_json::from_str(&content).unwrap_or_default()
-        } else {
-            std::collections::HashMap::new()
-        };
-    let mut result = HashMap::new();
-    if let Ok(entries) = std::fs::read_dir(&icons_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("png") {
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    // Use original cache key from manifest, fallback to sanitized stem
-                    let key = manifest
-                        .get(stem)
-                        .cloned()
-                        .unwrap_or_else(|| stem.to_string());
-                    if let Ok(data) = std::fs::read(&path) {
-                        use base64::Engine;
-                        let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
-                        result.insert(key, format!("data:image/png;base64,{}", b64));
-                    }
-                }
-            }
-        }
-    }
-    Ok(result)
-}
+
 
 #[tauri::command]
 pub async fn get_installed_apps() -> Vec<AppInfo> {
@@ -1965,22 +1927,200 @@ pub fn hide_native_osd() {
     }
 }
 
+/// Set while the app itself is destroying the settings window, so the crash
+/// watcher does not read that exit as a renderer failure and restart Bloom.
+/// Holds the flag of the current Settings window. Each window gets its own flag,
+/// so a late exit from an earlier window cannot read a newer window's state.
+static SETTINGS_CLOSING: std::sync::Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+    std::sync::Mutex::new(None);
+
+/// Serializes Settings opens. Only the open worker takes it. The main loop never
+/// does, because the worker holds it while `build()` waits for the main loop.
+static SETTINGS_OPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Settings is created on demand (`create: false` in tauri.conf.json), so its
+/// renderer exists only while the window is open. Building a webview must not run
+/// from a synchronous command or the main loop's event dispatch (see
+/// `WebviewWindowBuilder::from_config`), so the open runs on a worker thread.
+/// The single-instance waiter calls this from its own thread, and the tray calls
+/// it from the main loop. Both get the same worker.
 #[tauri::command]
 pub fn open_settings_window(app: AppHandle) {
+    tauri::async_runtime::spawn_blocking(move || show_settings_window(&app));
+}
+
+fn show_settings_window(app: &AppHandle) {
+    let _open = SETTINGS_OPEN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Teardown holds the window table; a queued open must not create a window then.
+    if SHUTTING_DOWN.load(Ordering::Relaxed) {
+        return;
+    }
     if let Some(win) = app.get_webview_window("settings") {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
-        if let Ok(hwnd) = win.hwnd() {
-            unsafe {
-                use windows::Win32::UI::WindowsAndMessaging::{
-                    SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
-                };
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(hwnd);
+        if !settings_closing() {
+            // Decided on the main loop, where close sets the flag. A close queued
+            // before this reveal leaves a window that is going away, so open a new one.
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if settings_closing() {
+                    open_settings_window(handle);
+                } else {
+                    reveal_settings_window(&win);
+                }
+            });
+            return;
+        }
+        // Closed but not yet gone. The label frees when the event loop reports the
+        // destroy, which can lag `destroy()`, so wait for it before building.
+        let gone = wait_until_gone(
+            || app.get_webview_window("settings").is_some(),
+            std::time::Duration::from_secs(2),
+        );
+        if !gone {
+            crate::diagnostics::record("settings_window", "previous window still closing");
+            return;
+        }
+        if SHUTTING_DOWN.load(Ordering::Relaxed) {
+            return;
+        }
+    }
+    let Some(config) = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "settings")
+    else {
+        return;
+    };
+    // Published before the build, so a close that arrives once the page runs
+    // always finds this window's flag.
+    let closing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    *SETTINGS_CLOSING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(closing.clone());
+    let built = tauri::WebviewWindowBuilder::from_config(app, config).and_then(|builder| {
+        builder
+            .on_page_load(|win, payload| {
+                // Reveal after the first load so an empty window never flashes.
+                let first_load = matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
+                    && !win.is_visible().unwrap_or(true);
+                if first_load {
+                    reveal_settings_window(&win);
+                }
+            })
+            .build()
+    });
+    let win = match built {
+        Ok(win) => win,
+        Err(err) => {
+            crate::diagnostics::record("settings_window", &format!("create failed: {err}"));
+            return;
+        }
+    };
+    // A close that is not our own command (taskbar "Close window", WM_CLOSE)
+    // is also intended, so mark it. The close itself is not prevented.
+    win.on_window_event({
+        let closing = closing.clone();
+        move |event| {
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                closing.store(true, Ordering::Relaxed);
             }
         }
+    });
+    #[cfg(target_os = "windows")]
+    {
+        let _ = window_vibrancy::apply_mica(&win, None);
+    }
+    crate::services::watch_window_processes(app, &win, Some(closing));
+}
+
+/// Polls `still_there` until it reports false or `timeout` passes. Returns whether
+/// it cleared in time. Runs on the open worker, never on the main loop.
+fn wait_until_gone(mut still_there: impl FnMut() -> bool, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while still_there() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    true
+}
+
+/// Flag of the Settings window built most recently, if any.
+fn current_settings_closing() -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    SETTINGS_CLOSING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+fn settings_closing() -> bool {
+    current_settings_closing().is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+fn reveal_settings_window(win: &tauri::WebviewWindow) {
+    // Privacy exclusion goes on before the first show. The window is created on
+    // demand, so it can be revealed during a presentation-privacy session.
+    if let Ok(hwnd) = win.hwnd() {
+        crate::display_affinity::adopt_new_window(hwnd);
+    }
+    let _ = win.show();
+    let _ = win.unminimize();
+    let _ = win.set_focus();
+    if let Ok(hwnd) = win.hwnd() {
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+            };
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+/// Closes Settings by destroying its window, which also ends its renderer.
+/// Queued to the main thread: destroying a window inside its own IPC call is unsafe.
+#[tauri::command]
+pub fn close_settings_window(app: AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if SHUTTING_DOWN.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(win) = handle.get_webview_window("settings") {
+            if let Some(closing) = current_settings_closing() {
+                closing.store(true, Ordering::Relaxed);
+            }
+            let _ = win.destroy();
+        }
+    });
+}
+
+#[cfg(test)]
+mod settings_window_tests {
+    use super::wait_until_gone;
+    use std::time::Duration;
+
+    #[test]
+    fn wait_returns_once_the_label_is_free() {
+        let mut polls = 0;
+        assert!(wait_until_gone(
+            || {
+                polls += 1;
+                polls < 3
+            },
+            Duration::from_secs(5),
+        ));
+        assert_eq!(polls, 3);
+    }
+
+    #[test]
+    fn wait_gives_up_at_the_deadline() {
+        assert!(!wait_until_gone(|| true, Duration::from_millis(30)));
     }
 }
 
@@ -2041,23 +2181,65 @@ pub fn media_play_pause() {
 }
 
 #[tauri::command]
-pub async fn media_action(generation:String,op:String,position_ms:Option<i64>)->Result<String,String>{
-    let tab_op=["mute","unmute","show"].contains(&op.as_str());
+pub async fn media_action(
+    generation: String,
+    op: String,
+    position_ms: Option<i64>,
+) -> Result<String, String> {
+    let tab_op = ["mute", "unmute", "show"].contains(&op.as_str());
     // Tab and player generations are disjoint address spaces: each op family
     // only reaches its own kind, and a tab op never falls through to SMTC.
-    if crate::media_bridge::tab_for_generation(&generation).is_some(){
-        if !tab_op{return Err("Unsupported media action.".into());}
-        return crate::media_bridge::connector_action(&generation,&op,None).await;
+    if crate::media_bridge::tab_for_generation(&generation).is_some() {
+        if !tab_op {
+            return Err("Unsupported media action.".into());
+        }
+        return crate::media_bridge::connector_action(&generation, &op, None).await;
     }
-    if tab_op{return Err("Unsupported media action.".into());}
-    if !["playPause","next","previous","seek"].contains(&op.as_str()){return Err("Unsupported media action.".into());}
-    if crate::media_bridge::target_for_generation(&generation).is_some(){
-        return crate::media_bridge::connector_action(&generation,&op,position_ms).await;
+    if tab_op {
+        return Err("Unsupported media action.".into());
     }
-    if !crate::media_bridge::native_allowed(&generation){return Err("Media changed. Try again.".into());}
-    if op=="seek" && position_ms.is_none_or(|p|!(0..=31_536_000_000).contains(&p)){return Err("Seeking is unavailable.".into());}
-    COMMAND_SENDER.get().ok_or("Media worker unavailable.")?.send(crate::types::SystemCommand::MediaTarget{generation,op,position_ms}).map_err(|_|"Media worker unavailable.")?;
+    if !["playPause", "next", "previous", "seek"].contains(&op.as_str()) {
+        return Err("Unsupported media action.".into());
+    }
+    if crate::media_bridge::target_for_generation(&generation).is_some() {
+        return crate::media_bridge::connector_action(&generation, &op, position_ms).await;
+    }
+    if !crate::media_bridge::native_allowed(&generation) {
+        return Err("Media changed. Try again.".into());
+    }
+    if op == "seek" && position_ms.is_none_or(|p| !(0..=31_536_000_000).contains(&p)) {
+        return Err("Seeking is unavailable.".into());
+    }
+    COMMAND_SENDER
+        .get()
+        .ok_or("Media worker unavailable.")?
+        .send(crate::types::SystemCommand::MediaTarget {
+            generation,
+            op,
+            position_ms,
+        })
+        .map_err(|_| "Media worker unavailable.")?;
     Ok("dispatched".into())
+}
+
+#[tauri::command]
+pub async fn media_lyrics_seek(
+    generation: String,
+    track_key: String,
+    position_ms: i64,
+) -> Result<String, String> {
+    crate::media_bridge::lyrics_seek(&generation, &track_key, position_ms).await
+}
+
+/// One explicit online lyric lookup. Consent, the card, and its metadata are
+/// read in Rust; the frontend sends only the card's address.
+#[tauri::command]
+pub async fn media_lyrics_fetch(
+    app: AppHandle,
+    generation: String,
+    track_key: String,
+) -> Result<crate::media_bridge::LyricsFetchResult, String> {
+    Ok(crate::media_bridge::lyrics_fetch(&app, &generation, &track_key).await)
 }
 
 #[tauri::command]
@@ -2081,113 +2263,7 @@ pub fn media_seek(position_ms: f64) {
     }
 }
 
-#[tauri::command]
-pub fn open_media_source_app() {
-    unsafe {
-        use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
-        use windows::Win32::Foundation::{HWND, LPARAM};
-        use windows::Win32::System::Threading::OpenProcess;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, FindWindowW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-            SetForegroundWindow, ShowWindow, SW_RESTORE,
-        };
 
-        let mgr = match GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-            .and_then(|op| op.get())
-        {
-            Ok(m) => m,
-            Err(_) => return,
-        };
-        let session = match mgr.GetCurrentSession() {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-        let app_id = match session.SourceAppUserModelId() {
-            Ok(id) => id.to_string(),
-            Err(_) => return,
-        };
-        if app_id.is_empty() {
-            return;
-        }
-
-        // First try: FindWindow with the AppUserModelId directly (works for UWP)
-        let h_app_id = windows::core::HSTRING::from(&app_id);
-        if let Ok(hwnd) = FindWindowW(None, windows::core::PCWSTR(h_app_id.as_ptr())) {
-            if !hwnd.is_invalid() {
-                if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                }
-                let _ = SetForegroundWindow(hwnd);
-                return;
-            }
-        }
-
-        // Second try: find window by process name extracted from app_id
-        let process_name = app_id.split('.').next().unwrap_or(&app_id).to_lowercase();
-
-        struct EnumData {
-            process_name: String,
-            found_hwnd: Option<HWND>,
-        }
-
-        unsafe extern "system" fn enum_callback(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
-            let data = &mut *(lparam.0 as *mut EnumData);
-            if !IsWindowVisible(hwnd).as_bool() {
-                return windows::core::BOOL(1);
-            }
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == 0 {
-                return windows::core::BOOL(1);
-            }
-
-            if let Ok(proc) = OpenProcess(
-                windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
-                false,
-                pid,
-            ) {
-                let mut buf = [0u16; 260];
-                let mut size = buf.len() as u32;
-                let ok = windows::Win32::System::Threading::QueryFullProcessImageNameW(
-                    proc,
-                    windows::Win32::System::Threading::PROCESS_NAME_FORMAT(0),
-                    windows::core::PWSTR(buf.as_mut_ptr()),
-                    &mut size,
-                );
-                let _ = windows::Win32::Foundation::CloseHandle(proc);
-                if ok.is_ok() {
-                    let path = String::from_utf16_lossy(&buf[..size as usize]);
-                    let file_name = path
-                        .rsplit('\\')
-                        .next()
-                        .unwrap_or("")
-                        .to_lowercase()
-                        .replace(".exe", "");
-                    if file_name == data.process_name {
-                        data.found_hwnd = Some(hwnd);
-                        return windows::core::BOOL(0);
-                    }
-                }
-            }
-            windows::core::BOOL(1)
-        }
-
-        let mut data = EnumData {
-            process_name,
-            found_hwnd: None,
-        };
-        let callback: unsafe extern "system" fn(HWND, LPARAM) -> windows::core::BOOL =
-            enum_callback;
-        let _ = EnumWindows(Some(callback), LPARAM(&mut data as *mut EnumData as isize));
-
-        if let Some(hwnd) = data.found_hwnd {
-            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(hwnd);
-        }
-    }
-}
 
 #[tauri::command]
 pub fn set_volume(volume: f32) {
@@ -2616,7 +2692,6 @@ fn re_register_appbars(app: &AppHandle, _settings: &HashMap<String, serde_json::
     // Reconcile the notch from the live mode: a scale change alters the
     // reserved strip height, and peek/smart must never hold a reservation.
     crate::services::reconcile_main_appbar(app);
-
 }
 
 #[tauri::command]
@@ -2668,58 +2743,7 @@ pub fn settings_file_readable(app: AppHandle) -> bool {
     })
 }
 
-#[tauri::command]
-pub async fn capture_window_thumbnail(
-    hwnd: isize,
-    max_width: u32,
-    max_height: u32,
-) -> Result<Option<(String, i64)>, String> {
-    tauri::async_runtime::spawn_blocking(move || unsafe {
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow};
 
-        let hwnd = HWND(hwnd as *mut _);
-        if !IsWindow(Some(hwnd)).as_bool() {
-            return None;
-        }
-
-        let hwnd_key = hwnd.0 as isize;
-        let is_minimized = IsIconic(hwnd).as_bool();
-
-        let mut focus_time = 0i64;
-        if let Some(map) = crate::state::FOCUS_TIMESTAMPS.get() {
-            if let Ok(guard) = map.lock() {
-                focus_time = guard.get(&hwnd_key).copied().unwrap_or(0);
-            }
-        }
-
-        if is_minimized {
-            // Never restore a minimized window to capture it: that briefly
-            // un-minimizes it on screen. Thumbnails are kept warm by the
-            // minimize/focus window hooks, so minimized windows normally have
-            // a cached image already; without one we simply show no preview.
-            let cached_img = if let Some(cache) = crate::state::THUMBNAIL_CACHE.get() {
-                cache
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.get(&hwnd_key).map(|(img, _)| img.clone()))
-            } else {
-                None
-            };
-            return cached_img.map(|img| (img, focus_time));
-        }
-
-        let result = crate::utils::capture_hwnd_to_base64(hwnd, max_width, max_height);
-
-        if let Some(ref img) = result {
-            crate::services::cache_thumbnail(hwnd_key, img.clone());
-        }
-
-        result.map(|img| (img, focus_time))
-    })
-    .await
-    .map_err(|e| e.to_string())
-}
 
 // ── Radio helpers — Windows Runtime Windows.Devices.Radios ───────────────────
 // Replaces PowerShell -ExecutionPolicy Bypass scripts for WiFi/Bluetooth state.
@@ -2900,7 +2924,6 @@ pub fn get_network_speed() -> Result<(u64, u64), String> {
     Ok(speed)
 }
 
-#[tauri::command]
 pub fn get_windows_accent_color() -> Option<String> {
     unsafe {
         use windows::Win32::System::Registry::{
@@ -3115,7 +3138,9 @@ fn apply_imported_settings(app: &AppHandle, settings: &str) -> Result<(), String
     crate::utils::replace_settings_cache(imported.clone());
     drop(_guard);
 
-    if previous.get(crate::quota_helper::HIDDEN_AGENTS_KEY) != imported.get(crate::quota_helper::HIDDEN_AGENTS_KEY) {
+    if previous.get(crate::quota_helper::HIDDEN_AGENTS_KEY)
+        != imported.get(crate::quota_helper::HIDDEN_AGENTS_KEY)
+    {
         let _ = crate::quota_helper::sync_hidden_agents();
     }
 
@@ -3140,7 +3165,7 @@ fn apply_imported_settings(app: &AppHandle, settings: &str) -> Result<(), String
         );
     }
 
-    if imported.get("bloom-scale").is_some() {
+    if imported.contains_key("bloom-scale") {
         re_register_appbars(app, &imported);
     }
 
@@ -3191,6 +3216,13 @@ pub fn reset_settings(app: AppHandle) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// The latest host surface (MyFinder / taskbar / standalone) in the fixed
+/// frontend shape; the same payload `host-surface-changed` emits.
+#[tauri::command]
+pub fn get_host_surface() -> crate::taskbar::HostSurface {
+    crate::taskbar::current()
 }
 
 pub fn setup_settings_watcher(app: AppHandle) {
@@ -3246,8 +3278,10 @@ pub fn setup_settings_watcher(app: AppHandle) {
 
             let mut notify_buffer = [0u8; 4096];
             let mut bytes_returned = 0u32;
-            let mut overlapped = OVERLAPPED::default();
-            overlapped.hEvent = h_event;
+            let mut overlapped = OVERLAPPED {
+                hEvent: h_event,
+                ..Default::default()
+            };
 
             loop {
                 let success = ReadDirectoryChangesW(
@@ -3580,89 +3614,9 @@ mod pwa_icon_tests {
         assert_eq!(image_size_score(Path::new("C:\\x\\icon.png")), 0);
     }
 
-    #[test]
-    fn pwa_shortcut_matching() {
-        let app = AppInfo {
-            name: "YouTube".into(),
-            path: "C:\\Users\\x\\Start Menu\\Programs\\YouTube.lnk".into(),
-            icon: None,
-            is_running: false,
-            hwnd: None,
-            executable: Some("brave.exe".into()),
-            all_hwnds: None,
-        };
-        assert!(is_pwa_shortcut_for(&app, "youtube", "brave.exe"));
-        assert!(is_pwa_shortcut_for(&app, "YouTube", "BRAVE.EXE"));
-        assert!(!is_pwa_shortcut_for(&app, "YouTube", "msedge.exe"));
-        assert!(!is_pwa_shortcut_for(&app, "YouTube Music", "brave.exe"));
-    }
 
-    #[test]
-    fn pwa_launch_target_resolution() {
-        // Non-browser paths and missing titles never resolve through the cache.
-        assert_eq!(
-            pwa_launch_target("C:\\Windows\\notepad.exe", Some("Notepad")),
-            None
-        );
-        assert_eq!(
-            pwa_launch_target(
-                "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
-                None
-            ),
-            None
-        );
-        assert_eq!(
-            pwa_launch_target(
-                "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
-                Some("   ")
-            ),
-            None
-        );
 
-        // With the installed-apps cache populated, a running PWA resolves to its
-        // Start Menu shortcut and a same-titled app under another browser does not.
-        let _ = INSTALLED_APPS_CACHE.set(std::sync::Mutex::new(vec![
-            AppInfo {
-                name: "YouTube".into(),
-                path: "C:\\Start Menu\\YouTube.lnk".into(),
-                icon: None,
-                is_running: false,
-                hwnd: None,
-                executable: Some("brave.exe".into()),
-                all_hwnds: None,
-            },
-            AppInfo {
-                name: "Netflix".into(),
-                path: "C:\\Start Menu\\Netflix.lnk".into(),
-                icon: None,
-                is_running: false,
-                hwnd: None,
-                executable: Some("msedge.exe".into()),
-                all_hwnds: None,
-            },
-        ]));
-        assert_eq!(
-            pwa_launch_target(
-                "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
-                Some("YouTube")
-            ),
-            Some("C:\\Start Menu\\YouTube.lnk".into())
-        );
-        assert_eq!(
-            pwa_launch_target(
-                "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-                Some("YouTube")
-            ),
-            None
-        );
-        assert_eq!(
-            pwa_launch_target(
-                "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-                Some("Netflix")
-            ),
-            Some("C:\\Start Menu\\Netflix.lnk".into())
-        );
-    }
+
 }
 
 #[tauri::command]
@@ -3679,79 +3633,7 @@ pub async fn show_tray_context_menu(tray_id: String) -> Result<(), String> {
         .map_err(|e| e.to_string())?
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SystemAction {
-    TaskManager,
-    DiskManagement,
-    DeviceManager,
-    ComputerManagement,
-    Settings,
-    TaskbarSettings,
-    InstalledApps,
-    PowerOptions,
-    NetworkConnections,
-    TaskView,
-}
 
-#[tauri::command]
-pub async fn open_system_action(action: SystemAction) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || unsafe {
-        use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        let mut directory = [0u16; 32768];
-        let length =
-            windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut directory));
-        if length == 0 || length as usize >= directory.len() {
-            return Err("Windows system directory is unavailable.".into());
-        }
-        let system = String::from_utf16_lossy(&directory[..length as usize]);
-        let (file, args) = match action {
-            SystemAction::TaskManager => (format!("{system}\\Taskmgr.exe"), String::new()),
-            SystemAction::DiskManagement => (
-                format!("{system}\\mmc.exe"),
-                format!("\"{system}\\diskmgmt.msc\""),
-            ),
-            SystemAction::DeviceManager => (
-                format!("{system}\\mmc.exe"),
-                format!("\"{system}\\devmgmt.msc\""),
-            ),
-            SystemAction::ComputerManagement => (
-                format!("{system}\\mmc.exe"),
-                format!("\"{system}\\compmgmt.msc\""),
-            ),
-            SystemAction::Settings => ("ms-settings:".into(), String::new()),
-            SystemAction::TaskbarSettings => ("ms-settings:taskbar".into(), String::new()),
-            SystemAction::InstalledApps => ("ms-settings:appsfeatures".into(), String::new()),
-            SystemAction::PowerOptions => ("ms-settings:powersleep".into(), String::new()),
-            SystemAction::NetworkConnections => ("ms-settings:network".into(), String::new()),
-            // Task View's shell folder opens Task View like the taskbar's
-            // button, without sending Win+Tab, which a held Ctrl or Shift
-            // would turn into a different shortcut.
-            SystemAction::TaskView => (
-                "explorer.exe".into(),
-                "shell:::{3080F90E-D7AD-11D9-BD98-0000947B0257}".into(),
-            ),
-        };
-        let file: Vec<u16> = file.encode_utf16().chain(Some(0)).collect();
-        let args: Vec<u16> = args.encode_utf16().chain(Some(0)).collect();
-        let result = ShellExecuteW(
-            None,
-            windows::core::w!("open"),
-            windows::core::PCWSTR(file.as_ptr()),
-            windows::core::PCWSTR(args.as_ptr()),
-            windows::core::PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
-        if result.0 as usize <= 32 {
-            Err("Windows could not open this system tool.".into())
-        } else {
-            Ok(())
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
 
 #[tauri::command]
 pub async fn activate_tray_icon(tray_id: String) -> Result<(), String> {
@@ -3760,3 +3642,69 @@ pub async fn activate_tray_icon(tray_id: String) -> Result<(), String> {
         .map_err(|e| e.to_string())?
 }
 
+static EPHEMERAL_PROMPTER_NOTES: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+const MAX_PROMPTER_BYTES: usize = 256 * 1024;
+
+#[tauri::command]
+pub fn get_prompter_notes() -> String {
+    EPHEMERAL_PROMPTER_NOTES
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn set_prompter_notes(app: AppHandle, text: String) -> Result<(), String> {
+    let trimmed = if text.len() > MAX_PROMPTER_BYTES {
+        let mut end = MAX_PROMPTER_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text[..end].to_string()
+    } else {
+        text
+    };
+    if let Ok(mut guard) = EPHEMERAL_PROMPTER_NOTES.lock() {
+        *guard = trimmed.clone();
+    }
+    let _ = app.emit("prompter-notes-updated", trimmed);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn clear_prompter_notes(app: AppHandle) -> Result<(), String> {
+    if let Ok(mut guard) = EPHEMERAL_PROMPTER_NOTES.lock() {
+        guard.clear();
+    }
+    let _ = app.emit("prompter-notes-updated", String::new());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn load_prompter_file(app: AppHandle, path: String) -> Result<String, String> {
+    use std::io::Read;
+    let p = std::path::PathBuf::from(&path);
+    let ext = p
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "txt" && ext != "md" {
+        return Err("Only .txt or .md script files are supported".into());
+    }
+    let meta = std::fs::metadata(&p).map_err(|e| format!("Cannot read script file: {e}"))?;
+    if meta.len() > MAX_PROMPTER_BYTES as u64 {
+        return Err("Script file exceeds 256 KiB limit".into());
+    }
+    let f = std::fs::File::open(&p).map_err(|e| format!("Cannot open script file: {e}"))?;
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    f.take((MAX_PROMPTER_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed reading script file: {e}"))?;
+    if buf.len() > MAX_PROMPTER_BYTES {
+        return Err("Script file exceeds 256 KiB limit".into());
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    set_prompter_notes(app, text.clone())?;
+    Ok(text)
+}

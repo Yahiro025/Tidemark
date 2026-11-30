@@ -11,7 +11,7 @@ import (
 func TestRenderStates(t *testing.T) {
 	v := View{Items: []Item{
 		{ID: "claude", State: quota.OK, Used: 42, Detail: "Pro · 5h 42%"},
-		{ID: "cursor", State: quota.Failed, Err: "Sign in first."},
+		{ID: quota.ItemOpenDesign, State: quota.Failed, Err: "Sign in first."},
 		{ID: "devin", State: quota.Stale, Used: 62, Err: "unreachable", Stale: "3 min"},
 		{ID: quota.ItemAntigravity, State: quota.OK, Used: 10, Detail: "Gemini Models · 90% remaining"},
 	}}
@@ -33,7 +33,7 @@ func TestRenderUsesPhysicalDPIAndPremultipliedAlpha(t *testing.T) {
 		{ID: "claude", State: quota.OK, Used: 42},
 		{ID: "kiro", State: quota.OK, Used: 75},
 		{ID: "codex", State: quota.OK, Used: 95},
-		{ID: "cursor", State: quota.Failed, Err: "Sign in first."},
+		{ID: quota.ItemOpenDesign, State: quota.Failed, Err: "Sign in first."},
 		{ID: "copilot", State: quota.OK, Used: 13},
 		{ID: "devin", State: quota.Stale, Used: 62, Err: "unreachable", Stale: "3 min"},
 		{ID: quota.ItemAntigravity, State: quota.OK, Used: 10},

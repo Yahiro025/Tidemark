@@ -2,24 +2,28 @@
 
 mod commands;
 mod diagnostics;
+mod display_affinity;
 mod excluded;
 mod fullscreen;
-mod media_queue;
 mod media_artwork;
 mod media_bridge;
+mod media_queue;
+mod myfinder;
+mod pet_bridge;
 mod quota_helper;
 mod services;
 mod shelf;
 mod shelf_preview;
 mod state;
+mod taskbar;
 mod tray;
 mod types;
 mod updater;
 mod utils;
 mod window_region;
-mod myfinder;
 
 use std::sync::atomic::Ordering;
+use tauri::webview::{PermissionKind, PermissionResponse};
 use tauri::Manager;
 use windows::core::BOOL;
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
@@ -39,16 +43,52 @@ unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> BOOL {
     BOOL(0)
 }
 
-fn main() {
-    let mut args = std::env::args_os();
-    if args.nth(1).as_deref() == Some(std::ffi::OsStr::new("--taskbar-watchdog")) {
-        if let (Some(pid), Some(marker)) = (args.next(), args.next()) {
-            if let Ok(pid) = pid.to_string_lossy().parse::<u32>() {
-                utils::run_taskbar_watchdog(pid, marker.into());
-            }
-        }
+/// Waits on the second-instance event and runs `on_signal` for each launch.
+pub(crate) fn spawn_single_instance_watcher<F>(mut on_signal: F)
+where
+    F: FnMut() + Send + 'static,
+{
+    let Some(&h_event) = SINGLE_INSTANCE_EVENT_HANDLE.get() else {
+        return;
+    };
+    if h_event == 0 {
         return;
     }
+    std::thread::spawn(move || {
+        use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+        let h_event = HANDLE(h_event as *mut _);
+        loop {
+            if unsafe { WaitForSingleObject(h_event, INFINITE) } == WAIT_OBJECT_0 {
+                on_signal();
+            }
+        }
+    });
+}
+
+/// Whether a webview may navigate to `url`. Only the bundled app and the
+/// debug dev server are reachable; remote pages and local files are refused.
+fn is_allowed_webview_url(url: &tauri::Url) -> bool {
+    if url.as_str() == "about:blank" {
+        return true;
+    }
+    if url.scheme() == "tauri" {
+        return true;
+    }
+    if matches!(url.scheme(), "http" | "https") && url.host_str() == Some("tauri.localhost") {
+        return true;
+    }
+    #[cfg(debug_assertions)]
+    if url.scheme() == "http"
+        && matches!(url.host_str(), Some("localhost" | "127.0.0.1"))
+        && url.port() == Some(1420)
+    {
+        return true;
+    }
+    false
+}
+
+fn main() {
     unsafe {
         let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
     }
@@ -104,20 +144,37 @@ fn main() {
     diagnostics::initialize();
     setup_brightness_worker();
     let app = tauri::Builder::default()
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry, ()>::new("navigation-guard")
+                .on_navigation(|_webview, url| is_allowed_webview_url(url))
+                .build(),
+        )
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_drag::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec![]),
         ))
+        // Without an explicit grant, WebView2 denies the Camera Check panel's getUserMedia; the frontend already gates requests behind the Camera Check tool and Presentation Privacy, so camera access is granted here, but only to the bundled app's main window.
+        .on_permission_request(|webview, kind| match kind {
+            PermissionKind::Camera
+                if webview.label() == "main"
+                    && webview
+                        .url()
+                        .is_ok_and(|url| is_allowed_webview_url(&url)) =>
+            {
+                PermissionResponse::Allow
+            }
+            PermissionKind::Camera => PermissionResponse::Deny,
+            _ => PermissionResponse::Default,
+        })
         .invoke_handler(tauri::generate_handler![
             hide_native_osd,
             open_settings_window,
+            close_settings_window,
             open_sound_settings,
-
             set_ignore_cursor_events,
             set_window_height,
             resize_settings_window,
@@ -126,26 +183,24 @@ fn main() {
             sync_overlay_position,
             media_play_pause,
             media_action,
+            media_lyrics_seek,
+            media_lyrics_fetch,
             media_bridge::media_queue_get,
             media_bridge::media_list_get,
             media_bridge::media_queue_select,
             media_next,
             media_previous,
             media_seek,
-            open_media_source_app,
-
             change_notch_mode,
             refresh_quota,
             set_quota_panel_height,
             media_panel_bounds,
             sync_appbar,
             open_app,
-            launch_new_instance,
-
             update_notch_rect,
             window_region::set_window_region,
             myfinder::get_myfinder_state,
-
+            get_host_surface,
             set_notch_hovered,
             set_notch_visible,
             setup_shelf_drop,
@@ -157,16 +212,12 @@ fn main() {
             get_tray_apps,
             show_tray_context_menu,
             activate_tray_icon,
-            open_system_action,
             get_app_icon,
             get_installed_apps,
             save_pinned_apps,
             load_pinned_apps,
-            clear_icon_cache,
             set_custom_icon,
             remove_custom_icon,
-            get_custom_icons,
-
             focus_window,
             focus_app_windows,
             close_window,
@@ -183,7 +234,6 @@ fn main() {
             save_setting,
             load_settings,
             settings_file_readable,
-            capture_window_thumbnail,
             set_brightness,
             get_system_accent_color,
             get_cpu_usage,
@@ -195,6 +245,13 @@ fn main() {
             updater::check_for_updates,
             updater::install_update,
             updater::get_update_state,
+            display_affinity::set_presentation_privacy_state,
+            get_prompter_notes,
+            set_prompter_notes,
+            clear_prompter_notes,
+            load_prompter_file,
+            pet_bridge::publish_pet_dock_slots,
+            pet_bridge::request_pet_undock,
         ])
         .setup(|app| {
             init_taskbar_marker(app.handle());
@@ -270,8 +327,6 @@ fn main() {
                 _ => {}
             });
 
-
-
             sync_overlays(app.handle());
 
             // Release any stale top-strip reservation and pin the notch to the
@@ -303,8 +358,6 @@ fn main() {
             setup_display_change_monitor(app.handle().clone());
             setup_window_change_hook(app.handle().clone());
             {
-                let _ = crate::state::THUMBNAIL_CACHE
-                    .set(std::sync::Mutex::new(std::collections::HashMap::new()));
                 let _ = crate::state::FOCUS_TIMESTAMPS
                     .set(std::sync::Mutex::new(std::collections::HashMap::new()));
                 // Initialize before the scan so its results are actually stored.
@@ -320,41 +373,17 @@ fn main() {
             // Quota helper supervisor: returns at once on its own thread, so
             // setup never blocks on agentquota.exe being present.
             quota_helper::start(app.handle());
+            pet_bridge::start(app.handle());
             if media_bridge::start(app.handle()).is_err() {
                 eprintln!("Media connector bridge unavailable; native playback remains available.");
             }
 
             // Listen for second-instance signal to open settings
-            if let Some(&h_event) = SINGLE_INSTANCE_EVENT_HANDLE.get() {
-                if h_event != 0 {
-                    let app_handle = app.handle().clone();
-                    std::thread::spawn(move || {
-                        use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
-                        use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
-                        let h_event = HANDLE(h_event as *mut _);
-                        loop {
-                            let result = unsafe { WaitForSingleObject(h_event, INFINITE) };
-                            if result == WAIT_OBJECT_0 {
-                                crate::commands::open_settings_window(app_handle.clone());
-                            }
-                        }
-                    });
-                }
-            }
+            let app_handle = app.handle().clone();
+            spawn_single_instance_watcher(move || {
+                crate::commands::open_settings_window(app_handle.clone());
+            });
 
-            if let Some(settings_win) = app.get_webview_window("settings") {
-                #[cfg(target_os = "windows")]
-                {
-                    let _ = window_vibrancy::apply_mica(&settings_win, None);
-                }
-                let win_clone = settings_win.clone();
-                settings_win.on_window_event(move |event| {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        api.prevent_close();
-                        let _ = win_clone.hide();
-                    }
-                });
-            }
             {
                 use tauri::menu::{Menu, MenuItem};
                 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -423,4 +452,28 @@ fn main() {
             set_native_osd_suppressed(false);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_allowed_webview_url;
+
+    fn url(raw: &str) -> tauri::Url {
+        tauri::Url::parse(raw).expect("valid test URL")
+    }
+
+    #[test]
+    fn allows_only_bundled_and_dev_urls() {
+        assert!(is_allowed_webview_url(&url("tauri://localhost")));
+        assert!(is_allowed_webview_url(&url(
+            "http://tauri.localhost/index.html"
+        )));
+        assert!(is_allowed_webview_url(&url("about:blank")));
+    }
+
+    #[test]
+    fn rejects_remote_and_local_file_urls() {
+        assert!(!is_allowed_webview_url(&url("https://evil.example")));
+        assert!(!is_allowed_webview_url(&url("file:///C:/Windows/win.ini")));
+    }
 }

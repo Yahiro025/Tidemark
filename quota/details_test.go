@@ -37,17 +37,22 @@ func TestQuotaDetailsPreserveSourceFacts(t *testing.T) {
 		t.Fatalf("missing source time=%#v", untimed)
 	}
 	kiro := ParseKiro("KIRO FREE\n(1.66 of 50 covered in plan) (resets on 11/01)")
-	if want := []Detail{{Label: "Credits", Value: "1.66 of 50 credits", ResetText: "11/01"}}; !reflect.DeepEqual(kiro.Details, want) {
+	if want := []Detail{
+		{Label: "Credits", Value: "1.66 of 50 credits", ResetText: "11/01"},
+		{Label: "Plan credits remaining", Value: "48.34"},
+	}; !reflect.DeepEqual(kiro.Details, want) {
 		t.Fatalf("Kiro=%#v", kiro.Details)
 	}
 }
 
-func TestCursorDashboardBucketsReplaceAllowanceRows(t *testing.T) {
-	r := ParseCursorSummary(`{"membershipType":"pro","billingCycleEnd":"2026-11-01T00:00:00Z","individualUsage":{"plan":{"totalPercentUsed":66,"autoPercentUsed":20,"apiPercentUsed":80,"used":1234,"limit":2000},"overall":{"used":1500,"limit":3000}},"teamUsage":{"pooled":{"used":4000,"limit":10000}}}`)
-	reset := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
-	want := []Detail{{Label: "Cursor Models", Value: "20% used", ResetAt: reset}, {Label: "Other Models", Value: "80% used", ResetAt: reset}}
-	if !r.OK() || *r.Used != 66 || !reflect.DeepEqual(r.Details, want) {
-		t.Fatalf("Cursor=%#v", r)
+func TestKiroBalanceKeepsZeroAndOmitsNegative(t *testing.T) {
+	zero := ParseKiro("(50 of 50 covered in plan)")
+	if len(zero.Details) != 2 || zero.Details[1] != (Detail{Label: "Plan credits remaining", Value: "0"}) {
+		t.Fatalf("zero balance details = %#v", zero.Details)
+	}
+	overLimit := ParseKiro("(60 of 50 covered in plan)")
+	if len(overLimit.Details) != 1 {
+		t.Fatalf("negative remaining balance was exposed: %#v", overLimit.Details)
 	}
 }
 

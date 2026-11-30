@@ -97,10 +97,11 @@ func (s *Service) Handle(line string) (events []ServiceEvent, done bool) {
 	case "agents":
 		s.visible.SetHidden(req.Hidden)
 		events = []ServiceEvent{s.Snapshot()}
-		// Refresh prunes the agents that just went off and starts the ones
-		// that came back on; the snapshot above already reflects the new set
-		// even before those reads finish.
-		s.p.Refresh(true)
+		// Not a forced refresh: pruning drops a hidden agent's reading and
+		// schedule, so it is due as soon as it returns, while the agents
+		// still shown keep their next slot and are skipped. Forcing would
+		// re-read those rate-limited providers on every visibility toggle.
+		s.p.Refresh(false)
 	case "shutdown":
 		return []ServiceEvent{{V: ServiceVersion, Op: "bye"}}, true
 	}
@@ -122,16 +123,20 @@ func (s *Service) Snapshot() ServiceEvent {
 func (s *Service) agent(id string) ServiceAgent {
 	state, r, errText, _ := s.p.Display(id)
 	a := ServiceAgent{
-		ID:         id,
-		State:      serviceState(state),
-		Busy:       s.p.Busy(id),
-		Detail:     r.Detail,
-		Err:        errText,
-		Plan:       r.Plan,
-		Summary:    r.Summary,
-		ResetLabel: r.ResetLabel,
-		Reset5h:    r.Reset5h,
-		ObservedAt: r.ObservedAt,
+		ID:           id,
+		State:        serviceState(state),
+		Busy:         s.p.Busy(id),
+		Detail:       r.Detail,
+		Err:          errText,
+		Plan:         r.Plan,
+		Summary:      r.Summary,
+		ResetLabel:   r.ResetLabel,
+		Reset5h:      r.Reset5h,
+		ResetCredits: r.ResetCredits,
+		ObservedAt:   r.ObservedAt,
+	}
+	if state == Stale && id == ItemClaude {
+		a.ResetCredits = &ResetCredits{Status: ResetCreditsUnavailable}
 	}
 	// A failure (or a stale reading's latest error) carries the same recovery
 	// hint the standalone shows, so the client can offer the fix in place.
@@ -160,9 +165,12 @@ func (s *Service) agent(id string) ServiceAgent {
 		}
 	}
 	if len(r.Details) > 0 {
-		a.Details = make([]ServiceDetail, len(r.Details))
-		for i, d := range r.Details {
-			a.Details[i] = ServiceDetail{Label: d.Label, Value: d.Value, ResetAt: d.ResetAt, ResetText: d.ResetText}
+		a.Details = make([]ServiceDetail, 0, len(r.Details))
+		for _, d := range r.Details {
+			if state == Stale && id == ItemClaude && d.Label == "Banked resets" {
+				continue
+			}
+			a.Details = append(a.Details, ServiceDetail{Label: d.Label, Value: d.Value, ResetAt: d.ResetAt, ResetText: d.ResetText})
 		}
 	}
 	if _, at, ok := s.p.LastGoodAt(id); ok {

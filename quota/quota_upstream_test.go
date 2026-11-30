@@ -147,68 +147,6 @@ func TestCodexRanksItsLogsByTheirLastEvent(t *testing.T) {
 }
 
 // b64 is Convert.ToBase64String(...).TrimEnd('=').Replace('+', '-').Replace('/', '_').
-func b64(s string) string {
-	const a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-	b := []byte(s)
-	var o strings.Builder
-	for i := 0; i < len(b); i += 3 {
-		c := b[i:min(i+3, len(b))]
-		var n uint32
-		for j := range 3 {
-			n <<= 8
-			if j < len(c) {
-				n |= uint32(c[j])
-			}
-		}
-		for j := 0; j <= len(c); j++ {
-			o.WriteByte(a[n>>(18-6*j)&63])
-		}
-	}
-	return o.String()
-}
-
-func TestCursorCookieIsTheUserIdAndTheToken(t *testing.T) {
-	exp := time.Now().Add(time.Hour).Unix()
-	token := fmt.Sprintf(`%s.%s.sig`, b64(`{"alg":"HS256"}`), b64(fmt.Sprintf(`{"sub":"auth0|user_01ABC","exp":%d}`, exp)))
-	got, ok := CursorCookie(token, time.Now())
-	eq(t, ok, true, "a good token")
-	eq(t, got, "WorkosCursorSessionToken=user_01ABC%3A%3A"+token, "cookie")
-	if _, ok := CursorCookie(fmt.Sprintf("%s.%s.s", b64("{}"), b64(`{"sub":"a|u1","exp":1}`)), time.Now()); ok {
-		t.Error("expired")
-	}
-	if _, ok := CursorCookie(fmt.Sprintf("%s.%s.s", b64("{}"), b64(`{"sub":"a|b c"}`)), time.Now()); ok {
-		t.Error("bad id")
-	}
-	if _, ok := CursorCookie("abc", time.Now()); ok {
-		t.Error("not a JWT")
-	}
-}
-
-func TestCursorReadsPlanUsage(t *testing.T) {
-	for _, c := range []struct {
-		json string
-		used float64
-	}{
-		{`{"membershipType":"pro","individualUsage":{"plan":{"used":500,"limit":2000,"totalPercentUsed":33.4}}}`, 33.4},
-		{`{"individualUsage":{"plan":{"used":500,"limit":2000}}}`, 25},
-		{`{"individualUsage":{"plan":{"autoPercentUsed":10,"apiPercentUsed":30}}}`, 20},
-		{`{"teamUsage":{"pooled":{"used":1,"limit":4}},"membershipType":5}`, 25},
-	} {
-		wantUsed(t, ParseCursorSummary(c.json), c.used)
-	}
-	// The detail, from the interpolation.
-	eq(t, ParseCursorSummary(`{"membershipType":"pro","individualUsage":{"plan":{"totalPercentUsed":33.5}}}`).Detail, "Pro · 34% of plan", "detail")
-	end := time.Date(2026, 10, 3, 9, 0, 0, 0, time.Local).UTC()
-	eq(t, ParseCursorSummary(fmt.Sprintf(`{"individualUsage":{"plan":{"apiPercentUsed":7}},"billingCycleEnd":"%s"}`, iso(end))).Detail, "7% of plan · resets 3 Oct", "detail with a reset")
-}
-
-func TestCursorWithoutUsageIsAReadableFailure(t *testing.T) {
-	if ParseCursorSummary("{}").OK() || ParseCursorSummary("[").OK() {
-		t.Error("a failure was read as a reading")
-	}
-	eq(t, ParseCursorSummary("{}").Detail, "Cursor didn’t report plan usage.", "empty")
-	eq(t, ParseCursorSummary("[").Detail, "Cursor’s answer couldn’t be read.", "torn")
-}
 
 func TestClaudeShowsTheWindowClosestToItsLimit(t *testing.T) {
 	soon := iso(now().Add(2 * time.Hour))
@@ -296,13 +234,6 @@ func TestClaudeReadsASignInHandedOverAsText(t *testing.T) {
 	eq(t, ClaudeWith("{}", "http://127.0.0.1:9/", time.Now()).Detail, "Sign in to Claude Code with a Claude plan (Pro or Max) first.", "no sign-in")
 	eq(t, ClaudeWith("not json", "http://127.0.0.1:9/", time.Now()).Detail, "Sign in to Claude Code with a Claude plan (Pro or Max) first.", "not json")
 	eq(t, ClaudeKeychainService, "Claude Code-credentials", "service")
-}
-
-// Cursor's database is under Electron's settings folder: %APPDATA% on Windows,
-// ~/Library/Application Support on a Mac, ~/.config on Linux.
-func TestCursorKeepsItsStateUnderTheElectronSettingsFolder(t *testing.T) {
-	eq(t, CursorDBUnder(filepath.FromSlash("/Users/u/Library/Application Support")),
-		filepath.Join(filepath.FromSlash("/Users/u/Library/Application Support"), "Cursor", "User", "globalStorage", "state.vscdb"), "path")
 }
 
 func TestClaudeAsksWithItsOwnSignInAndExplainsRefusals(t *testing.T) {

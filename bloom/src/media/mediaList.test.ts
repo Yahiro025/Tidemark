@@ -1,11 +1,14 @@
 import { expect, test } from "bun:test";
 import {
 	EMPTY_MEDIA_LIST,
+	lyricsSourceFromCard,
+	lyricsSourceFromInfo,
 	parseMediaList,
 	pickFocus,
 	progressPercent,
 	type MediaCard
 } from "./mediaList";
+import { canOfferOnlineLyrics, lyricSlotView } from "./lyrics";
 const card = (extra: Record<string, unknown> = {}) => ({
 	generation: "spotify:a",
 	source: "Spotify",
@@ -85,6 +88,59 @@ test("kind and muted default safely, and a tab card survives parsing", () => {
 	expect(list?.cards).toHaveLength(3);
 });
 
+test("parse keeps lyrics, track_key, and eligibility", () => {
+	const sheet = {
+		track_id: "spotify:entry-a",
+		synced: true,
+		lines: [
+			{ t: 0, text: "intro" },
+			{ t: 5000, text: "verse" }
+		]
+	};
+	const list = parseMediaList({
+		cards: [
+			card({
+				lyrics: sheet,
+				track_key: "spotify:entry-a",
+				lyrics_lookup_eligible: true
+			})
+		]
+	});
+	expect(list?.cards[0].lyrics).toEqual(sheet);
+	expect(list?.cards[0].track_key).toBe("spotify:entry-a");
+	expect(list?.cards[0].lyrics_lookup_eligible).toBe(true);
+});
+
+test("malformed lyrics drop the sheet but keep the card", () => {
+	const bad = [
+		{ track_id: "", synced: true, lines: [] },
+		{ track_id: "a", synced: "yes", lines: [] },
+		{ track_id: "a", synced: true, lines: "none" },
+		{ track_id: "a", synced: true, lines: [{ t: "0", text: "x" }] },
+		{ track_id: "a", synced: true, lines: [{ t: 0, text: 2 }] },
+		"sheet"
+	];
+	const list = parseMediaList({
+		cards: [
+			card({ lyrics: bad[0], track_key: "a" }),
+			card({ lyrics: bad[1], track_key: "a" }),
+			card({ lyrics: bad[2], track_key: "a" }),
+			card({ lyrics: bad[3], track_key: "a" }),
+			card({ lyrics: bad[4], track_key: "a" }),
+			card({ lyrics: bad[5], track_key: "a" })
+		]
+	});
+	expect(list?.cards).toHaveLength(6);
+	expect(list?.cards.every((c) => c.lyrics === null)).toBe(true);
+});
+
+test("old payload gets safe defaults", () => {
+	const list = parseMediaList({ cards: [card()] });
+	expect(list?.cards[0].lyrics).toBeNull();
+	expect(list?.cards[0].track_key).toBe("");
+	expect(list?.cards[0].lyrics_lookup_eligible).toBe(false);
+});
+
 test("focus keeps the current card, else the primary, else the first", () => {
 	const cards = [
 		{ ...card(), generation: "a", primary: false } as MediaCard,
@@ -96,4 +152,107 @@ test("focus keeps the current card, else the primary, else the first", () => {
 	expect(pickFocus(cards, null)?.generation).toBe("b");
 	expect(pickFocus([cards[0], cards[2]], null)?.generation).toBe("a");
 	expect(pickFocus([], "a")).toBeNull();
+});
+
+const cardSheet = {
+	track_id: "entry-a",
+	synced: true,
+	lines: [{ t: 0, text: "line" }]
+};
+
+test("an ineligible card is never offered the fetch path", () => {
+	const list = parseMediaList({
+		cards: [
+			card({
+				track_key: "entry-a",
+				lyrics_lookup_eligible: false,
+				lyrics: null
+			})
+		]
+	});
+	const entry = list!.cards[0];
+	expect(canOfferOnlineLyrics({ onlineEnabled: true, source: lyricsSourceFromCard(entry) })).toBe(false);
+	expect(
+		lyricSlotView({
+			onlineEnabled: true,
+			source: lyricsSourceFromCard(entry),
+			revision: 0,
+			fetched: null,
+			status: null
+		})
+	).toEqual({ kind: "unavailable" });
+});
+
+test("card display fields all come from the same MediaCard", () => {
+	const sheetCard = parseMediaList({
+		cards: [
+			card({
+				generation: "spotify:sheet",
+				track_key: "entry-a",
+				lyrics_lookup_eligible: true,
+				lyrics: cardSheet
+			}),
+			card({
+				generation: "windows:plain",
+				track_key: "entry-b",
+				lyrics_lookup_eligible: false,
+				lyrics: null
+			})
+		]
+	});
+	const sheetSource = lyricsSourceFromCard(sheetCard!.cards[0]);
+	expect(sheetSource).toEqual({
+		generation: "spotify:sheet",
+		trackKey: "entry-a",
+		sheet: cardSheet,
+		eligible: true
+	});
+	const plainSource = lyricsSourceFromCard(sheetCard!.cards[1]);
+	expect(plainSource).toEqual({
+		generation: "windows:plain",
+		trackKey: "entry-b",
+		sheet: null,
+		eligible: false
+	});
+});
+
+test("single-player display fields all come from the same MediaInfo", () => {
+	const info = {
+		target_generation: "spotify:a",
+		track_key: "entry-a",
+		lyrics: cardSheet,
+		lyrics_lookup_eligible: true,
+		title: "Title",
+		artist: "Artist"
+	};
+	expect(lyricsSourceFromInfo(info)).toEqual({
+		generation: "spotify:a",
+		trackKey: "entry-a",
+		sheet: cardSheet,
+		eligible: true
+	});
+	expect(
+		lyricsSourceFromInfo({
+			target_generation: "windows:1",
+			track_key: "entry-b",
+			lyrics: null,
+			lyrics_lookup_eligible: false
+		})
+	).toEqual({
+		generation: "windows:1",
+		trackKey: "entry-b",
+		sheet: null,
+		eligible: false
+	});
+	expect(
+		canOfferOnlineLyrics({
+			onlineEnabled: true,
+			source: lyricsSourceFromInfo({
+				target_generation: "windows:1",
+				track_key: "entry-b",
+				lyrics: null,
+				lyrics_lookup_eligible: false
+			})
+		})
+	).toBe(false);
 });

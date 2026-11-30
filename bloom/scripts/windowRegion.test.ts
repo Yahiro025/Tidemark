@@ -16,6 +16,16 @@ afterEach(() => {
 });
 
 describe("window region", () => {
+	test("switching to immediate updates discards pending regions", () => {
+		const old = [{ x: 600, y: 0, width: 200, height: 60 }];
+		const card = [{ x: 450, y: 35, width: 320, height: 200 }];
+		const a = nextRegion(empty, old, 0, 700);
+		const b = nextRegion(a.state, card, 10, 700);
+		const c = nextRegion(b.state, card, 20, 0);
+		expect(c.rects).toEqual(card);
+		expect(c.nextExpiry).toBeNull();
+	});
+
 	test("pads and clips rectangles to whole pixels inside the window", () => {
 		expect(padRect({ x: 10, y: 10, width: 20, height: 20 }, 5)).toEqual({
 			x: 5,
@@ -123,5 +133,54 @@ describe("window region", () => {
 		const b = nextRegion(a.state, rects, 50, 700, 1.5);
 		expect(b.changed).toBe(true);
 		expect(b.rects).toEqual(rects);
+	});
+
+	test("motion sends every frame and holds the trail behind it", () => {
+		// A bubble sliding in: each animation frame moves its box, and the
+		// frames before it stay held, so the pointer never crosses a
+		// click-through seam mid-motion.
+		let state: RegionState = empty;
+		const covers = (
+			rects: { x: number; y: number; width: number; height: number }[],
+			box: { x: number; y: number; width: number; height: number }
+		) =>
+			rects.some(
+				(r) =>
+					r.x <= box.x &&
+					r.y <= box.y &&
+					r.x + r.width >= box.x + box.width &&
+					r.y + r.height >= box.y + box.height
+			);
+		const frames = [0, 1, 2, 3].map((i) => ({ x: 700 + i * 10, y: 8, width: 40, height: 24 }));
+		let sends = 0;
+		for (let i = 0; i < frames.length; i++) {
+			const next = nextRegion(state, [frames[i]], i * 16, 700);
+			state = next.state;
+			if (next.changed) sends++;
+			expect(covers(next.rects, frames[i])).toBe(true);
+		}
+		expect(sends).toBe(4);
+		// Mid-motion every earlier frame is still covered, then the hold
+		// expires and only the resting box remains.
+		const resting = frames[3];
+		const mid = nextRegion(state, [resting], 64, 700);
+		for (const frame of frames) expect(covers(mid.rects, frame)).toBe(true);
+		expect(mid.changed).toBe(false);
+		const settled = nextRegion(mid.state, [resting], 1000, 700);
+		expect(settled.rects).toEqual([resting]);
+		expect(settled.changed).toBe(true);
+	});
+
+	test("a hover card below the pill grows the region at once and outlives its exit", () => {
+		const pill = [{ x: 600, y: 0, width: 200, height: 60 }];
+		const card = { x: 640, y: 60, width: 320, height: 200 };
+		const a = nextRegion(empty, pill, 0, 700);
+		const open = nextRegion(a.state, [...pill, card], 100, 700);
+		expect(open.changed).toBe(true);
+		expect(open.rects).toEqual([pill[0], card, pill[0]]);
+		// The card unmounts on close; its box stays held so the exit slide
+		// keeps taking clicks until the animation ends.
+		const closed = nextRegion(open.state, pill, 200, 700);
+		expect(closed.rects.some((r) => r.y === card.y && r.width === card.width)).toBe(true);
 	});
 });

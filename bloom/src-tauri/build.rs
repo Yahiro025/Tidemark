@@ -13,26 +13,33 @@ fn embed_helper() {
     let repo = manifest_dir.join("..").join("..");
     println!("cargo:rerun-if-changed=../../go.mod");
     println!("cargo:rerun-if-changed=../../go.sum");
-    // Watch every existing root Go source, not just main.go. Watch source
-    // directories separately so changes to build output do not rebuild the helper.
-    for entry in std::fs::read_dir(&repo).expect("read Go source directory") {
-        let path = entry.expect("read Go source entry").path();
-        if path.extension().is_some_and(|ext| ext == "go") {
-            println!("cargo:rerun-if-changed={}", path.display());
-        }
+    // The helper is built from cmd/quota-service, so only those packages can
+    // change that exe. Watching source directories (never build output) keeps
+    // a GUI-only Go change from rebuilding it.
+    for dir in [
+        "../../cmd/quota-service",
+        "../../quota",
+        "../../internal/core",
+        "../../internal/proc",
+    ] {
+        println!("cargo:rerun-if-changed={}", dir);
     }
-    println!("cargo:rerun-if-changed=../../quota");
-    println!("cargo:rerun-if-changed=../../internal");
-    println!("cargo:rerun-if-changed=../../widget");
 
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("agentquota.exe");
     let status = Command::new(find_go())
         .current_dir(&repo)
         // A GUI subsystem keeps the worker from opening its own console.
         // Bloom still spawns it with CREATE_NO_WINDOW.
-        .args(["build", "-ldflags", "-H windowsgui", "-o"])
+        .args([
+            "build",
+            "-trimpath",
+            "-buildvcs=false",
+            "-ldflags",
+            "-H windowsgui -s -w",
+            "-o",
+        ])
         .arg(&out)
-        .arg(".")
+        .arg("./cmd/quota-service")
         .status()
         .expect("go build of the embedded quota helper failed to start");
     if !status.success() {

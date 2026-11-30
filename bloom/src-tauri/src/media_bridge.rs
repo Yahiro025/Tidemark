@@ -59,7 +59,7 @@ use crate::media_queue::{
 use crate::media_queue::{invalid_field, Rejected};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, OnceCell};
 struct Pending {
     generation: String,
     client: String,
@@ -88,22 +88,59 @@ const PLAYER_OPS: [&str; 5] = ["select", "playPause", "next", "previous", "seek"
 const TAB_OPS: [&str; 3] = ["mute", "unmute", "show"];
 impl State {
     fn accept_lyrics(&mut self, client: &str, session: String, sheet: Lyrics) -> bool {
-        if session.is_empty() || session.len() > 256 || sheet.track_id.is_empty()
-            || sheet.track_id.len() > 256 || sheet.lines.len() > 500
-            || sheet.lines.iter().any(|line| line.text.len() > 500 || line.t > 31_536_000_000)
+        if session.is_empty()
+            || session.len() > 256
+            || sheet.track_id.is_empty()
+            || sheet.track_id.len() > 256
+            || sheet.lines.len() > 500
+            || sheet
+                .lines
+                .iter()
+                .any(|line| line.text.len() > 500 || line.t > 31_536_000_000)
             || (sheet.synced && sheet.lines.windows(2).any(|pair| pair[0].t > pair[1].t))
         {
             return false;
         }
         // A late response is harmless noise, never a replacement for the current sheet.
-        if self.broker.clients.get(client).is_some_and(|source| {
-            source.source == Source::Spotify && source.inventory.iter().any(|snapshot| {
-                snapshot.session == session && snapshot.current_id == sheet.track_id
-            })
-        }) {
+        let stored = self.broker.clients.get(client).is_some_and(|source| {
+            source.source == Source::Spotify
+                && source.inventory.iter().any(|snapshot| {
+                    snapshot.session == session && snapshot.current_id == sheet.track_id
+                })
+        });
+        if stored {
             self.lyrics.insert(client.to_owned(), (session, sheet));
         }
+        // Content-free: counts only, never text, ids or sessions. This is the
+        // only observation of whether the connector's lyric feed delivers.
+        #[cfg(not(test))]
+        crate::diagnostics::record(
+            "media-connector-lyrics",
+            &format!(
+                "lines={} synced={} stored={stored}",
+                self.lyrics
+                    .get(client)
+                    .map_or(0, |(_, sheet)| sheet.lines.len()),
+                self.lyrics
+                    .get(client)
+                    .is_some_and(|(_, sheet)| sheet.synced)
+            ),
+        );
         true
+    }
+    /// Borrow-only projection for `build`, which already holds the state guard.
+    /// The public `lyrics_for` locks once and delegates here; never call that
+    /// from code that holds the lock.
+    ///
+    /// One sheet per connector client is all the store keeps, so A -> B -> A
+    /// only reattaches A's sheet while A is still stored or a fresh A sheet
+    /// arrives. The return to A alone never proves the stored sheet is A's.
+    fn lyrics_for_target(&self, generation: &str, current_id: &str) -> Option<&Lyrics> {
+        let client = generation.split_once(':')?.0;
+        self.lyrics.get(client).and_then(|(session, sheet)| {
+            (generation == format!("{client}:{session}") && sheet.track_id == current_id)
+                .then_some(sheet)
+        })
     }
     fn prepare(
         &mut self,
@@ -112,6 +149,22 @@ impl State {
         revision: Option<&str>,
         entry: Option<&str>,
         position: Option<i64>,
+        now: u64,
+    ) -> Result<oneshot::Receiver<String>, String> {
+        self.prepare_tagged(generation, op, revision, entry, position, None, now)
+    }
+    /// `prepare` plus the optional lyric key a lyric-originated seek carries.
+    /// The key only vetoes: it must name the live target's current entry, so a
+    /// stale sheet can never move the track that replaced it.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_tagged(
+        &mut self,
+        generation: &str,
+        op: &str,
+        revision: Option<&str>,
+        entry: Option<&str>,
+        position: Option<i64>,
+        lyrics_track_key: Option<&str>,
         now: u64,
     ) -> Result<oneshot::Receiver<String>, String> {
         let tab = self.broker.tab_for(generation, now);
@@ -156,6 +209,16 @@ impl State {
         let (target, selected) = self
             .broker
             .resolve_action(generation, revision, entry, now)?;
+        if let Some(key) = lyrics_track_key {
+            // Lyric seeks stay connector-only, and the live target must still
+            // be the track whose sheet the click came from.
+            if target.source != Source::Spotify {
+                return Err("Lyrics are available for Spotify only.".into());
+            }
+            if key != target.snapshot.current_id {
+                return Err("Track changed. Load lyrics again.".into());
+            }
+        }
         if op == "seek"
             && (!target.snapshot.seek_enabled
                 || position.is_none_or(|p| p < 0 || p > target.snapshot.duration_ms))
@@ -168,7 +231,10 @@ impl State {
             .ok_or("Player disconnected.")?;
         let id = uuid::Uuid::new_v4().simple().to_string();
         let (tx, rx) = oneshot::channel();
-        let command = json!({"id":id,"op":op,"session":target.snapshot.session,"revision":target.snapshot.revision,"entry":selected,"position_ms":position});
+        let mut command = json!({"id":id,"op":op,"session":target.snapshot.session,"revision":target.snapshot.revision,"entry":selected,"position_ms":position});
+        if let Some(key) = lyrics_track_key {
+            command["lyrics_track_key"] = json!(key);
+        }
         sender
             .try_send(command)
             .map_err(|_| "Player is busy or disconnected.")?;
@@ -185,6 +251,39 @@ impl State {
             },
         );
         Ok(rx)
+    }
+    /// A lyric seek is connector-only. Validate against the live broker target
+    /// here, under the same guard, rather than a list the UI built earlier.
+    fn prepare_lyrics_seek(
+        &mut self,
+        generation: &str,
+        track_key: &str,
+        position_ms: i64,
+        now: u64,
+    ) -> Result<oneshot::Receiver<String>, String> {
+        if self.broker.target_for(generation, now).is_none() {
+            let native = self.broker.native_generation == generation
+                || self
+                    .native_cards
+                    .iter()
+                    .any(|card| card.generation == generation);
+            return Err(
+                if native || self.broker.tab_for(generation, now).is_some() {
+                    "Lyrics are available for Spotify only.".into()
+                } else {
+                    "Media changed. Try again.".into()
+                },
+            );
+        }
+        self.prepare_tagged(
+            generation,
+            "seek",
+            None,
+            None,
+            Some(position_ms),
+            Some(track_key),
+            now,
+        )
     }
     fn finish(
         &mut self,
@@ -279,9 +378,9 @@ impl State {
                 .find(|s| !validate(source, s))
                 .map(|s| invalid_field(source, s)),
         );
-        if let Err(_rejected) =
-            self.broker
-                .try_update_tabs(client, source, snapshots, tabs, unknown, now)
+        if let Err(_rejected) = self
+            .broker
+            .try_update_tabs(client, source, snapshots, tabs, unknown, now)
         {
             #[cfg(not(test))]
             record_rejection(
@@ -376,7 +475,10 @@ fn rejection_episode() -> &'static Mutex<Option<RejectionEpisode>> {
 #[cfg(not(test))]
 fn clear_rejection(source: Source) {
     if let Ok(mut last) = rejection_episode().lock() {
-        if last.as_ref().is_some_and(|(episode, _, _)| *episode == source) {
+        if last
+            .as_ref()
+            .is_some_and(|(episode, _, _)| *episode == source)
+        {
             *last = None;
         }
     }
@@ -475,7 +577,14 @@ fn record_close(
         // Diagnostics stay content-free: no titles, artists, URLs or sessions.
         crate::diagnostics::record(
             "media-connector-closed",
-            &close_detail(source, reason, lifetime_ms, messages, max_gap_ms, suppressed),
+            &close_detail(
+                source,
+                reason,
+                lifetime_ms,
+                messages,
+                max_gap_ms,
+                suppressed,
+            ),
         );
         episodes.insert(source, (reason.to_string(), now, 0));
     }
@@ -633,11 +742,15 @@ pub fn media_queue_get(generation: String) -> Result<QueueView, String> {
                 .broker
                 .clients
                 .values()
-                .filter(|c| c.source == wanted && (!fresh_only || at.saturating_sub(c.received) < 6000))
+                .filter(|c| {
+                    c.source == wanted && (!fresh_only || at.saturating_sub(c.received) < 6000)
+                })
                 .count()
         };
-        let (spotify_fresh, youtube_fresh) = (count(Source::Spotify, true), count(Source::Youtube, true));
-        let (spotify_total, youtube_total) = (count(Source::Spotify, false), count(Source::Youtube, false));
+        let (spotify_fresh, youtube_fresh) =
+            (count(Source::Spotify, true), count(Source::Youtube, true));
+        let (spotify_total, youtube_total) =
+            (count(Source::Spotify, false), count(Source::Youtube, false));
         if let Ok(mut last) = refused_episode().lock() {
             let changed = last.as_deref() != Some(episode.as_str());
             *last = Some(episode);
@@ -680,6 +793,16 @@ pub struct MediaCard {
     pub duration_ms: i64,
     pub seek_enabled: bool,
     pub position_updated_at: u64,
+    /// The connector sheet for this exact track, projected by `build` while it
+    /// holds the state guard. Never a sheet for another entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lyrics: Option<Lyrics>,
+    /// Identity of the displayed entry inside its generation. Connector cards
+    /// carry the connector's current id; Windows cards carry a revision token;
+    /// tab cards carry an empty string.
+    pub track_key: String,
+    /// Backend authority for an online lyric lookup. Phase 1 leaves this false.
+    pub lyrics_lookup_eligible: bool,
     pub queue: bool,
     pub primary: bool,
     /// "player" or "tab": the two card families render differently.
@@ -762,35 +885,46 @@ pub fn spotify_art_session(families: &[Option<Source>]) -> Option<usize> {
         _ => None,
     }
 }
-fn build(broker: &Broker, native: &[MediaCard], now: u64) -> MediaList {
+fn build(state: &State, now: u64) -> MediaList {
+    let broker = &state.broker;
     let primary = broker.resolve(now).ok().map(|t| t.generation);
     let mut cards: Vec<MediaCard> = broker
         .targets(now)
         .into_iter()
-        .map(|target| MediaCard {
-            primary: primary.as_ref() == Some(&target.generation),
-            source: card_source(target.source).into(),
-            app: card_source(target.source).into(),
-            generation: target.generation,
-            title: target.snapshot.title,
-            artist: target.snapshot.artist,
-            is_playing: target.snapshot.is_playing,
-            // Artwork stays primary-only; services.rs fills that one card.
-            artwork: None,
-            position_ms: target.snapshot.position_ms,
-            duration_ms: target.snapshot.duration_ms,
-            seek_enabled: target.snapshot.seek_enabled,
-            position_updated_at: now,
-            queue: true,
-            kind: "player".into(),
-            muted: false,
-            family: None,
+        .map(|target| {
+            // Only a connector player card can carry a sheet in Phase 1, and
+            // the sheet must name the entry this card shows.
+            let lyrics = state
+                .lyrics_for_target(&target.generation, &target.snapshot.current_id)
+                .cloned();
+            MediaCard {
+                primary: primary.as_ref() == Some(&target.generation),
+                source: card_source(target.source).into(),
+                app: card_source(target.source).into(),
+                generation: target.generation,
+                title: target.snapshot.title,
+                artist: target.snapshot.artist,
+                is_playing: target.snapshot.is_playing,
+                // Artwork stays primary-only; services.rs fills that one card.
+                artwork: None,
+                position_ms: target.snapshot.position_ms,
+                duration_ms: target.snapshot.duration_ms,
+                seek_enabled: target.snapshot.seek_enabled,
+                position_updated_at: now,
+                lyrics,
+                track_key: target.snapshot.current_id,
+                lyrics_lookup_eligible: false,
+                queue: true,
+                kind: "player".into(),
+                muted: false,
+                family: None,
+            }
         })
         .collect();
     cards.extend(tab_cards(broker, now));
     // Native cards follow the connectors, ordered by their stable generation
     // so a map rebuilt every poll cannot shuffle them.
-    let mut native = native.to_vec();
+    let mut native = state.native_cards.clone();
     native.sort_by(|a, b| a.generation.cmp(&b.generation));
     // Brave exposes one SMTC session for all its tabs, so a Brave-family
     // Windows card already shows the browser audio the YouTube connector could
@@ -828,6 +962,9 @@ fn tab_cards(broker: &Broker, now: u64) -> Vec<MediaCard> {
             duration_ms: 0,
             seek_enabled: false,
             position_updated_at: now,
+            lyrics: None,
+            track_key: String::new(),
+            lyrics_lookup_eligible: false,
             queue: false,
             primary: false,
             kind: "tab".into(),
@@ -870,7 +1007,7 @@ fn record_list_summary(list: &MediaList) {
 pub fn media_list(now: u64) -> MediaList {
     match shared().lock() {
         Ok(state) => {
-            let list = build(&state.broker, &state.native_cards, now);
+            let list = build(&state, now);
             #[cfg(not(test))]
             record_list_summary(&list);
             list
@@ -888,14 +1025,11 @@ pub fn media_list_get() -> MediaList {
 /// The sheet for a generation only while it still names that track. A track
 /// change leaves the old sheet behind rather than showing it on the new song.
 pub fn lyrics_for(generation: &str, current_id: &str) -> Option<Lyrics> {
-    let client = generation.split_once(':')?.0;
     shared()
         .lock()
         .ok()?
-        .lyrics
-        .get(client)
-        .filter(|(session, sheet)| generation == format!("{client}:{session}") && sheet.track_id == current_id)
-        .map(|(_, sheet)| sheet.clone())
+        .lyrics_for_target(generation, current_id)
+        .cloned()
 }
 pub fn target_for_generation(generation: &str) -> Option<Target> {
     shared()
@@ -928,6 +1062,9 @@ pub fn same_list(a: &MediaList, b: &MediaList) -> bool {
                 && x.artwork == y.artwork
                 && x.duration_ms == y.duration_ms
                 && x.seek_enabled == y.seek_enabled
+                && x.lyrics == y.lyrics
+                && x.track_key == y.track_key
+                && x.lyrics_lookup_eligible == y.lyrics_lookup_eligible
                 && x.queue == y.queue
                 && x.primary == y.primary
                 && x.kind == y.kind
@@ -978,6 +1115,628 @@ pub async fn connector_action(
     position: Option<i64>,
 ) -> Result<String, String> {
     request(generation, op, None, None, position).await
+}
+/// A lyric seek carries the sheet's track key so the connector can veto a seek
+/// that would land on the track that replaced it.
+pub async fn lyrics_seek(
+    generation: &str,
+    track_key: &str,
+    position_ms: i64,
+) -> Result<String, String> {
+    let reply = {
+        let mut state = shared().lock().map_err(|_| "Media unavailable.")?;
+        state.reap(now());
+        state.prepare_lyrics_seek(generation, track_key, position_ms, now())?
+    };
+    // The guard is released above, so the reply future waits without the lock.
+    match tokio::time::timeout(Duration::from_secs(5), reply).await {
+        Ok(Ok(result)) => Ok(result),
+        _ => {
+            if let Ok(mut state) = shared().lock() {
+                state.reap(now().saturating_add(1));
+            }
+            Ok("uncertain".into())
+        }
+    }
+}
+
+/// Consent key documented in `bloom/SETTINGS.md`. Phase 2 stays off by default.
+/// Only the app binary reads settings; the test build never touches the key.
+#[cfg(not(test))]
+pub const LYRICS_ONLINE_SETTING: &str = "bloom-media-lyrics-online-enabled";
+const LYRICS_ENDPOINT: &str = "https://lrclib.net/api/get";
+const LYRICS_USER_AGENT: &str = "Bloom/3.10.0 (https://github.com/sehaz/bloom)";
+const LYRICS_TIMEOUT: Duration = Duration::from_secs(5);
+/// A provider reply larger than this is refused before it can grow memory.
+const LYRICS_BODY_CAP: usize = 262_144;
+const LYRICS_CACHE_CAP: usize = 24;
+const LYRICS_LINE_CAP: usize = 500;
+/// `accept_lyrics` measures line text in bytes, so the parser caps bytes too.
+const LYRICS_LINE_BYTES: usize = 500;
+const LYRICS_COOLDOWN_MS: u64 = 60_000;
+const LYRICS_MAX_TRACK_KEY: usize = 256;
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LyricsFetchStatus {
+    Found,
+    NotFound,
+    Instrumental,
+    Mismatched,
+    Unsupported,
+    Disabled,
+    Stale,
+    Timeout,
+    RateLimited,
+    Error,
+}
+
+/// One explicit online lookup's outcome. A failure carries a status only: no
+/// metadata, no provider text, and no query ever enters an error string.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct LyricsFetchResult {
+    pub status: LyricsFetchStatus,
+    pub lyrics: Option<Lyrics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+}
+
+impl LyricsFetchResult {
+    fn status(status: LyricsFetchStatus) -> Self {
+        Self {
+            status,
+            lyrics: None,
+            retry_after_ms: None,
+        }
+    }
+    fn found(lyrics: Lyrics) -> Self {
+        Self {
+            status: LyricsFetchStatus::Found,
+            lyrics: Some(lyrics),
+            retry_after_ms: None,
+        }
+    }
+    fn limited(retry_after_ms: Option<u64>) -> Self {
+        Self {
+            status: LyricsFetchStatus::RateLimited,
+            lyrics: None,
+            retry_after_ms,
+        }
+    }
+}
+
+/// The metadata one lookup needs, copied from the current built list. The
+/// frontend never supplies any of it.
+#[derive(Clone)]
+struct LyricsCard {
+    title: String,
+    artist: String,
+    duration_ms: i64,
+    track_key: String,
+    source: String,
+    kind: String,
+    family: Option<Source>,
+    eligible: bool,
+    has_sheet: bool,
+}
+
+impl LyricsCard {
+    fn from_card(card: &MediaCard) -> Self {
+        Self {
+            title: card.title.clone(),
+            artist: card.artist.clone(),
+            duration_ms: card.duration_ms,
+            track_key: card.track_key.clone(),
+            source: card.source.clone(),
+            kind: card.kind.clone(),
+            family: card.family,
+            eligible: card.lyrics_lookup_eligible,
+            has_sheet: card.lyrics.is_some(),
+        }
+    }
+    fn supported(&self) -> bool {
+        self.kind != "tab"
+            && self.source == "Windows"
+            && self.family.is_none()
+            && self.eligible
+            && !self.title.trim().is_empty()
+            && !self.artist.trim().is_empty()
+            && (1000..=3_600_000).contains(&self.duration_ms)
+            && !self.has_sheet
+    }
+    fn seconds(&self) -> f64 {
+        (self.duration_ms as f64 / 1000.0).round()
+    }
+}
+
+/// Bounded insertion-order cache. One sheet per `(generation, track_key)`;
+/// the oldest insert is dropped, and nothing is ever written to disk.
+type LyricsKey = (String, String);
+type LyricsFlight = Arc<OnceCell<LyricsFetchResult>>;
+
+#[derive(Default)]
+struct LyricsCache {
+    sheets: HashMap<LyricsKey, Lyrics>,
+    order: std::collections::VecDeque<LyricsKey>,
+}
+
+impl LyricsCache {
+    fn get(&self, key: &LyricsKey) -> Option<Lyrics> {
+        self.sheets.get(key).cloned()
+    }
+    fn insert(&mut self, key: LyricsKey, sheet: Lyrics) {
+        if let Some(slot) = self.sheets.get_mut(&key) {
+            *slot = sheet;
+            return;
+        }
+        while self.order.len() >= LYRICS_CACHE_CAP {
+            if let Some(oldest) = self.order.pop_front() {
+                self.sheets.remove(&oldest);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.sheets.insert(key, sheet);
+    }
+}
+
+/// One provider reply's parsed shape. Field names follow `lrclib.net/api/get`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProviderTrack {
+    #[serde(default)]
+    track_name: String,
+    #[serde(default)]
+    artist_name: String,
+    #[serde(default)]
+    duration: Option<f64>,
+    #[serde(default)]
+    instrumental: Option<bool>,
+    #[serde(default)]
+    synced_lyrics: Option<String>,
+    #[serde(default)]
+    plain_lyrics: Option<String>,
+}
+
+enum FetchOutcome {
+    Sheet(Lyrics),
+    Status(LyricsFetchStatus),
+    RateLimited {
+        retry_after_ms: Option<u64>,
+        cooldown_ms: u64,
+    },
+}
+
+/// The whole fetch state: a bounded cache, one provider-wide cooldown, and one
+/// in-flight slot per cache key. Each test builds its own; the app builds one.
+struct LyricsFetcher {
+    endpoint: String,
+    cache: Mutex<LyricsCache>,
+    cooldown_until_ms: Mutex<Option<u64>>,
+    inflight: Mutex<HashMap<LyricsKey, LyricsFlight>>,
+}
+
+impl LyricsFetcher {
+    fn new(endpoint: &str) -> Self {
+        Self {
+            endpoint: endpoint.to_owned(),
+            cache: Mutex::new(LyricsCache::default()),
+            cooldown_until_ms: Mutex::new(None),
+            inflight: Mutex::new(HashMap::new()),
+        }
+    }
+    fn cached(&self, key: &LyricsKey) -> Option<Lyrics> {
+        self.cache.lock().ok()?.get(key)
+    }
+    fn store(&self, key: LyricsKey, sheet: Lyrics) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.insert(key, sheet);
+        }
+    }
+    fn cooldown_remaining(&self) -> Option<u64> {
+        let until = (*self.cooldown_until_ms.lock().ok()?)?;
+        let now = now();
+        (until > now).then(|| until - now)
+    }
+    fn start_cooldown(&self, ms: u64) {
+        let deadline = now().saturating_add(ms);
+        if let Ok(mut until) = self.cooldown_until_ms.lock() {
+            *until = Some(until.map_or(deadline, |old| old.max(deadline)));
+        }
+    }
+    /// Consent excludes every network path: it is checked before the cache and
+    /// again after the response, so an opt-out mid-flight discards the reply.
+    async fn fetch<C, L>(
+        &self,
+        generation: &str,
+        track_key: &str,
+        consent: C,
+        lookup: L,
+    ) -> LyricsFetchResult
+    where
+        C: Fn() -> bool,
+        L: Fn() -> Result<LyricsCard, LyricsFetchStatus>,
+    {
+        if !consent() {
+            return LyricsFetchResult::status(LyricsFetchStatus::Disabled);
+        }
+        if track_key.trim().is_empty() || track_key.len() > LYRICS_MAX_TRACK_KEY {
+            return LyricsFetchResult::status(LyricsFetchStatus::Unsupported);
+        }
+        let card = match lookup() {
+            Ok(card) => card,
+            Err(status) => return LyricsFetchResult::status(status),
+        };
+        if !card.supported() {
+            return LyricsFetchResult::status(LyricsFetchStatus::Unsupported);
+        }
+        let key = (generation.to_owned(), track_key.to_owned());
+        if let Some(sheet) = self.cached(&key) {
+            return LyricsFetchResult::found(sheet);
+        }
+        if let Some(remaining) = self.cooldown_remaining() {
+            return LyricsFetchResult::limited(Some(remaining));
+        }
+        // Single flight per key: one owner initializes the cell, every other
+        // caller awaits that same value and opens no second socket.
+        let (slot, owner) = {
+            let Ok(mut flights) = self.inflight.lock() else {
+                return LyricsFetchResult::status(LyricsFetchStatus::Error);
+            };
+            match flights.get(&key) {
+                Some(slot) => (slot.clone(), false),
+                None => {
+                    let slot = Arc::new(OnceCell::new());
+                    flights.insert(key.clone(), slot.clone());
+                    (slot, true)
+                }
+            }
+        };
+        let result = slot
+            .get_or_init(|| self.request(&key, &card, &consent, &lookup))
+            .await
+            .clone();
+        if owner {
+            if let Ok(mut flights) = self.inflight.lock() {
+                if flights
+                    .get(&key)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &slot))
+                {
+                    flights.remove(&key);
+                }
+            }
+        }
+        result
+    }
+    async fn request<C, L>(
+        &self,
+        key: &LyricsKey,
+        card: &LyricsCard,
+        consent: &C,
+        lookup: &L,
+    ) -> LyricsFetchResult
+    where
+        C: Fn() -> bool,
+        L: Fn() -> Result<LyricsCard, LyricsFetchStatus>,
+    {
+        // A cooldown set by another card's reply also stops this queued call
+        // before it opens a socket.
+        if let Some(remaining) = self.cooldown_remaining() {
+            return LyricsFetchResult::limited(Some(remaining));
+        }
+        let outcome = match tokio::time::timeout(LYRICS_TIMEOUT, self.get(card)).await {
+            Err(_) => return LyricsFetchResult::status(LyricsFetchStatus::Timeout),
+            Ok(outcome) => outcome,
+        };
+        match outcome {
+            FetchOutcome::RateLimited {
+                retry_after_ms,
+                cooldown_ms,
+            } => {
+                self.start_cooldown(cooldown_ms);
+                LyricsFetchResult::limited(retry_after_ms)
+            }
+            FetchOutcome::Status(status) => LyricsFetchResult::status(status),
+            FetchOutcome::Sheet(sheet) => {
+                // The user may have closed lyrics, changed track, or opted out
+                // while the request ran. Discard and cache nothing then.
+                if !consent() {
+                    return LyricsFetchResult::status(LyricsFetchStatus::Stale);
+                }
+                match lookup() {
+                    Ok(current) if current.track_key == key.1 => {}
+                    _ => return LyricsFetchResult::status(LyricsFetchStatus::Stale),
+                }
+                self.store(key.clone(), sheet.clone());
+                LyricsFetchResult::found(sheet)
+            }
+        }
+    }
+    async fn get(&self, card: &LyricsCard) -> FetchOutcome {
+        let client = match lyrics_client() {
+            Ok(client) => client,
+            Err(status) => return FetchOutcome::Status(status),
+        };
+        let Ok(mut url) = reqwest::Url::parse(&self.endpoint) else {
+            return FetchOutcome::Status(LyricsFetchStatus::Error);
+        };
+        url.query_pairs_mut()
+            .append_pair("track_name", card.title.trim())
+            .append_pair("artist_name", card.artist.trim())
+            .append_pair("duration", &(card.seconds() as i64).to_string());
+        let response = match client.get(url).send().await {
+            Ok(response) => response,
+            Err(error) => {
+                return FetchOutcome::Status(if error.is_timeout() {
+                    LyricsFetchStatus::Timeout
+                } else {
+                    LyricsFetchStatus::Error
+                })
+            }
+        };
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return FetchOutcome::Status(LyricsFetchStatus::NotFound);
+        }
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+        {
+            let retry_after = retry_after_ms(response.headers());
+            return FetchOutcome::RateLimited {
+                retry_after_ms: retry_after,
+                cooldown_ms: retry_after.unwrap_or(LYRICS_COOLDOWN_MS),
+            };
+        }
+        // `redirect::Policy::none()` leaves a 3xx unfollowed; a redirect is a
+        // provider failure, never a second request.
+        if status.is_redirection() || !status.is_success() {
+            return FetchOutcome::Status(LyricsFetchStatus::Error);
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > LYRICS_BODY_CAP as u64)
+        {
+            return FetchOutcome::Status(LyricsFetchStatus::Error);
+        }
+        let mut body = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let Ok(chunk) = chunk else {
+                return FetchOutcome::Status(LyricsFetchStatus::Error);
+            };
+            if body.len().saturating_add(chunk.len()) > LYRICS_BODY_CAP {
+                return FetchOutcome::Status(LyricsFetchStatus::Error);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let Ok(track) = serde_json::from_slice::<ProviderTrack>(&body) else {
+            return FetchOutcome::Status(LyricsFetchStatus::Error);
+        };
+        validate_track(card, &track)
+    }
+}
+
+fn retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(|seconds| seconds.saturating_mul(1000))
+}
+
+/// Prefer "unavailable" over a guessed match: a missing duration or a name
+/// that differs after trimming and case-folding is a rejection, never a fixup.
+fn validate_track(card: &LyricsCard, track: &ProviderTrack) -> FetchOutcome {
+    let Some(duration) = track.duration else {
+        return FetchOutcome::Status(LyricsFetchStatus::Mismatched);
+    };
+    if (duration - card.seconds()).abs() > 2.0 {
+        return FetchOutcome::Status(LyricsFetchStatus::Mismatched);
+    }
+    if !names_match(&track.track_name, &card.title)
+        || !names_match(&track.artist_name, &card.artist)
+    {
+        return FetchOutcome::Status(LyricsFetchStatus::Mismatched);
+    }
+    if track.instrumental == Some(true) {
+        return FetchOutcome::Status(LyricsFetchStatus::Instrumental);
+    }
+    match provider_sheet(track, &card.track_key) {
+        Some(sheet) => FetchOutcome::Sheet(sheet),
+        None => FetchOutcome::Status(LyricsFetchStatus::NotFound),
+    }
+}
+
+fn names_match(provider: &str, local: &str) -> bool {
+    let provider = provider.trim().to_lowercase();
+    !provider.is_empty() && provider == local.trim().to_lowercase()
+}
+
+/// Synced lines win when they parse; otherwise plain text becomes a sheet with
+/// every line at `t: 0`. Both paths keep the `accept_lyrics` bounds.
+fn provider_sheet(track: &ProviderTrack, track_key: &str) -> Option<Lyrics> {
+    if let Some(synced) = track.synced_lyrics.as_deref() {
+        let mut lines = parse_lrc(synced);
+        cap_lines(&mut lines);
+        if !lines.is_empty() {
+            return Some(Lyrics {
+                track_id: track_key.to_owned(),
+                synced: true,
+                lines,
+            });
+        }
+    }
+    let plain = track.plain_lyrics.as_deref()?;
+    let mut lines: Vec<LyricLine> = plain
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(LYRICS_LINE_CAP)
+        .map(|line| LyricLine {
+            t: 0,
+            text: truncate_bytes(line, LYRICS_LINE_BYTES),
+        })
+        .collect();
+    lines.retain(|line| !line.text.is_empty());
+    (!lines.is_empty()).then(|| Lyrics {
+        track_id: track_key.to_owned(),
+        synced: false,
+        lines,
+    })
+}
+
+/// Parse `[mm:ss.xx]` / `[mm:ss.xxx]` stamps. A line may carry several stamps.
+/// Metadata tags such as `[ar:...]` fail the numeric parse and are skipped.
+fn parse_lrc(source: &str) -> Vec<LyricLine> {
+    let mut lines = Vec::new();
+    for raw in source.lines() {
+        let mut rest = raw.trim();
+        let mut stamps = Vec::new();
+        while let Some(after) = rest.strip_prefix('[') {
+            let Some(end) = after.find(']') else { break };
+            match lrc_timestamp(&after[..end]) {
+                Some(at) => {
+                    stamps.push(at);
+                    rest = after[end + 1..].trim_start();
+                }
+                None => break,
+            }
+        }
+        if stamps.is_empty() {
+            continue;
+        }
+        let text = rest.trim();
+        for t in stamps {
+            lines.push(LyricLine {
+                t,
+                text: text.to_owned(),
+            });
+        }
+    }
+    lines
+}
+
+fn lrc_timestamp(stamp: &str) -> Option<u64> {
+    let (minutes, seconds) = stamp.split_once(':')?;
+    let minutes: u64 = minutes.trim().parse().ok()?;
+    let (whole, fraction) = match seconds.split_once(['.', ',']) {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (seconds, None),
+    };
+    let seconds: u64 = whole.trim().parse().ok()?;
+    // LRC seconds never reach 60; a larger value marks a malformed stamp.
+    if seconds >= 60 {
+        return None;
+    }
+    let millis = match fraction {
+        Some(frac) => {
+            let digits: String = frac.chars().take(3).collect();
+            if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let value: u64 = digits.parse().ok()?;
+            match digits.len() {
+                1 => value * 100,
+                2 => value * 10,
+                _ => value,
+            }
+        }
+        None => 0,
+    };
+    minutes
+        .checked_mul(60)?
+        .checked_add(seconds)?
+        .checked_mul(1000)?
+        .checked_add(millis)
+}
+
+/// Enforce exactly the checks `accept_lyrics` applies before this sheet is
+/// stored or rendered.
+fn cap_lines(lines: &mut Vec<LyricLine>) {
+    lines.retain(|line| line.t <= 31_536_000_000);
+    lines.sort_by_key(|line| line.t);
+    lines.truncate(LYRICS_LINE_CAP);
+    for line in lines.iter_mut() {
+        line.text = truncate_bytes(line.text.trim(), LYRICS_LINE_BYTES);
+    }
+    lines.retain(|line| !line.text.is_empty());
+}
+
+fn truncate_bytes(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+fn lyrics_client() -> Result<&'static reqwest::Client, LyricsFetchStatus> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    let client = CLIENT.get_or_init(|| {
+        // The updater links this provider already, but it only installs it as
+        // the process default when it runs a check. A lyric lookup can happen
+        // first, and `rustls-no-provider` panics without a default.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        reqwest::Client::builder()
+            .timeout(LYRICS_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(LYRICS_USER_AGENT)
+            .build()
+            .ok()
+    });
+    client.as_ref().ok_or(LyricsFetchStatus::Error)
+}
+
+fn fetch_card(generation: &str, track_key: &str) -> Result<LyricsCard, LyricsFetchStatus> {
+    if track_key.trim().is_empty() || track_key.len() > LYRICS_MAX_TRACK_KEY {
+        return Err(LyricsFetchStatus::Unsupported);
+    }
+    let list = media_list(now());
+    let card = list
+        .cards
+        .iter()
+        .find(|card| card.generation == generation)
+        .ok_or(LyricsFetchStatus::Stale)?;
+    if card.track_key != track_key {
+        return Err(LyricsFetchStatus::Stale);
+    }
+    Ok(LyricsCard::from_card(card))
+}
+
+fn lyrics_consent(app: &tauri::AppHandle) -> bool {
+    #[cfg(not(test))]
+    {
+        crate::utils::get_setting_str(app, LYRICS_ONLINE_SETTING).as_deref() == Some("true")
+    }
+    #[cfg(test)]
+    {
+        let _ = app;
+        false
+    }
+}
+
+/// One explicit open's lookup. Consent is re-read here, and the card metadata
+/// comes from the built list only, never from the caller's arguments.
+pub async fn lyrics_fetch(
+    app: &tauri::AppHandle,
+    generation: &str,
+    track_key: &str,
+) -> LyricsFetchResult {
+    static FETCHER: OnceLock<LyricsFetcher> = OnceLock::new();
+    let fetcher = FETCHER.get_or_init(|| LyricsFetcher::new(LYRICS_ENDPOINT));
+    fetcher
+        .fetch(
+            generation,
+            track_key,
+            || lyrics_consent(app),
+            || fetch_card(generation, track_key),
+        )
+        .await
 }
 
 #[derive(Deserialize)]
@@ -1078,6 +1837,8 @@ fn poll_due(pull: bool, since_last_poll_ms: u128) -> bool {
     pull && since_last_poll_ms >= 2000
 }
 
+// tokio-tungstenite's callback signature fixes Response as the Err type.
+#[allow(clippy::result_large_err)]
 async fn socket(
     stream: tokio::net::TcpStream,
     settings: Settings,
@@ -1268,17 +2029,33 @@ pub fn start(app: &tauri::AppHandle) -> Result<(), String> {
             return;
         };
         let slots = Arc::new(tokio::sync::Semaphore::new(4));
-        while let Ok((stream, _)) = listener.accept().await {
-            let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
-                drop(stream);
-                continue;
-            };
-            let (settings, state, notify) =
-                (settings.clone(), Arc::clone(&state), Arc::clone(&notify));
-            tauri::async_runtime::spawn(async move {
-                let _slot = slot;
-                socket(stream, settings, state, notify).await;
-            });
+        loop {
+            if crate::state::SHUTTING_DOWN.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
+                    let (settings, state, notify) =
+                        (settings.clone(), Arc::clone(&state), Arc::clone(&notify));
+                    tauri::async_runtime::spawn(async move {
+                        let _slot = slot;
+                        socket(stream, settings, state, notify).await;
+                    });
+                }
+                Err(err) => {
+                    // A transient accept failure must not end the connector for the
+                    // rest of the session, so log it and retry instead of exiting.
+                    crate::diagnostics::record(
+                        "media_bridge",
+                        &format!("connector accept error: {err}"),
+                    );
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
         }
     });
     Ok(())
@@ -1319,14 +2096,7 @@ mod tests {
         s.uncertain.insert("conn:removed-session".into(), 100);
         let mut snapshot = s.broker.clients["conn"].inventory[0].clone();
         snapshot.observed_ms = 102;
-        assert!(s.inventory(
-            "conn",
-            Source::Youtube,
-            vec![snapshot],
-            vec![],
-            false,
-            102
-        ));
+        assert!(s.inventory("conn", Source::Youtube, vec![snapshot], vec![], false, 102));
         assert!(s.uncertain.is_empty());
     }
     #[test]
@@ -1434,6 +2204,55 @@ mod tests {
             .update("conn", Source::Youtube, vec![snapshot], false, 100);
         state.senders.insert("conn".into(), tx);
         (state, rx)
+    }
+    fn state_with(broker: Broker) -> State {
+        State {
+            broker,
+            ..State::default()
+        }
+    }
+    fn spotify_snapshot(current_id: &str, seek_enabled: bool, duration_ms: i64) -> Snapshot {
+        spotify_snapshot_at(current_id, seek_enabled, duration_ms, 100)
+    }
+    fn spotify_snapshot_at(
+        current_id: &str,
+        seek_enabled: bool,
+        duration_ms: i64,
+        observed_ms: u64,
+    ) -> Snapshot {
+        Snapshot {
+            session: "song".into(),
+            revision: "1".into(),
+            current_id: current_id.into(),
+            title: "Song".into(),
+            is_playing: true,
+            duration_ms,
+            seek_enabled,
+            queue_available: true,
+            observed_ms,
+            ..Default::default()
+        }
+    }
+    fn spotify_state(current_id: &str, seek_enabled: bool, duration_ms: i64) -> State {
+        let mut state = State::default();
+        assert!(state.broker.update(
+            "sp",
+            Source::Spotify,
+            vec![spotify_snapshot(current_id, seek_enabled, duration_ms)],
+            false,
+            100
+        ));
+        state
+    }
+    fn sheet(track_id: &str) -> Lyrics {
+        Lyrics {
+            track_id: track_id.into(),
+            synced: true,
+            lines: vec![LyricLine {
+                t: 0,
+                text: track_id.into(),
+            }],
+        }
     }
     #[test]
     fn dispatch_uses_stored_entry_and_excludes_conflicting_clicks() {
@@ -1558,74 +2377,143 @@ mod tests {
         });
     }
     async fn bridge() -> (Settings, Arc<Mutex<State>>, tokio::task::JoinHandle<()>) {
-        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port=listener.local_addr().unwrap().port();
-        let config=Settings{port,spotify:"s".repeat(32),youtube:"y".repeat(32)};
-        let state=Arc::new(Mutex::new(State::default()));let event=Arc::new(tokio::sync::Notify::new());
-        let worker={let state=Arc::clone(&state);let event=Arc::clone(&event);let config=config.clone();tokio::spawn(async move{
-            let(stream,_)=listener.accept().await.unwrap();socket(stream,config,state,Arc::new(move||event.notify_one())).await;
-        })};
-        (config,state,worker)
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = Settings {
+            port,
+            spotify: "s".repeat(32),
+            youtube: "y".repeat(32),
+        };
+        let state = Arc::new(Mutex::new(State::default()));
+        let event = Arc::new(tokio::sync::Notify::new());
+        let worker = {
+            let state = Arc::clone(&state);
+            let event = Arc::clone(&event);
+            let config = config.clone();
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                socket(stream, config, state, Arc::new(move || event.notify_one())).await;
+            })
+        };
+        (config, state, worker)
     }
-    async fn bridge_client(config: &Settings) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+    async fn bridge_client(
+        config: &Settings,
+    ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-        let port=config.port;
-        let mut request=format!("ws://127.0.0.1:{port}/spotify").into_client_request().unwrap();
-        request.headers_mut().insert("Origin","https://xpui.app.spotify.com".parse().unwrap());
-        request.headers_mut().insert("Sec-WebSocket-Protocol",format!("bloom.v1, {}",config.spotify).parse().unwrap());
-        let stream=tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,port)).await.unwrap();
-        tokio_tungstenite::client_async(request,stream).await.unwrap().0
+        let port = config.port;
+        let mut request = format!("ws://127.0.0.1:{port}/spotify")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("Origin", "https://xpui.app.spotify.com".parse().unwrap());
+        request.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            format!("bloom.v1, {}", config.spotify).parse().unwrap(),
+        );
+        let stream = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        tokio_tungstenite::client_async(request, stream)
+            .await
+            .unwrap()
+            .0
     }
     fn inventory(pull: Option<bool>) -> String {
-        let snapshot=Snapshot{session:"spotify-instance".into(),revision:"r1".into(),title:"Song".into(),current_id:"old".into(),is_playing:true,queue_available:true,observed_ms:now(),..Default::default()};
-        let mut message=json!({"op":"inventory","snapshots":[snapshot]});
-        if let Some(pull)=pull{message["pull"]=json!(pull);}
+        let snapshot = Snapshot {
+            session: "spotify-instance".into(),
+            revision: "r1".into(),
+            title: "Song".into(),
+            current_id: "old".into(),
+            is_playing: true,
+            queue_available: true,
+            observed_ms: now(),
+            ..Default::default()
+        };
+        let mut message = json!({"op":"inventory","snapshots":[snapshot]});
+        if let Some(pull) = pull {
+            message["pull"] = json!(pull);
+        }
         message.to_string()
     }
-    async fn next_poll(client: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> Value {
-        let message=tokio::time::timeout(Duration::from_secs(3),client.next()).await.unwrap().unwrap().unwrap();
+    async fn next_poll(
+        client: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    ) -> Value {
+        let message = tokio::time::timeout(Duration::from_secs(3), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         serde_json::from_str(message.to_text().unwrap()).unwrap()
     }
     #[test]
     fn an_opted_in_client_is_polled_about_every_two_seconds() {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async{
-            let (config,state,worker)=bridge().await;
-            let mut client=bridge_client(&config).await;
-            client.send(Message::Text(inventory(Some(true)).into())).await.unwrap();
-            assert_eq!(next_poll(&mut client).await,json!({"op":"poll"}));
-            let polled=std::time::Instant::now();
-            // The reply to a poll is another inventory; the next poll follows it.
-            client.send(Message::Text(inventory(Some(true)).into())).await.unwrap();
-            assert_eq!(next_poll(&mut client).await,json!({"op":"poll"}));
-            assert!(polled.elapsed()>=Duration::from_millis(1900));
-            assert_eq!(state.lock().unwrap().broker.clients.len(),1);
-            client.close(None).await.unwrap();tokio::time::timeout(Duration::from_secs(2),worker).await.unwrap().unwrap();
-        });
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (config, state, worker) = bridge().await;
+                let mut client = bridge_client(&config).await;
+                client
+                    .send(Message::Text(inventory(Some(true)).into()))
+                    .await
+                    .unwrap();
+                assert_eq!(next_poll(&mut client).await, json!({"op":"poll"}));
+                let polled = std::time::Instant::now();
+                // The reply to a poll is another inventory; the next poll follows it.
+                client
+                    .send(Message::Text(inventory(Some(true)).into()))
+                    .await
+                    .unwrap();
+                assert_eq!(next_poll(&mut client).await, json!({"op":"poll"}));
+                assert!(polled.elapsed() >= Duration::from_millis(1900));
+                assert_eq!(state.lock().unwrap().broker.clients.len(), 1);
+                client.close(None).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(2), worker)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            });
     }
     #[test]
     fn a_client_that_never_opts_in_receives_no_poll_and_stays_connected() {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async{
-            let (config,state,worker)=bridge().await;
-            let mut client=bridge_client(&config).await;
-            client.send(Message::Text(inventory(None).into())).await.unwrap();
-            assert!(tokio::time::timeout(Duration::from_secs(3),client.next()).await.is_err());
-            assert_eq!(state.lock().unwrap().broker.clients.len(),1);
-            client.close(None).await.unwrap();tokio::time::timeout(Duration::from_secs(2),worker).await.unwrap().unwrap();
-        });
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (config, state, worker) = bridge().await;
+                let mut client = bridge_client(&config).await;
+                client
+                    .send(Message::Text(inventory(None).into()))
+                    .await
+                    .unwrap();
+                assert!(tokio::time::timeout(Duration::from_secs(3), client.next())
+                    .await
+                    .is_err());
+                assert_eq!(state.lock().unwrap().broker.clients.len(), 1);
+                client.close(None).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(2), worker)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            });
     }
     #[test]
     fn polling_needs_the_opt_in_and_two_seconds_since_the_last_poll() {
-        assert!(!poll_due(false,0));
-        assert!(!poll_due(false,10_000));
-        assert!(!poll_due(true,0));
-        assert!(!poll_due(true,1999));
-        assert!(poll_due(true,2000));
-        assert!(poll_due(true,2001));
+        assert!(!poll_due(false, 0));
+        assert!(!poll_due(false, 10_000));
+        assert!(!poll_due(true, 0));
+        assert!(!poll_due(true, 1999));
+        assert!(poll_due(true, 2000));
+        assert!(poll_due(true, 2001));
     }
     #[test]
     fn card_list_marks_the_resolved_primary() {
         let (state, _rx) = state();
-        let list = build(&state.broker, &[], 101);
+        let list = build(&state, 101);
         assert_eq!(list.cards.len(), 1);
         assert_eq!(list.cards[0].generation, "conn:tab/document/player");
         assert_eq!(list.cards[0].source, "YouTube");
@@ -1645,6 +2533,9 @@ mod tests {
             duration_ms: 2,
             seek_enabled: true,
             position_updated_at: 1,
+            lyrics: None,
+            track_key: String::new(),
+            lyrics_lookup_eligible: false,
             queue: false,
             primary: false,
             kind: "player".into(),
@@ -1654,10 +2545,11 @@ mod tests {
     }
     #[test]
     fn native_cards_follow_the_connector_cards_in_generation_order() {
-        let (state, _rx) = state();
+        let (mut state, _rx) = state();
         let mut first = native("a");
         first.artwork = Some(vec!["data:image/png;base64,AA==".into()]);
-        let list = build(&state.broker, &[first, native("b")], 101);
+        state.native_cards = vec![first, native("b")];
+        let list = build(&state, 101);
         assert_eq!(list.cards.len(), 3);
         assert_eq!(list.cards[0].generation, "conn:tab/document/player");
         assert_eq!(list.cards[1].generation, "a");
@@ -1669,7 +2561,8 @@ mod tests {
             Some(vec!["data:image/png;base64,AA==".into()])
         );
         // A published order the thread did not sort must not move cards.
-        let reversed = build(&state.broker, &[native("b"), native("a")], 101);
+        state.native_cards = vec![native("b"), native("a")];
+        let reversed = build(&state, 101);
         assert_eq!(reversed.cards[1].generation, "a");
         assert_eq!(reversed.cards[2].generation, "b");
     }
@@ -1750,7 +2643,7 @@ mod tests {
     #[test]
     fn list_equality_ignores_only_small_position_drift() {
         let (state, _rx) = state();
-        let list = build(&state.broker, &[], 101);
+        let list = build(&state, 101);
         let mut same = list.clone();
         same.cards[0].position_ms += 1000;
         same.cards[0].position_updated_at = 9000;
@@ -1790,16 +2683,22 @@ mod tests {
         for detail in [&detail, &suppressed] {
             assert!(detail.split(' ').all(|field| {
                 let (key, _) = field.split_once('=').unwrap();
-                ["source", "reason", "lifetime_ms", "messages", "max_gap_ms", "suppressed"]
-                    .contains(&key)
+                [
+                    "source",
+                    "reason",
+                    "lifetime_ms",
+                    "messages",
+                    "max_gap_ms",
+                    "suppressed",
+                ]
+                .contains(&key)
             }));
         }
     }
     #[test]
     fn json_failures_are_classified_without_the_error_text() {
-        let kind = |text: &str| {
-            json_error_kind(&serde_json::from_str::<Incoming>(text).err().unwrap())
-        };
+        let kind =
+            |text: &str| json_error_kind(&serde_json::from_str::<Incoming>(text).err().unwrap());
         assert_eq!(kind(r#"{"op":}"#), "syntax");
         assert_eq!(kind(r#"{"op":"nope"}"#), "data");
         assert_eq!(kind(""), "eof");
@@ -1856,7 +2755,7 @@ mod tests {
     #[test]
     fn a_connector_card_names_its_app() {
         let (state, _rx) = state();
-        let list = build(&state.broker, &[], 101);
+        let list = build(&state, 101);
         assert_eq!(list.cards[0].app, "YouTube");
         let mut broker = Broker::default();
         broker.update(
@@ -1873,26 +2772,30 @@ mod tests {
             false,
             100,
         );
-        assert_eq!(build(&broker, &[], 101).cards[0].app, "Spotify");
+        assert_eq!(build(&state_with(broker), 101).cards[0].app, "Spotify");
     }
     #[test]
     fn a_brave_windows_card_suppresses_the_other_audio_note() {
         let (mut state, _rx) = state();
         // A fresh client that heard audio it could not attribute.
-        assert!(state.broker.update("yt", Source::Youtube, vec![], true, 100));
-        assert!(build(&state.broker, &[], 101).other_audio);
+        assert!(state
+            .broker
+            .update("yt", Source::Youtube, vec![], true, 100));
+        assert!(build(&state, 101).other_audio);
         let mut brave = native("brave");
         brave.family = Some(Source::Youtube);
-        assert!(!build(&state.broker, &[brave], 101).other_audio);
+        state.native_cards = vec![brave];
+        assert!(!build(&state, 101).other_audio);
         // A Windows player from another family leaves the note alone.
         let mut vlc = native("vlc");
         vlc.family = None;
-        assert!(build(&state.broker, &[vlc], 101).other_audio);
+        state.native_cards = vec![vlc];
+        assert!(build(&state, 101).other_audio);
     }
     #[test]
     fn list_equality_treats_a_renamed_app_as_a_change() {
         let (state, _rx) = state();
-        let list = build(&state.broker, &[], 101);
+        let list = build(&state, 101);
         let mut renamed = list.clone();
         renamed.cards[0].app = "Brave".into();
         assert!(!same_list(&list, &renamed));
@@ -1946,7 +2849,9 @@ mod tests {
                 100
             )
             .is_ok());
-        let list = build(&broker, &[native("native-1")], 101);
+        let mut state = state_with(broker);
+        state.native_cards = vec![native("native-1")];
+        let list = build(&state, 101);
         let order: Vec<_> = list
             .cards
             .iter()
@@ -1980,17 +2885,31 @@ mod tests {
     fn stale_tabs_leave_the_card_list() {
         let mut broker = Broker::default();
         assert!(broker
-            .try_update_tabs("yt", Source::Youtube, vec![], vec![tab(1, 1, false)], false, 100)
+            .try_update_tabs(
+                "yt",
+                Source::Youtube,
+                vec![],
+                vec![tab(1, 1, false)],
+                false,
+                100
+            )
             .is_ok());
         assert_eq!(tab_cards(&broker, 6099).len(), 1);
         assert!(tab_cards(&broker, 6100).is_empty());
-        assert!(build(&broker, &[], 6100).cards.is_empty());
+        assert!(build(&state_with(broker), 6100).cards.is_empty());
     }
     #[test]
     fn a_fresh_tab_list_represents_the_youtube_family() {
         let mut broker = Broker::default();
         assert!(broker
-            .try_update_tabs("yt", Source::Youtube, vec![], vec![tab(1, 1, false)], false, 100)
+            .try_update_tabs(
+                "yt",
+                Source::Youtube,
+                vec![],
+                vec![tab(1, 1, false)],
+                false,
+                100
+            )
             .is_ok());
         let playing = playing_sources(&broker, 101);
         assert_eq!(playing, vec![Source::Youtube]);
@@ -2004,20 +2923,288 @@ mod tests {
     fn list_equality_treats_a_muted_flip_as_a_change() {
         let mut broker = Broker::default();
         assert!(broker
-            .try_update_tabs("yt", Source::Youtube, vec![], vec![tab(1, 1, false)], false, 100)
+            .try_update_tabs(
+                "yt",
+                Source::Youtube,
+                vec![],
+                vec![tab(1, 1, false)],
+                false,
+                100
+            )
             .is_ok());
-        let list = build(&broker, &[], 101);
+        let list = build(&state_with(broker), 101);
         assert!(same_list(&list, &list.clone()));
         let mut muted = list.clone();
         muted.cards[0].muted = true;
         assert!(!same_list(&list, &muted));
     }
     #[test]
+    fn card_carries_matching_connector_lyrics() {
+        let mut state = spotify_state("a", true, 30_000);
+        assert!(state.accept_lyrics("sp", "song".into(), sheet("a")));
+        let list = build(&state, 101);
+        let card = list
+            .cards
+            .iter()
+            .find(|card| card.generation == "sp:song")
+            .unwrap();
+        assert_eq!(card.track_key, "a");
+        assert_eq!(card.lyrics.as_ref(), Some(&sheet("a")));
+    }
+    #[test]
+    fn card_drops_lyrics_after_track_change() {
+        let mut state = spotify_state("a", true, 30_000);
+        assert!(state.accept_lyrics("sp", "song".into(), sheet("a")));
+        assert!(state.broker.update(
+            "sp",
+            Source::Spotify,
+            vec![spotify_snapshot_at("b", true, 30_000, 101)],
+            false,
+            101
+        ));
+        let list = build(&state, 102);
+        let card = list
+            .cards
+            .iter()
+            .find(|card| card.generation == "sp:song")
+            .unwrap();
+        assert_eq!(card.track_key, "b");
+        assert!(card.lyrics.is_none());
+    }
+    #[test]
+    fn card_never_reuses_older_track_sheet_after_a_b_a() {
+        let mut state = spotify_state("a", true, 30_000);
+        assert!(state.accept_lyrics("sp", "song".into(), sheet("a")));
+        assert!(state.broker.update(
+            "sp",
+            Source::Spotify,
+            vec![spotify_snapshot_at("b", true, 30_000, 101)],
+            false,
+            101
+        ));
+        assert!(state.accept_lyrics("sp", "song".into(), sheet("b")));
+        assert!(state.broker.update(
+            "sp",
+            Source::Spotify,
+            vec![spotify_snapshot_at("a", true, 30_000, 102)],
+            false,
+            102
+        ));
+        let list = build(&state, 103);
+        let card = list
+            .cards
+            .iter()
+            .find(|card| card.generation == "sp:song")
+            .unwrap();
+        assert_eq!(card.track_key, "a");
+        assert!(card.lyrics.is_none());
+    }
+    #[test]
+    fn card_reuses_sheet_when_returning_track_is_still_stored() {
+        let mut state = spotify_state("a", true, 30_000);
+        assert!(state.accept_lyrics("sp", "song".into(), sheet("a")));
+        assert!(state.broker.update(
+            "sp",
+            Source::Spotify,
+            vec![spotify_snapshot_at("b", true, 30_000, 101)],
+            false,
+            101
+        ));
+        assert!(state.broker.update(
+            "sp",
+            Source::Spotify,
+            vec![spotify_snapshot_at("a", true, 30_000, 102)],
+            false,
+            102
+        ));
+        let list = build(&state, 103);
+        let card = list
+            .cards
+            .iter()
+            .find(|card| card.generation == "sp:song")
+            .unwrap();
+        assert_eq!(card.lyrics.as_ref(), Some(&sheet("a")));
+    }
+    #[test]
+    fn card_accepts_fresh_sheet_after_a_b_a() {
+        let mut state = spotify_state("a", true, 30_000);
+        assert!(state.accept_lyrics("sp", "song".into(), sheet("a")));
+        assert!(state.broker.update(
+            "sp",
+            Source::Spotify,
+            vec![spotify_snapshot_at("b", true, 30_000, 101)],
+            false,
+            101
+        ));
+        assert!(state.accept_lyrics("sp", "song".into(), sheet("b")));
+        assert!(state.broker.update(
+            "sp",
+            Source::Spotify,
+            vec![spotify_snapshot_at("a", true, 30_000, 102)],
+            false,
+            102
+        ));
+        assert!(state.accept_lyrics("sp", "song".into(), sheet("a")));
+        let list = build(&state, 103);
+        let card = list
+            .cards
+            .iter()
+            .find(|card| card.generation == "sp:song")
+            .unwrap();
+        assert_eq!(card.lyrics.as_ref(), Some(&sheet("a")));
+    }
+    #[test]
+    fn tab_card_never_carries_lyrics() {
+        let mut state = State::default();
+        assert!(state
+            .broker
+            .try_update_tabs(
+                "yt",
+                Source::Youtube,
+                vec![playing_youtube()],
+                vec![tab(1, 1, false)],
+                false,
+                100
+            )
+            .is_ok());
+        assert!(state.accept_lyrics("yt", "video".into(), sheet("0:AAAAAAAAAAA")));
+        let list = build(&state, 101);
+        let tab = list.cards.iter().find(|card| card.kind == "tab").unwrap();
+        assert!(tab.lyrics.is_none());
+        assert_eq!(tab.track_key, "");
+    }
+    #[test]
+    fn lyrics_projection_does_not_deadlock() {
+        let mut state = shared().lock().unwrap();
+        assert!(state.broker.update(
+            "deadlock",
+            Source::Spotify,
+            vec![spotify_snapshot_at("a", true, 30_000, now())],
+            false,
+            now()
+        ));
+        assert!(state.accept_lyrics("deadlock", "song".into(), sheet("a")));
+        drop(state);
+        // Both reacquire the shared lock; a `build` that locked again would hang.
+        let list = media_list(now());
+        let card = list
+            .cards
+            .iter()
+            .find(|card| card.generation == "deadlock:song")
+            .unwrap();
+        assert!(card.lyrics.is_some());
+        assert!(lyrics_for("deadlock:song", "a").is_some());
+        shared().lock().unwrap().disconnect("deadlock");
+    }
+    #[test]
+    fn same_list_changes_when_lyrics_arrive() {
+        let state = spotify_state("a", true, 30_000);
+        let list = build(&state, 101);
+        let mut with_sheet = list.clone();
+        with_sheet.cards[0].lyrics = Some(sheet("a"));
+        assert!(!same_list(&list, &with_sheet));
+    }
+    #[test]
+    fn same_list_changes_when_track_key_changes() {
+        let state = spotify_state("a", true, 30_000);
+        let list = build(&state, 101);
+        let mut moved = list.clone();
+        moved.cards[0].track_key = "b".into();
+        assert!(!same_list(&list, &moved));
+    }
+    #[test]
+    fn same_list_ignores_position_within_one_second() {
+        let state = spotify_state("a", true, 30_000);
+        let list = build(&state, 101);
+        let mut same = list.clone();
+        same.cards[0].position_ms += 1000;
+        same.cards[0].position_updated_at = 9000;
+        assert!(same_list(&list, &same));
+        same.cards[0].position_ms += 1;
+        assert!(!same_list(&list, &same));
+    }
+    #[test]
+    fn lyrics_seek_rejects_unknown_generation() {
+        let mut state = spotify_state("a", true, 30_000);
+        assert_eq!(
+            state
+                .prepare_lyrics_seek("missing:song", "a", 1000, 101)
+                .err()
+                .as_deref(),
+            Some("Media changed. Try again.")
+        );
+    }
+    #[test]
+    fn lyrics_seek_rejects_stale_track_key() {
+        let mut state = spotify_state("a", true, 30_000);
+        assert_eq!(
+            state
+                .prepare_lyrics_seek("sp:song", "b", 1000, 101)
+                .err()
+                .as_deref(),
+            Some("Track changed. Load lyrics again.")
+        );
+    }
+    #[test]
+    fn lyrics_seek_rejects_disabled_seek() {
+        let mut state = spotify_state("a", false, 30_000);
+        assert_eq!(
+            state
+                .prepare_lyrics_seek("sp:song", "a", 1000, 101)
+                .err()
+                .as_deref(),
+            Some("Seeking is unavailable.")
+        );
+    }
+    #[test]
+    fn lyrics_seek_rejects_out_of_range_position() {
+        let mut state = spotify_state("a", true, 30_000);
+        for position in [-1, 30_001] {
+            assert_eq!(
+                state
+                    .prepare_lyrics_seek("sp:song", "a", position, 101)
+                    .err()
+                    .as_deref(),
+                Some("Seeking is unavailable."),
+                "position={position}"
+            );
+        }
+    }
+    #[test]
+    fn ordinary_seek_request_has_no_lyrics_key() {
+        let mut state = spotify_state("a", true, 30_000);
+        let (tx, mut rx) = mpsc::channel(16);
+        state.senders.insert("sp".into(), tx);
+        let _reply = state
+            .prepare("sp:song", "seek", None, None, Some(1000), 101)
+            .unwrap();
+        let command = rx.try_recv().unwrap();
+        assert_eq!(command["position_ms"], 1000);
+        assert!(command.get("lyrics_track_key").is_none());
+        // Only a lyric seek carries the key, and it names the live entry.
+        let mut state = spotify_state("a", true, 30_000);
+        let (tx, mut rx) = mpsc::channel(16);
+        state.senders.insert("sp".into(), tx);
+        let _reply = state
+            .prepare_lyrics_seek("sp:song", "a", 2000, 101)
+            .unwrap();
+        let command = rx.try_recv().unwrap();
+        assert_eq!(command["lyrics_track_key"], "a");
+        assert_eq!(command["position_ms"], 2000);
+    }
+    #[test]
     fn a_player_operation_never_reaches_a_tab_generation() {
         let mut state = State::default();
         assert!(state
             .broker
-            .try_update_tabs("yt", Source::Youtube, vec![], vec![tab(4, 1, false)], false, 100)
+            .try_update_tabs(
+                "yt",
+                Source::Youtube,
+                vec![],
+                vec![tab(4, 1, false)],
+                false,
+                100
+            )
             .is_ok());
         assert_eq!(
             state
@@ -2069,14 +3256,31 @@ mod tests {
             client.close(None).await.unwrap();tokio::time::timeout(Duration::from_secs(2),worker).await.unwrap().unwrap();
         });
     }
-    async fn youtube_client(config: &Settings) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+    async fn youtube_client(
+        config: &Settings,
+    ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-        let port=config.port;
-        let mut request=format!("ws://127.0.0.1:{port}/youtube").into_client_request().unwrap();
-        request.headers_mut().insert("Origin",format!("chrome-extension://{}","a".repeat(32)).parse().unwrap());
-        request.headers_mut().insert("Sec-WebSocket-Protocol",format!("bloom.v1, {}",config.youtube).parse().unwrap());
-        let stream=tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,port)).await.unwrap();
-        tokio_tungstenite::client_async(request,stream).await.unwrap().0
+        let port = config.port;
+        let mut request = format!("ws://127.0.0.1:{port}/youtube")
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            "Origin",
+            format!("chrome-extension://{}", "a".repeat(32))
+                .parse()
+                .unwrap(),
+        );
+        request.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            format!("bloom.v1, {}", config.youtube).parse().unwrap(),
+        );
+        let stream = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        tokio_tungstenite::client_async(request, stream)
+            .await
+            .unwrap()
+            .0
     }
 }
 
@@ -2088,12 +3292,24 @@ mod lyrics_tests {
     fn stale_track_and_session_sheets_cannot_replace_current_lyrics() {
         let mut state = State::default();
         let snapshot = Snapshot {
-            session: "session".into(), revision: "1".into(), current_id: "b".into(),
-            title: "B".into(), observed_ms: 100, ..Default::default()
+            session: "session".into(),
+            revision: "1".into(),
+            current_id: "b".into(),
+            title: "B".into(),
+            observed_ms: 100,
+            ..Default::default()
         };
-        assert!(state.broker.update("client", Source::Spotify, vec![snapshot], false, 100));
-        let sheet = |id: &str| Lyrics { track_id: id.into(), synced: true,
-            lines: vec![LyricLine { t: 0, text: id.into() }] };
+        assert!(state
+            .broker
+            .update("client", Source::Spotify, vec![snapshot], false, 100));
+        let sheet = |id: &str| Lyrics {
+            track_id: id.into(),
+            synced: true,
+            lines: vec![LyricLine {
+                t: 0,
+                text: id.into(),
+            }],
+        };
         assert!(state.accept_lyrics("client", "session".into(), sheet("b")));
         assert!(state.accept_lyrics("client", "session".into(), sheet("a")));
         assert!(state.accept_lyrics("client", "previous-session".into(), sheet("b")));
@@ -2104,5 +3320,709 @@ mod lyrics_tests {
         assert!(!state.accept_lyrics("client", "session".into(), oversized));
         state.disconnect("client");
         assert!(state.lyrics.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod fetch_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct TestServer {
+        base: String,
+        requests: Arc<AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl TestServer {
+        fn requests(&self) -> usize {
+            self.requests.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    struct Reply {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: String,
+    }
+
+    fn reply(status: u16, body: String) -> Reply {
+        Reply {
+            status,
+            headers: Vec::new(),
+            body,
+        }
+    }
+
+    async fn serve<F>(handler: F) -> TestServer
+    where
+        F: Fn(usize, &str) -> Reply + Send + Sync + 'static,
+    {
+        serve_delayed(handler, 0).await
+    }
+
+    async fn serve_delayed<F>(handler: F, delay_ms: u64) -> TestServer
+    where
+        F: Fn(usize, &str) -> Reply + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        let handler = Arc::new(handler);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let count = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut buffer = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => {
+                                buffer.extend_from_slice(&chunk[..read]);
+                                if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    let request = String::from_utf8_lossy(&buffer).into_owned();
+                    let reply = handler(count, &request);
+                    let mut response = format!("HTTP/1.1 {} X\r\n", reply.status);
+                    for (name, value) in &reply.headers {
+                        response.push_str(&format!("{name}: {value}\r\n"));
+                    }
+                    response.push_str(&format!(
+                        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        reply.body.len()
+                    ));
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.write_all(reply.body.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        TestServer {
+            base: format!("http://{addr}/api/get"),
+            requests,
+            task,
+        }
+    }
+
+    fn provider(
+        track: &str,
+        artist: &str,
+        duration: f64,
+        instrumental: bool,
+        synced: Option<&str>,
+        plain: Option<&str>,
+    ) -> String {
+        serde_json::json!({
+            "id": 3396226,
+            "type": "lyrics",
+            "trackName": track,
+            "artistName": artist,
+            "albumName": "Album",
+            "duration": duration,
+            "instrumental": instrumental,
+            "syncedLyrics": synced,
+            "plainLyrics": plain,
+        })
+        .to_string()
+    }
+
+    fn card(track_key: &str, title: &str, artist: &str, duration_ms: i64) -> LyricsCard {
+        LyricsCard {
+            title: title.into(),
+            artist: artist.into(),
+            duration_ms,
+            track_key: track_key.into(),
+            source: "Windows".into(),
+            kind: "player".into(),
+            family: None,
+            eligible: true,
+            has_sheet: false,
+        }
+    }
+
+    fn fixed(card: LyricsCard) -> impl Fn() -> Result<LyricsCard, LyricsFetchStatus> {
+        move || Ok(card.clone())
+    }
+
+    #[tokio::test]
+    async fn lyrics_fetch_requires_consent() {
+        let server = serve(|_, _| reply(200, String::new())).await;
+        let result = LyricsFetcher::new(&server.base)
+            .fetch(
+                "gen",
+                "k1",
+                || false,
+                fixed(card("k1", "Song", "Artist", 200_000)),
+            )
+            .await;
+        assert_eq!(result.status, LyricsFetchStatus::Disabled);
+        assert_eq!(server.requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn lyrics_fetch_rechecks_consent_after_response() {
+        let server = serve(|_, _| {
+            reply(
+                200,
+                provider(
+                    "Song",
+                    "Artist",
+                    200.0,
+                    false,
+                    Some("[00:01.00]hello"),
+                    None,
+                ),
+            )
+        })
+        .await;
+        let fetcher = LyricsFetcher::new(&server.base);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let consent_calls = calls.clone();
+        // On at the start, off before the post-response recheck.
+        let consent = move || consent_calls.fetch_add(1, Ordering::SeqCst) == 0;
+        let result = fetcher
+            .fetch(
+                "gen",
+                "k1",
+                consent,
+                fixed(card("k1", "Song", "Artist", 200_000)),
+            )
+            .await;
+        assert_eq!(result.status, LyricsFetchStatus::Stale);
+        assert!(result.lyrics.is_none());
+        assert_eq!(server.requests(), 1);
+        // A stale reply was not cached: the next allowed open asks again.
+        let again = fetcher
+            .fetch(
+                "gen",
+                "k1",
+                || true,
+                fixed(card("k1", "Song", "Artist", 200_000)),
+            )
+            .await;
+        assert_eq!(again.status, LyricsFetchStatus::Found);
+        assert_eq!(server.requests(), 2);
+    }
+
+    #[tokio::test]
+    async fn lyrics_fetch_rejects_ineligible_card() {
+        let server = serve(|_, _| reply(200, String::new())).await;
+        let mut ineligible = card("k1", "Song", "Artist", 200_000);
+        ineligible.eligible = false;
+        let result = LyricsFetcher::new(&server.base)
+            .fetch("gen", "k1", || true, fixed(ineligible))
+            .await;
+        assert_eq!(result.status, LyricsFetchStatus::Unsupported);
+        assert_eq!(server.requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn lyrics_fetch_rejects_tab_and_connector_families() {
+        let server = serve(|_, _| reply(200, String::new())).await;
+        let fetcher = LyricsFetcher::new(&server.base);
+        let mut tab = card("k1", "Song", "Artist", 200_000);
+        tab.kind = "tab".into();
+        let mut spotify = card("k1", "Song", "Artist", 200_000);
+        spotify.source = "Spotify".into();
+        let mut native_spotify = card("k1", "Song", "Artist", 200_000);
+        native_spotify.family = Some(Source::Spotify);
+        let mut native_youtube = card("k1", "Song", "Artist", 200_000);
+        native_youtube.family = Some(Source::Youtube);
+        for rejected in [tab, spotify, native_spotify, native_youtube] {
+            let result = fetcher.fetch("gen", "k1", || true, fixed(rejected)).await;
+            assert_eq!(result.status, LyricsFetchStatus::Unsupported);
+        }
+        assert_eq!(server.requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn lyrics_fetch_rejects_out_of_range_duration() {
+        let server = serve(|_, _| reply(200, String::new())).await;
+        let fetcher = LyricsFetcher::new(&server.base);
+        for duration in [0, 3_601_000] {
+            let result = fetcher
+                .fetch(
+                    "gen",
+                    "k1",
+                    || true,
+                    fixed(card("k1", "Song", "Artist", duration)),
+                )
+                .await;
+            assert_eq!(result.status, LyricsFetchStatus::Unsupported);
+        }
+        assert_eq!(server.requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn lyrics_fetch_rejects_mismatched_track() {
+        let server = serve(|count, _| match count {
+            1 => reply(
+                200,
+                provider(
+                    "Song",
+                    "Artist",
+                    203.0,
+                    false,
+                    Some("[00:01.00]hello"),
+                    None,
+                ),
+            ),
+            _ => reply(
+                200,
+                provider(
+                    "Song",
+                    "Someone Else",
+                    200.0,
+                    false,
+                    Some("[00:01.00]hello"),
+                    None,
+                ),
+            ),
+        })
+        .await;
+        let fetcher = LyricsFetcher::new(&server.base);
+        let duration_mismatch = fetcher
+            .fetch(
+                "gen",
+                "k1",
+                || true,
+                fixed(card("k1", "Song", "Artist", 200_000)),
+            )
+            .await;
+        assert_eq!(duration_mismatch.status, LyricsFetchStatus::Mismatched);
+        assert!(duration_mismatch.lyrics.is_none());
+        let artist_mismatch = fetcher
+            .fetch(
+                "gen",
+                "k1",
+                || true,
+                fixed(card("k1", "Song", "Artist", 200_000)),
+            )
+            .await;
+        assert_eq!(artist_mismatch.status, LyricsFetchStatus::Mismatched);
+        assert_eq!(server.requests(), 2);
+    }
+
+    #[tokio::test]
+    async fn lyrics_fetch_reports_instrumental() {
+        let server = serve(|_, _| {
+            reply(
+                200,
+                provider("Song", "Artist", 200.0, true, Some("[00:01.00]hello"), None),
+            )
+        })
+        .await;
+        let result = LyricsFetcher::new(&server.base)
+            .fetch(
+                "gen",
+                "k1",
+                || true,
+                fixed(card("k1", "Song", "Artist", 200_000)),
+            )
+            .await;
+        assert_eq!(result.status, LyricsFetchStatus::Instrumental);
+        assert!(result.lyrics.is_none());
+    }
+
+    #[tokio::test]
+    async fn lyrics_fetch_falls_back_to_plain_lyrics() {
+        let server = serve(|_, _| {
+            reply(
+                200,
+                provider(
+                    "Song",
+                    "Artist",
+                    200.0,
+                    false,
+                    Some("not an lrc timestamp"),
+                    Some("plain one\n\nplain two"),
+                ),
+            )
+        })
+        .await;
+        let result = LyricsFetcher::new(&server.base)
+            .fetch(
+                "gen",
+                "k1",
+                || true,
+                fixed(card("k1", "Song", "Artist", 200_000)),
+            )
+            .await;
+        assert_eq!(result.status, LyricsFetchStatus::Found);
+        let sheet = result.lyrics.unwrap();
+        assert!(!sheet.synced);
+        assert_eq!(sheet.track_id, "k1");
+        assert_eq!(sheet.lines.len(), 2);
+        assert!(sheet.lines.iter().all(|line| line.t == 0));
+        assert_eq!(sheet.lines[0].text, "plain one");
+        assert_eq!(sheet.lines[1].text, "plain two");
+    }
+
+    #[tokio::test]
+    async fn lyrics_fetch_handles_429_retry_after() {
+        let server = serve(|_, _| Reply {
+            status: 429,
+            headers: vec![("Retry-After".into(), "7".into())],
+            body: String::new(),
+        })
+        .await;
+        let result = LyricsFetcher::new(&server.base)
+            .fetch(
+                "gen",
+                "k1",
+                || true,
+                fixed(card("k1", "Song", "Artist", 200_000)),
+            )
+            .await;
+        assert_eq!(result.status, LyricsFetchStatus::RateLimited);
+        assert_eq!(result.retry_after_ms, Some(7_000));
+        assert_eq!(server.requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn lyrics_fetch_sets_provider_cooldown_on_429_and_503() {
+        for status in [429u16, 503] {
+            let server = serve(move |_, _| Reply {
+                status,
+                headers: Vec::new(),
+                body: String::new(),
+            })
+            .await;
+            let fetcher = LyricsFetcher::new(&server.base);
+            let first = fetcher
+                .fetch(
+                    "gen",
+                    "k1",
+                    || true,
+                    fixed(card("k1", "Song", "Artist", 200_000)),
+                )
+                .await;
+            assert_eq!(first.status, LyricsFetchStatus::RateLimited);
+            assert_eq!(first.retry_after_ms, None);
+            // Another card, same provider: the cooldown is shared.
+            let second = fetcher
+                .fetch(
+                    "gen-other",
+                    "k2",
+                    || true,
+                    fixed(card("k2", "Other", "Artist", 200_000)),
+                )
+                .await;
+            assert_eq!(second.status, LyricsFetchStatus::RateLimited);
+            assert!(second.retry_after_ms.is_some_and(|ms| ms > 0));
+            assert_eq!(server.requests(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn lyrics_fetch_does_not_retry() {
+        let server = serve(|_, _| Reply {
+            status: 500,
+            headers: Vec::new(),
+            body: String::new(),
+        })
+        .await;
+        let fetcher = LyricsFetcher::new(&server.base);
+        let result = fetcher
+            .fetch(
+                "gen",
+                "k1",
+                || true,
+                fixed(card("k1", "Song", "Artist", 200_000)),
+            )
+            .await;
+        assert_eq!(result.status, LyricsFetchStatus::Error);
+        assert_eq!(server.requests(), 1);
+        // Only an explicit second open asks again; the failed call never does.
+        let _ = fetcher
+            .fetch(
+                "gen",
+                "k1",
+                || true,
+                fixed(card("k1", "Song", "Artist", 200_000)),
+            )
+            .await;
+        assert_eq!(server.requests(), 2);
+    }
+
+    #[tokio::test]
+    async fn lyrics_fetch_single_flight_per_key() {
+        let server = serve_delayed(
+            |_, _| {
+                reply(
+                    200,
+                    provider(
+                        "Song",
+                        "Artist",
+                        200.0,
+                        false,
+                        Some("[00:01.00]hello"),
+                        None,
+                    ),
+                )
+            },
+            100,
+        )
+        .await;
+        let fetcher = LyricsFetcher::new(&server.base);
+        let sheet = card("k1", "Song", "Artist", 200_000);
+        let (first, second) = tokio::join!(
+            fetcher.fetch("gen", "k1", || true, fixed(sheet.clone())),
+            fetcher.fetch("gen", "k1", || true, fixed(sheet.clone()))
+        );
+        assert_eq!(first.status, LyricsFetchStatus::Found);
+        assert_eq!(second.status, LyricsFetchStatus::Found);
+        assert_eq!(first.lyrics, second.lyrics);
+        assert_eq!(server.requests(), 1);
+        // The shared result is cached for the next open.
+        let cached = fetcher.fetch("gen", "k1", || true, fixed(sheet)).await;
+        assert_eq!(cached.status, LyricsFetchStatus::Found);
+        assert_eq!(server.requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn lyrics_fetch_does_not_follow_redirects() {
+        let server = serve(|_, _| Reply {
+            status: 302,
+            headers: vec![("Location".into(), "/elsewhere".into())],
+            body: String::new(),
+        })
+        .await;
+        let result = LyricsFetcher::new(&server.base)
+            .fetch(
+                "gen",
+                "k1",
+                || true,
+                fixed(card("k1", "Song", "Artist", 200_000)),
+            )
+            .await;
+        assert_eq!(result.status, LyricsFetchStatus::Error);
+        assert!(result.lyrics.is_none());
+        assert_eq!(server.requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn lyrics_fetch_rejects_oversize_body() {
+        let server = serve(|_, _| reply(200, "x".repeat(LYRICS_BODY_CAP + 1))).await;
+        let fetcher = LyricsFetcher::new(&server.base);
+        let result = fetcher
+            .fetch(
+                "gen",
+                "k1",
+                || true,
+                fixed(card("k1", "Song", "Artist", 200_000)),
+            )
+            .await;
+        assert_eq!(result.status, LyricsFetchStatus::Error);
+        assert!(result.lyrics.is_none());
+        assert_eq!(server.requests(), 1);
+        let _ = fetcher
+            .fetch(
+                "gen",
+                "k1",
+                || true,
+                fixed(card("k1", "Song", "Artist", 200_000)),
+            )
+            .await;
+        assert_eq!(server.requests(), 2);
+    }
+
+    #[tokio::test]
+    async fn lyrics_fetch_discards_stale_key() {
+        let server = serve(|_, _| {
+            reply(
+                200,
+                provider(
+                    "Song",
+                    "Artist",
+                    200.0,
+                    false,
+                    Some("[00:01.00]hello"),
+                    None,
+                ),
+            )
+        })
+        .await;
+        let fetcher = LyricsFetcher::new(&server.base);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let lookup_calls = calls.clone();
+        let lookup = move || {
+            if lookup_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(card("k1", "Song", "Artist", 200_000))
+            } else {
+                Err(LyricsFetchStatus::Stale)
+            }
+        };
+        let result = fetcher.fetch("gen", "k1", || true, lookup).await;
+        assert_eq!(result.status, LyricsFetchStatus::Stale);
+        assert!(result.lyrics.is_none());
+        assert_eq!(server.requests(), 1);
+        // Nothing was cached, so the next open must ask again.
+        let again = fetcher
+            .fetch(
+                "gen",
+                "k1",
+                || true,
+                fixed(card("k1", "Song", "Artist", 200_000)),
+            )
+            .await;
+        assert_eq!(again.status, LyricsFetchStatus::Found);
+        assert_eq!(server.requests(), 2);
+    }
+
+    #[tokio::test]
+    async fn lyrics_fetch_does_not_reuse_old_a_key_after_a_b_a() {
+        let server = serve(|count, _| match count {
+            1 => reply(
+                200,
+                provider(
+                    "Song A",
+                    "Artist A",
+                    200.0,
+                    false,
+                    Some("[00:01.00]A one"),
+                    None,
+                ),
+            ),
+            2 => reply(
+                200,
+                provider(
+                    "Song B",
+                    "Artist B",
+                    200.0,
+                    false,
+                    Some("[00:01.00]B one"),
+                    None,
+                ),
+            ),
+            _ => reply(
+                200,
+                provider(
+                    "Song A",
+                    "Artist A",
+                    200.0,
+                    false,
+                    Some("[00:02.00]A again"),
+                    None,
+                ),
+            ),
+        })
+        .await;
+        let fetcher = LyricsFetcher::new(&server.base);
+        let a1 = fetcher
+            .fetch(
+                "gen",
+                "k1",
+                || true,
+                fixed(card("k1", "Song A", "Artist A", 200_000)),
+            )
+            .await;
+        let b = fetcher
+            .fetch(
+                "gen",
+                "k2",
+                || true,
+                fixed(card("k2", "Song B", "Artist B", 200_000)),
+            )
+            .await;
+        let a2 = fetcher
+            .fetch(
+                "gen",
+                "k3",
+                || true,
+                fixed(card("k3", "Song A", "Artist A", 200_000)),
+            )
+            .await;
+        assert_eq!(a1.status, LyricsFetchStatus::Found);
+        assert_eq!(b.status, LyricsFetchStatus::Found);
+        assert_eq!(a2.status, LyricsFetchStatus::Found);
+        assert_eq!(server.requests(), 3);
+        let b_text = b.lyrics.unwrap().lines[0].text.clone();
+        let a_text = a2.lyrics.unwrap().lines[0].text.clone();
+        assert_eq!(a_text, "A again");
+        assert_ne!(a_text, b_text);
+    }
+
+    #[tokio::test]
+    async fn lyrics_fetch_error_never_contains_metadata() {
+        let title = "Private Song";
+        let artist = "Private Artist";
+        let failure = format!("provider body mentions {title} and {artist}");
+        let server = serve(move |_, _| Reply {
+            status: 500,
+            headers: Vec::new(),
+            body: failure.clone(),
+        })
+        .await;
+        let result = LyricsFetcher::new(&server.base)
+            .fetch(
+                "gen",
+                "k1",
+                || true,
+                fixed(card("k1", title, artist, 200_000)),
+            )
+            .await;
+        assert_eq!(result.status, LyricsFetchStatus::Error);
+        assert!(result.lyrics.is_none());
+        let visible = format!("{result:?}");
+        assert!(!visible.contains(title));
+        assert!(!visible.contains(artist));
+        assert!(!visible.contains("provider body"));
+    }
+
+    #[tokio::test]
+    async fn lyrics_fetch_parses_provider_fixture() {
+        let fixture = r#"{"id":3396226,"type":"lyrics","trackName":"Song","artistName":"Artist","albumName":"Album","duration":200,"instrumental":false,"plainLyrics":"plain one\nplain two","syncedLyrics":"[00:12.34] line one\n[00:15.50] line two\n"}"#;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = seen.clone();
+        let server = serve(move |_, request| {
+            recorder.lock().unwrap().push(request.to_owned());
+            reply(200, fixture.to_owned())
+        })
+        .await;
+        let result = LyricsFetcher::new(&server.base)
+            .fetch(
+                "gen",
+                "k1",
+                || true,
+                fixed(card("k1", "Song", "Artist", 200_000)),
+            )
+            .await;
+        assert_eq!(result.status, LyricsFetchStatus::Found);
+        let sheet = result.lyrics.unwrap();
+        assert!(sheet.synced);
+        assert_eq!(sheet.track_id, "k1");
+        assert_eq!(sheet.lines.len(), 2);
+        assert_eq!(sheet.lines[0].t, 12_340);
+        assert_eq!(sheet.lines[0].text, "line one");
+        assert_eq!(sheet.lines[1].t, 15_500);
+        assert_eq!(sheet.lines[1].text, "line two");
+        let requests = seen.lock().unwrap();
+        let target = &requests[0];
+        assert!(target.contains("track_name=Song"));
+        assert!(target.contains("artist_name=Artist"));
+        assert!(target.contains("duration=200"));
     }
 }
