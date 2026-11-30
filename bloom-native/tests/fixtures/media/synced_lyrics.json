@@ -1,0 +1,14 @@
+{
+  "op": "lyrics",
+  "session": "sess-9f2c",
+  "track_id": "spotify:track:4uLU6hMCjMI75M1A2tKUQC",
+  "synced": true,
+  "lines": [
+    { "t": 0, "text": "We're no strangers to love" },
+    { "t": 8500, "text": "You know the rules and so do I" },
+    { "t": 17500, "text": "A full commitment's what I'm thinking of" },
+    { "t": 26000, "text": "You wouldn't get this from any other guy" },
+    { "t": 34500, "text": "I just wanna tell you how I'm feeling" },
+    { "t": 42000, "text": "Gotta make you understand" }
+  ]
+}
