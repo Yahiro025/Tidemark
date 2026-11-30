@@ -164,6 +164,16 @@ fn stamp_styles(hwnd: HWND, options: AdoptOptions) -> Result<(), AdoptError> {
     Ok(())
 }
 
+/// Re-points the module's primary HWND.
+///
+/// `adopt` stamps the window it styled as primary, which is right for the notch
+/// and wrong for the HUD: `publish_hit`, `place`'s region re-apply, and
+/// `reveal` all resolve through this handle, so a HUD adopted later would take
+/// the notch's hit map and be clipped by it.
+pub fn set_primary(hwnd: HWND) {
+    NOTCH_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+}
+
 /// Re-applies the two ex-style bits after the OS or GPUI rewrites them. It does
 /// not call `SetWindowPos`, so handling `WM_STYLECHANGED` cannot recurse.
 fn restamp_ex_style(hwnd: HWND) {

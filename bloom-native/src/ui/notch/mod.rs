@@ -4,4 +4,4 @@ pub mod panels;
 pub mod rounding;
 pub mod strip;
 
-pub use strip::NotchStrip;
+pub use strip::{ExpandChangedHook, NotchPanelTab, NotchStrip, TabChangedHook};

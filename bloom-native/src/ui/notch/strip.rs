@@ -5,18 +5,26 @@
 //! exactly like the shipping panel (`QuotaPanel.tsx:1600`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    div, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, Context, FontWeight,
-    Render, Rgba, SharedString, Window,
+    div, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, AnyElement, App, Context,
+    FontWeight, MouseButton, MouseDownEvent, Render, Rgba, SharedString, Window,
 };
 
 use crate::model::layout::PILL_HEIGHT;
 use crate::model::motion::{Spring, PANEL};
 use crate::model::notch::{ContentExtent, NotchMode};
+use crate::model::quota::{
+    agent_name, band_for, next_agent, QuotaAgent, QuotaInstant, QuotaPanelState, QuotaSnapshot,
+};
 use crate::model::theme;
 
+use super::panels::{
+    music::MusicPanel, overview::OverviewPanel, overview::ShelfDragOut, pet::PetPanel,
+    quotas::whole_percent, quotas::QuotasPanel, status::StatusPanel,
+};
 use super::rounding::TopRoundingPlan;
 
 const FRAME_MS: u64 = 16;
@@ -33,6 +41,72 @@ const HOVER_PX: f32 = 360.0;
 /// `#ffffff` → `#19191b`) at 4.5:1 for both text colours.
 pub const MIN_FILL_ALPHA: f32 = 0.94;
 
+/// Expanded drawer footprint. `app.rs` reads this through
+/// [`NotchStrip::content_extent`] to re-region the notch window.
+///
+/// Height is 600, not 520: the quota panel's eleven rows plus the hover card
+/// need 555 logical pixels under the pill, and a shorter surface clips the card.
+pub const EXPANDED_W: f32 = 460.0;
+pub const EXPANDED_H: f32 = 600.0;
+
+/// The five mounted panels, in tab order. The key is the stable string a
+/// persisted `bloom-notch-last-panel` would use, not a paint order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NotchPanelTab {
+    #[default]
+    Quotas,
+    Music,
+    Overview,
+    Status,
+    Pet,
+}
+
+impl NotchPanelTab {
+    pub const ALL: [NotchPanelTab; 5] = [
+        NotchPanelTab::Quotas,
+        NotchPanelTab::Music,
+        NotchPanelTab::Overview,
+        NotchPanelTab::Status,
+        NotchPanelTab::Pet,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            NotchPanelTab::Quotas => "Quotas",
+            NotchPanelTab::Music => "Music",
+            NotchPanelTab::Overview => "Overview",
+            NotchPanelTab::Status => "Status",
+            NotchPanelTab::Pet => "Pet",
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            NotchPanelTab::Quotas => "quotas",
+            NotchPanelTab::Music => "music",
+            NotchPanelTab::Overview => "overview",
+            NotchPanelTab::Status => "status",
+            NotchPanelTab::Pet => "pet",
+        }
+    }
+
+    pub fn from_key(text: &str) -> Option<Self> {
+        match text.trim() {
+            "quotas" => Some(NotchPanelTab::Quotas),
+            "music" => Some(NotchPanelTab::Music),
+            "overview" => Some(NotchPanelTab::Overview),
+            "status" => Some(NotchPanelTab::Status),
+            "pet" => Some(NotchPanelTab::Pet),
+            _ => None,
+        }
+    }
+}
+
+/// `(expanded, active tab)` -> the app re-regions the window and starts or stops
+/// its lazy pollers. `ui/` never learns how that happens.
+pub type ExpandChangedHook = Box<dyn Fn(bool, NotchPanelTab, &mut App) + 'static>;
+pub type TabChangedHook = Box<dyn Fn(NotchPanelTab, &mut App) + 'static>;
+
 pub struct NotchStrip {
     hover: Spring,
     hovered: bool,
@@ -43,6 +117,19 @@ pub struct NotchStrip {
     opacity: f32,
     corners_enabled: bool,
     scale: f32,
+    expanded: bool,
+    active_tab: NotchPanelTab,
+    /// The pure selection model the resting pill's mark reads. `QuotasPanel`
+    /// owns its own copy of the same state once mounted.
+    panel_state: QuotaPanelState,
+    utc_offset_secs: i32,
+    quotas: Option<gpui::Entity<QuotasPanel>>,
+    music: Option<gpui::Entity<MusicPanel>>,
+    overview: Option<gpui::Entity<OverviewPanel>>,
+    status: Option<gpui::Entity<StatusPanel>>,
+    pet: Option<gpui::Entity<PetPanel>>,
+    on_expand_changed: Option<ExpandChangedHook>,
+    on_tab_changed: Option<TabChangedHook>,
 }
 
 impl NotchStrip {
@@ -57,7 +144,32 @@ impl NotchStrip {
             opacity: 1.0,
             corners_enabled: true,
             scale: 1.0,
+            expanded: false,
+            active_tab: NotchPanelTab::default(),
+            panel_state: QuotaPanelState::waiting_roster(),
+            utc_offset_secs: 0,
+            quotas: None,
+            music: None,
+            overview: None,
+            status: None,
+            pet: None,
+            on_expand_changed: None,
+            on_tab_changed: None,
         }
+    }
+
+    /// The strip plus all five child panels. `app.rs` builds the notch root this
+    /// way; `new()` stays mount-free for callers outside a GPUI context.
+    pub fn new_mounted(cx: &mut Context<Self>) -> Self {
+        let mut strip = Self::new();
+        let state = strip.panel_state.clone();
+        let now = snapshot_now(&state);
+        strip.quotas = Some(cx.new(|_cx| QuotasPanel::new(state, now)));
+        strip.music = Some(cx.new(|_cx| MusicPanel::new(Arc::new(|_action| {}))));
+        strip.overview = Some(cx.new(|_cx| OverviewPanel::new()));
+        strip.status = Some(cx.new(|_cx| StatusPanel::new()));
+        strip.pet = Some(cx.new(|_cx| PetPanel::new()));
+        strip
     }
 
     pub fn is_hovered(&self) -> bool {
@@ -121,7 +233,218 @@ impl NotchStrip {
         let quota = quota.into();
         if self.quota != quota {
             self.quota = quota;
+            mark_data_complete(self.quota.as_ref());
             cx.notify();
+        }
+    }
+
+    pub fn is_expanded(&self) -> bool {
+        self.expanded
+    }
+
+    /// Opens or closes the drawer. The app hook runs on an actual change, so a
+    /// repeated `true` costs no window re-region.
+    pub fn set_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        if self.expanded == expanded {
+            return;
+        }
+        self.expanded = expanded;
+        if let Some(hook) = self.on_expand_changed.as_ref() {
+            hook(expanded, self.active_tab, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn active_tab(&self) -> NotchPanelTab {
+        self.active_tab
+    }
+
+    /// Selects a tab without telling the app. `app.rs` uses this to restore
+    /// `bloom-notch-last-panel` without re-triggering its own tab hook.
+    pub fn set_active_tab(&mut self, tab: NotchPanelTab, cx: &mut Context<Self>) {
+        if self.active_tab != tab {
+            self.active_tab = tab;
+            cx.notify();
+        }
+    }
+
+    /// The next agent in snapshot order, wrapping. Failed, stale and waiting
+    /// agents are normal stops, and the drawer state never changes.
+    pub fn cycle_agent(&mut self, cx: &mut Context<Self>) {
+        let next = match self.panel_state.selected_id.as_deref() {
+            Some(current) => next_agent(&self.panel_state.agents, current).map(str::to_string),
+            None => self
+                .panel_state
+                .agents
+                .first()
+                .map(|agent| agent.id.clone()),
+        };
+        let Some(next) = next else {
+            return;
+        };
+        self.panel_state.selected_id = Some(next);
+        self.push_selection(cx);
+        self.sync_pill_summary();
+        mark_data_complete(self.quota.as_ref());
+        cx.notify();
+    }
+
+    pub fn selected_agent_id(&self) -> Option<&str> {
+        self.panel_state.selected_id.as_deref()
+    }
+
+    /// Roster size the last snapshot or fixture filled. `live_quota_agents` in
+    /// the P7.5 proof reads this, so the number comes from the mounted strip
+    /// rather than from a copy of the channel.
+    pub fn agent_count(&self) -> usize {
+        self.panel_state.agents.len()
+    }
+
+    pub fn agent_ids(&self) -> Vec<&str> {
+        self.panel_state
+            .agents
+            .iter()
+            .map(|agent| agent.id.as_str())
+            .collect()
+    }
+
+    /// Agents whose reader answered: anything but the pre-read `waiting` mark.
+    /// A live helper has at least one of these; a cached fixture may too, so the
+    /// proof prints both numbers rather than trusting this one alone.
+    pub fn ready_agent_count(&self) -> usize {
+        self.panel_state
+            .agents
+            .iter()
+            .filter(|agent| agent.state != crate::model::quota::QuotaState::Waiting)
+            .count()
+    }
+
+    pub fn utc_offset_secs(&self) -> i32 {
+        self.utc_offset_secs
+    }
+
+    /// A helper snapshot lands in the mounted panel and in the pill's mark at
+    /// the same time, so the two surfaces can never disagree.
+    pub fn set_quota_snapshot(
+        &mut self,
+        snapshot: QuotaSnapshot,
+        utc_offset_secs: i32,
+        cx: &mut Context<Self>,
+    ) {
+        self.panel_state.replace(&snapshot);
+        self.utc_offset_secs = utc_offset_secs;
+        let now = snapshot_now(&self.panel_state);
+        if let Some(quotas) = self.quotas.clone() {
+            let state = self.panel_state.clone();
+            quotas.update(cx, |panel, cx| {
+                panel.set_state(state, cx);
+                panel.set_now(now, cx);
+            });
+        }
+        self.sync_pill_summary();
+        mark_data_complete(self.quota.as_ref());
+        cx.notify();
+    }
+
+    pub fn quotas_panel(&self) -> Option<gpui::Entity<QuotasPanel>> {
+        self.quotas.clone()
+    }
+
+    pub fn music_panel(&self) -> Option<gpui::Entity<MusicPanel>> {
+        self.music.clone()
+    }
+
+    pub fn overview_panel(&self) -> Option<gpui::Entity<OverviewPanel>> {
+        self.overview.clone()
+    }
+
+    pub fn status_panel(&self) -> Option<gpui::Entity<StatusPanel>> {
+        self.status.clone()
+    }
+
+    pub fn pet_panel(&self) -> Option<gpui::Entity<PetPanel>> {
+        self.pet.clone()
+    }
+
+    /// Typed hooks. `on_shelf_drag` is forwarded to the mounted overview panel;
+    /// without one there is nowhere to drop it, so it is ignored rather than
+    /// stored and applied to a panel that will never exist.
+    pub fn set_callbacks(
+        &mut self,
+        on_expand: Option<ExpandChangedHook>,
+        on_tab: Option<TabChangedHook>,
+        on_shelf_drag: Option<ShelfDragOut>,
+        cx: &mut Context<Self>,
+    ) {
+        self.on_expand_changed = on_expand;
+        self.on_tab_changed = on_tab;
+        if let (Some(hook), Some(overview)) = (on_shelf_drag, self.overview.clone()) {
+            overview.update(cx, |panel, _cx| panel.set_shelf_drag_out(hook));
+        }
+    }
+
+    /// The footprint the notch window has to cover: the resting pill, or the
+    /// pill plus the open drawer.
+    pub fn content_extent(&self) -> ContentExtent {
+        if self.expanded {
+            ContentExtent {
+                w: EXPANDED_W,
+                h: EXPANDED_H,
+            }
+        } else {
+            ContentExtent {
+                w: RESTING_PX,
+                h: self.mode.pill_height(ContentExtent {
+                    w: RESTING_PX,
+                    h: PILL_HEIGHT,
+                }),
+            }
+        }
+    }
+
+    fn select_tab(&mut self, tab: NotchPanelTab, cx: &mut Context<Self>) {
+        if self.active_tab != tab {
+            self.active_tab = tab;
+            if let Some(hook) = self.on_tab_changed.as_ref() {
+                hook(tab, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Mirrors the selected agent into the mounted quota panel.
+    fn push_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(quotas) = self.quotas.clone() {
+            let state = self.panel_state.clone();
+            quotas.update(cx, |panel, cx| panel.set_state(state, cx));
+        }
+    }
+
+    /// The pill's label and percent follow the selected agent, so a mark cycle
+    /// is visible without opening the drawer.
+    fn sync_pill_summary(&mut self) {
+        let Some(agent) = self.panel_state.selected() else {
+            return;
+        };
+        self.label = SharedString::from(agent_name(&agent.id).to_string());
+        self.quota = SharedString::from(summary_text(agent));
+    }
+
+    fn mark_badge(&self) -> &'static str {
+        match self.panel_state.selected() {
+            Some(agent) => agent_badge(&agent.id),
+            None => "BL",
+        }
+    }
+
+    fn mark_color(&self) -> u32 {
+        match self
+            .panel_state
+            .selected()
+            .and_then(QuotaAgent::used_percent)
+        {
+            Some(percent) => band_for(percent).color(),
+            None => theme::TEXT_MUTED,
         }
     }
 
@@ -180,19 +503,10 @@ fn fill_color(opacity: f32) -> Rgba {
     rgba((theme::PILL_BG << 8) | alpha)
 }
 
-impl Render for NotchStrip {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        static FIRST_RENDER: AtomicBool = AtomicBool::new(false);
-        if !FIRST_RENDER.swap(true, Ordering::SeqCst) {
-            crate::mark("first_render_ms");
-        }
-        // Frame one and a failed helper both paint `--`; the mark means a real
-        // reading reached the notch, not that the window opened.
-        static DATA_COMPLETE: AtomicBool = AtomicBool::new(false);
-        if self.quota.as_ref() != "--" && !DATA_COMPLETE.swap(true, Ordering::SeqCst) {
-            crate::mark("data_complete_ms");
-        }
-
+impl NotchStrip {
+    /// The resting pill. The agent mark is its own hit target: a click cycles
+    /// the agent and stops there, so the pill's toggle never sees it.
+    fn pill(&self, cx: &mut Context<Self>) -> AnyElement {
         let value = ((self.hover.value - RESTING_PX) / (HOVER_PX - RESTING_PX)).clamp(0.0, 1.2);
         let pill_w = RESTING_PX + 20.0 * value;
         let base_h = self.mode.pill_height(ContentExtent {
@@ -201,8 +515,10 @@ impl Render for NotchStrip {
         });
         let pill_h = base_h + 4.0 * value;
         let radii = TopRoundingPlan::solve(self.mode, self.scale, self.corners_enabled);
+        let badge = self.mark_badge();
+        let dot_color = self.mark_color();
 
-        let pill = radii
+        radii
             .apply(
                 div()
                     .w(px(pill_w))
@@ -218,10 +534,34 @@ impl Render for NotchStrip {
                     .gap(px(theme::SPACE_2))
                     .child(
                         div()
-                            .w(px(8.0))
-                            .h(px(8.0))
-                            .rounded(px(4.0))
-                            .bg(rgb(theme::STATUS_ACTIVE)),
+                            .id("notch-agent-mark")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .child(
+                                div()
+                                    .w(px(8.0))
+                                    .h(px(8.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(dot_color)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme::TYPE_LABEL))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child(badge),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|strip, _: &MouseDownEvent, _window, cx| {
+                                    // The mark never opens the drawer.
+                                    cx.stop_propagation();
+                                    strip.cycle_agent(cx);
+                                }),
+                            ),
                     )
                     .child(
                         div()
@@ -240,16 +580,164 @@ impl Render for NotchStrip {
                     ),
             )
             .id("bloom-notch")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|strip, _: &MouseDownEvent, _window, cx| {
+                    // An unmounted strip has nothing to show, so it must not
+                    // report an open drawer the app would try to size.
+                    if strip.quotas.is_none() {
+                        return;
+                    }
+                    let expanded = !strip.is_expanded();
+                    strip.set_expanded(expanded, cx);
+                }),
+            )
             .on_hover(
                 cx.listener(|strip, hovered: &bool, _window, cx| strip.set_hovered(*hovered, cx)),
+            )
+            .into_any_element()
+    }
+
+    /// The open drawer: the same matte material as the pill, square at the top
+    /// so it reads as one surface growing downward.
+    fn drawer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut tabs = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(theme::SPACE_1));
+        for tab in NotchPanelTab::ALL {
+            let active = tab == self.active_tab;
+            tabs = tabs.child(
+                div()
+                    .id(SharedString::from(format!("notch-tab-{}", tab.as_key())))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(theme::RADIUS_BADGE))
+                    .border_1()
+                    .border_color(rgb(if active {
+                        theme::ACCENT
+                    } else {
+                        MATERIAL_BORDER
+                    }))
+                    .bg(rgb(if active { 0x123326 } else { 0x141418 }))
+                    .text_size(px(theme::TYPE_LABEL))
+                    .text_color(rgb(if active {
+                        theme::ACCENT
+                    } else {
+                        MATERIAL_MUTED
+                    }))
+                    .cursor_pointer()
+                    .child(tab.label())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |strip, _: &MouseDownEvent, _window, cx| {
+                            strip.select_tab(tab, cx);
+                        }),
+                    ),
             );
+        }
 
         div()
+            .w(px(EXPANDED_W))
+            .flex()
+            .flex_col()
+            .gap(px(theme::SPACE_2))
+            .p(px(theme::SPACE_2))
+            .rounded_b(px(theme::RADIUS_CARD))
+            .bg(rgba(MATERIAL_FILL))
+            .border_1()
+            .border_color(rgb(MATERIAL_BORDER))
+            .text_color(rgb(MATERIAL_TEXT))
+            .child(tabs)
+            .child(self.tab_body())
+            .into_any_element()
+    }
+
+    fn tab_body(&self) -> AnyElement {
+        match self.active_tab {
+            NotchPanelTab::Quotas => panel_element(self.quotas.as_ref()),
+            NotchPanelTab::Music => panel_element(self.music.as_ref()),
+            NotchPanelTab::Overview => panel_element(self.overview.as_ref()),
+            NotchPanelTab::Status => panel_element(self.status.as_ref()),
+            NotchPanelTab::Pet => panel_element(self.pet.as_ref()),
+        }
+    }
+}
+
+impl Render for NotchStrip {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        static FIRST_RENDER: AtomicBool = AtomicBool::new(false);
+        if !FIRST_RENDER.swap(true, Ordering::SeqCst) {
+            crate::mark("first_render_ms");
+        }
+        // Frame one and a failed helper both paint `--`; the mark means a real
+        // reading reached the notch, not that the window opened.
+        mark_data_complete(self.quota.as_ref());
+
+        let mut root = div()
             .size_full()
             .flex()
             .flex_col()
             .items_center()
-            .child(pill)
+            .child(self.pill(cx));
+        if self.expanded {
+            root = root.child(self.drawer(cx));
+        }
+        root
+    }
+}
+
+/// Renders a mounted panel, or an empty box before `app.rs` mounts one.
+fn panel_element<T: Render + 'static>(panel: Option<&gpui::Entity<T>>) -> AnyElement {
+    match panel {
+        Some(panel) => panel.clone().into_any_element(),
+        None => div().into_any_element(),
+    }
+}
+
+/// One mount-free detail: the pill's right-hand text for the selected agent.
+fn summary_text(agent: &QuotaAgent) -> String {
+    match agent.used_percent() {
+        Some(percent) => format!("{}%", whole_percent(percent)),
+        None => agent.state.label().to_string(),
+    }
+}
+
+/// The two-letter mark the pill paints. `BL` is the no-snapshot placeholder.
+fn agent_badge(id: &str) -> &'static str {
+    match id {
+        "claude" => "CL",
+        "kiro" => "KI",
+        "codex" => "CX",
+        "opendesign" => "OD",
+        "copilot" => "CP",
+        "devin" => "DV",
+        "antigravity" => "AG",
+        "grokbot" => "GB",
+        "commandcode" => "CC",
+        "qoder" => "QD",
+        "opencode" => "OC",
+        _ => "BL",
+    }
+}
+
+/// The newest observation plus two minutes, matching `app::quota_now`, so a
+/// snapshot that arrives without a clock still paints live countdowns.
+fn snapshot_now(state: &QuotaPanelState) -> QuotaInstant {
+    state
+        .agents
+        .iter()
+        .filter_map(QuotaAgent::observed_instant)
+        .max()
+        .map(|at| QuotaInstant::from_unix(at.unix + 120))
+        .unwrap_or(QuotaInstant::from_unix(0))
+}
+
+fn mark_data_complete(quota: &str) {
+    static DATA_COMPLETE: AtomicBool = AtomicBool::new(false);
+    if quota != "--" && !DATA_COMPLETE.swap(true, Ordering::SeqCst) {
+        crate::mark("data_complete_ms");
     }
 }
 
@@ -442,5 +930,114 @@ mod tests {
         );
         assert_eq!(MATERIAL_PANELS[3].1, MaterialBg::Solid(0xffffff));
         assert_eq!(MATERIAL_PANELS[4].1, MaterialBg::Solid(0x000000));
+    }
+
+    #[test]
+    fn unmounted_strip_stays_panel_free() {
+        let strip = NotchStrip::new();
+        assert!(!strip.is_expanded());
+        assert_eq!(strip.active_tab(), NotchPanelTab::Quotas);
+        assert!(strip.quotas_panel().is_none());
+        assert!(strip.music_panel().is_none());
+        assert!(strip.overview_panel().is_none());
+        assert!(strip.status_panel().is_none());
+        assert!(strip.pet_panel().is_none());
+        assert_eq!(strip.selected_agent_id(), None);
+        assert_eq!(strip.content_extent().w, RESTING_PX);
+    }
+
+    #[gpui::test]
+    async fn mark_click_cycles_all_agents_including_failed_without_expanding(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::model::quota::{QuotaAgent, QuotaSnapshot, QuotaState};
+
+        let readings = ["claude", "devin", "qoder"]
+            .into_iter()
+            .zip([QuotaState::Ok, QuotaState::Failed, QuotaState::Waiting])
+            .map(|(id, state)| {
+                let mut agent = QuotaAgent::waiting(id);
+                agent.state = state;
+                if state == QuotaState::Ok {
+                    agent.used = Some(42.0);
+                }
+                agent
+            })
+            .collect();
+        let snapshot = QuotaSnapshot { readings };
+
+        let strip = cx.update(|cx| cx.new(NotchStrip::new_mounted));
+        cx.update(|cx| {
+            strip.update(cx, |strip, cx| {
+                strip.set_quota_snapshot(snapshot, 0, cx);
+                assert_eq!(strip.selected_agent_id(), Some("claude"));
+                assert_eq!(strip.label(), "Claude");
+
+                let mut visited = vec![strip.selected_agent_id().unwrap().to_string()];
+                for _ in 0..4 {
+                    strip.cycle_agent(cx);
+                    visited.push(strip.selected_agent_id().unwrap().to_string());
+                    assert!(
+                        !strip.is_expanded(),
+                        "a mark click must never open the drawer"
+                    );
+                }
+
+                assert_eq!(
+                    visited,
+                    ["claude", "devin", "qoder", "claude", "devin"],
+                    "every agent, degraded ones included, is one step in order"
+                );
+                assert_eq!(strip.label(), "Devin");
+            });
+        });
+    }
+
+    #[gpui::test]
+    async fn pill_toggle_expands_and_switches_all_five_panels(cx: &mut gpui::TestAppContext) {
+        // A real drawn frame proves the mounted panels paint, not just exist.
+        let (strip, cx) = cx.add_window_view(|_window, cx| NotchStrip::new_mounted(cx));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+
+            strip.update(cx, |strip, cx| {
+                assert!(strip.quotas_panel().is_some());
+                assert!(strip.music_panel().is_some());
+                assert!(strip.overview_panel().is_some());
+                assert!(strip.status_panel().is_some());
+                assert!(strip.pet_panel().is_some());
+
+                let collapsed = strip.content_extent();
+                assert!(!strip.is_expanded());
+
+                strip.set_expanded(true, cx);
+                assert!(strip.is_expanded());
+                let expanded = strip.content_extent();
+                assert!(
+                    expanded.w > collapsed.w,
+                    "the drawer is wider than the pill"
+                );
+                assert!(
+                    expanded.h > collapsed.h,
+                    "the drawer is taller than the pill"
+                );
+
+                for tab in NotchPanelTab::ALL {
+                    strip.set_active_tab(tab, cx);
+                    assert_eq!(strip.active_tab(), tab);
+                    assert_eq!(NotchPanelTab::from_key(tab.as_key()), Some(tab));
+                }
+            });
+            let _ = window.draw(cx);
+
+            strip.update(cx, |strip, cx| {
+                strip.set_expanded(false, cx);
+                assert!(!strip.is_expanded());
+                let back = strip.content_extent();
+                assert_eq!(back.w, RESTING_PX);
+                assert_eq!(back.h, 40.0);
+            });
+            let _ = window.draw(cx);
+        });
     }
 }

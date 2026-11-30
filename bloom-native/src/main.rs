@@ -19,6 +19,10 @@
 //! exits.
 //! `--quota-fixture PATH` loads a quota snapshot for deterministic captures and
 //! the data-complete startup mark.
+//! `--quota-helper PATH` names the `agentquota.exe` the live `QuotaService`
+//! starts; without it the sibling and installed copies are tried in that order.
+//! `--no-quota-helper` skips the live helper entirely.
+//! `--bench-live-quota` waits for the helper's first real snapshot and prints it.
 
 use std::path::PathBuf;
 
@@ -40,6 +44,9 @@ struct Cli {
     bench_hud: bool,
     bench_tabs: bool,
     quota_fixture: Option<PathBuf>,
+    quota_helper: Option<PathBuf>,
+    no_quota_helper: bool,
+    bench_live_quota: bool,
     settings_roundtrip: Option<PathBuf>,
 }
 
@@ -101,6 +108,15 @@ fn parse_args() -> Cli {
                     std::process::exit(2);
                 }
             },
+            "--quota-helper" => match args.next() {
+                Some(path) => cli.quota_helper = Some(PathBuf::from(path)),
+                None => {
+                    eprintln!("usage: bloom-native --quota-helper <EXE>");
+                    std::process::exit(2);
+                }
+            },
+            "--no-quota-helper" => cli.no_quota_helper = true,
+            "--bench-live-quota" => cli.bench_live_quota = true,
             "--open-settings" => cli.open_settings = true,
             other => eprintln!("ignoring unknown flag: {other}"),
         }
@@ -120,7 +136,12 @@ fn main() {
             }
         }
     }
-    if cli.bench || cli.bench_settings || cli.bench_hud || cli.bench_tabs || cli.shot_all.is_some()
+    if cli.bench
+        || cli.bench_settings
+        || cli.bench_hud
+        || cli.bench_tabs
+        || cli.bench_live_quota
+        || cli.shot_all.is_some()
     {
         bloom_native::enable_bench_marks();
         bloom_native::mark("main_start_ms");
@@ -160,15 +181,26 @@ fn main() {
         bench_hud: cli.bench_hud,
         bench_tabs: cli.bench_tabs,
         quota_fixture: cli.quota_fixture,
+        quota_helper: cli.quota_helper,
+        no_quota_helper: cli.no_quota_helper,
+        bench_live_quota: cli.bench_live_quota,
     };
 
+    // The Go helper starts here: `Application::new` is the slow half of startup,
+    // and the first `snapshot` should already be in flight while the notch
+    // window is created (plan §4.5).
+    let boot = app::boot(&options);
+
     gpui::Application::new().run(move |cx: &mut gpui::App| {
-        if let Err(err) = app::run(cx, options) {
+        if let Err(err) = app::run(cx, options, boot) {
             eprintln!("bloom-native failed: {err}");
             cx.quit();
         }
     });
 
+    // Stops the helper, the watcher, the drop target, and the hook. Without
+    // this a spawned `agentquota.exe --quota-service` would outlive the app.
+    app::shutdown();
     tray::shutdown();
 
     if app::shot_failed() {

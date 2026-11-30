@@ -607,7 +607,10 @@ fn shot_fallback_uses_desktop_crop_when_printwindow_is_black() {
         "an empty buffer is a failed capture"
     );
     assert!(is_all_black_bgra(&[0u8; 16]));
-    assert!(!is_all_black_bgra(&[0, 0, 0, 1]));
+    // An alpha-only frame paints black; saving it would pass off a failed
+    // layered capture as a real screenshot.
+    assert!(is_all_black_bgra(&[0, 0, 0, 1]));
+    assert!(!is_all_black_bgra(&[0, 0, 1, 0]));
 
     let black = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
     // BGRA: blue 10, green 20, red 30. Saved RGBA must be (30, 20, 10, 255).

@@ -14,17 +14,23 @@
 //! - `sysinfo.rs` owns memory, network, registry, and display readings.
 //! - `accessibility.rs` owns the AccessKit UIA tree for the Settings HWND.
 //! - `wake.rs` owns the cross-thread wake that parks the idle action loop.
+//! - `clock.rs` owns the local UTC offset the quota reset clock reads.
+//! - `hud_trigger.rs` owns the volume and brightness keys that open the HUD.
+//! - `smtc.rs` owns the system media session the Music panel paints.
 
 pub mod accessibility;
 pub mod audio;
 pub mod brightness;
+pub mod clock;
 pub mod hooks;
+pub mod hud_trigger;
 pub mod legacy_recovery;
 pub mod ole;
 pub mod power;
 pub mod settings_file;
 pub mod shot;
 pub mod single_instance;
+pub mod smtc;
 pub mod sysinfo;
 pub mod tray;
 pub mod wake;

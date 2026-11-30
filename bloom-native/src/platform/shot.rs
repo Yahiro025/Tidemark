@@ -54,13 +54,41 @@ pub fn capture_target(target: Target, path: &Path) -> anyhow::Result<PathBuf> {
     capture_hwnd(HWND(target.0 as *mut _), path)
 }
 
-/// Capture one window to one file. Serves the notch, the Settings window, and
-/// the material preview.
+/// Capture one window to one file. Serves the Settings window, the material
+/// preview, and the drawer's own surface.
 pub fn capture_hwnd(hwnd: HWND, path: &Path) -> anyhow::Result<PathBuf> {
+    let image = capture_image(hwnd)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    image.save(path)?;
+    Ok(path.to_path_buf())
+}
 
+/// Capture a window-local rectangle. The notch window is sized for the open
+/// drawer at all times, so the resting pill is a crop of its top band rather
+/// than a differently sized window.
+pub fn capture_area(hwnd: HWND, area: Rect, path: &Path) -> anyhow::Result<PathBuf> {
+    let image = capture_image(hwnd)?;
+    let (width, height) = image.dimensions();
+    let x = area.x.max(0.0).round() as u32;
+    let y = area.y.max(0.0).round() as u32;
+    let w = (area.w.round() as u32).min(width.saturating_sub(x));
+    let h = (area.h.round() as u32).min(height.saturating_sub(y));
+    anyhow::ensure!(
+        w > 0 && h > 0,
+        "capture: area has no pixels inside the window"
+    );
+    let cropped = image::imageops::crop_imm(&image, x, y, w, h).to_image();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    cropped.save(path)?;
+    Ok(path.to_path_buf())
+}
+
+/// One window's pixels, before any crop. Shared by every capture entry point.
+pub fn capture_image(hwnd: HWND) -> anyhow::Result<RgbaImage> {
     let bounds = window_bounds(hwnd);
     let width = bounds.w.round() as i32;
     let height = bounds.h.round() as i32;
@@ -68,23 +96,28 @@ pub fn capture_hwnd(hwnd: HWND, path: &Path) -> anyhow::Result<PathBuf> {
 
     // P7: the choice between the two captures is a pure function so the
     // fallback path is covered by `tests/p7_hardening.rs` without a window.
-    let image = select_capture_frame(
+    select_capture_frame(
         capture_print_window(hwnd, width, height),
         || capture_desktop_crop(bounds, width, height),
         width,
         height,
     )
-    .ok_or_else(|| anyhow::anyhow!("PrintWindow and desktop crop both failed"))?;
-    image.save(path)?;
-    Ok(path.to_path_buf())
+    .ok_or_else(|| anyhow::anyhow!("PrintWindow and desktop crop both failed"))
 }
 
-/// True when a raw BGRA buffer carries no pixels at all or every byte is zero.
-/// A layered DirectComposition swapchain can hand back exactly this to
-/// `PrintWindow`, which is why it is treated as a failed capture rather than an
-/// opaque black image.
+/// True when a raw BGRA buffer carries no visible pixel: empty, every byte zero,
+/// or RGB all zero with only the alpha channel set.
+///
+/// The alpha-only shape is what `PrintWindow` returns for a layered GPUI window
+/// (the HUD): the saved file would be pure black even though the buffer is not
+/// byte-zero, so it counts as a failed capture and the desktop crop is taken.
 pub fn is_all_black_bgra(bits: &[u8]) -> bool {
-    bits.is_empty() || bits.iter().all(|byte| *byte == 0)
+    bits.is_empty()
+        || bits
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| pixel[0] == 0 && pixel[1] == 0 && pixel[2] == 0)
 }
 
 /// Picks the frame to save: a non-black `PrintWindow` result wins, otherwise
@@ -109,11 +142,25 @@ pub fn select_capture_frame(
     Some(bgra_to_rgba(&cropped, width, height))
 }
 
+/// `--shot DIR` capture: the notch's resting pill, cropped from the window's
+/// top band because the window itself is always drawer-sized.
 pub fn capture(dir: &Path) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let raw = TARGET.load(Ordering::SeqCst);
     anyhow::ensure!(raw != 0, "--shot: no notch HWND registered");
-    capture_hwnd(HWND(raw as *mut _), &dir.join("pill.png"))
+    let hwnd = HWND(raw as *mut _);
+    capture_area(hwnd, resting_pill_area(hwnd), &dir.join("pill.png"))
+}
+
+/// The resting pill's window-local rectangle in physical pixels: a
+/// `NOTCH_FRAME_W`-wide band centred on the pill, matching the frame the pill
+/// used before the drawer existed.
+pub fn resting_pill_area(hwnd: HWND) -> Rect {
+    let scale = crate::platform::window::window_scale(hwnd);
+    let width = crate::model::theme::NOTCH_FRAME_W * scale;
+    let height = crate::model::theme::NOTCH_FRAME_H * scale;
+    let bounds = window_bounds(hwnd);
+    Rect::new(((bounds.w - width) * 0.5).max(0.0), 0.0, width, height)
 }
 
 fn window_bounds(hwnd: HWND) -> Rect {

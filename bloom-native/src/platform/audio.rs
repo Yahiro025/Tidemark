@@ -403,6 +403,18 @@ unsafe fn activate_audio_client(
 ) -> Option<windows::Win32::Media::Audio::IAudioClient> {
     use windows::core::Interface;
     use windows::Win32::Media::Audio::IAudioClient;
+
+    let raw = activate_raw(device, &IAudioClient::IID)?;
+    Some(Interface::from_raw(raw))
+}
+
+/// Slot-3 `Activate` for any interface on the endpoint. Shared by the loopback
+/// client and the volume control, which both need the same bypass.
+unsafe fn activate_raw(
+    device: &windows::Win32::Media::Audio::IMMDevice,
+    iid: &windows::core::GUID,
+) -> Option<*mut core::ffi::c_void> {
+    use windows::core::Interface;
     use windows::Win32::System::Com::CLSCTX_ALL;
 
     type ActivateFn = unsafe extern "system" fn(
@@ -424,17 +436,70 @@ unsafe fn activate_audio_client(
     }
     let activate: ActivateFn = *vtable.add(3);
     let mut out: *mut core::ffi::c_void = std::ptr::null_mut();
-    let result = activate(
-        raw,
-        &IAudioClient::IID,
-        CLSCTX_ALL,
-        std::ptr::null(),
-        &mut out,
-    );
+    let result = activate(raw, iid, CLSCTX_ALL, std::ptr::null(), &mut out);
     if result.is_err() || out.is_null() {
         return None;
     }
-    Some(Interface::from_raw(out))
+    Some(out)
+}
+
+/// A COM apartment owned by one reading, so a call from the UI thread never
+/// leaves the thread initialised as a side effect.
+pub(crate) struct ComScope {
+    owned: bool,
+}
+
+impl ComScope {
+    pub(crate) fn enter() -> Self {
+        // A thread that GPUI or OLE already initialised reports S_FALSE, which
+        // still needs the matching `CoUninitialize`.
+        let owned = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_MULTITHREADED,
+            )
+        }
+        .is_ok();
+        Self { owned }
+    }
+}
+
+impl Drop for ComScope {
+    fn drop(&mut self) {
+        if self.owned {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+/// Master volume of the default render endpoint as `(percent, muted)`.
+///
+/// The HUD trigger supplies the key press; this supplies the value, so the
+/// overlay never shows the percent it had before another app changed it. `None`
+/// on a machine with no render endpoint.
+pub fn read_master_volume() -> Option<(u8, bool)> {
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::{
+        eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+
+    let _com = ComScope::enter();
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        let raw = activate_raw(&device, &IAudioEndpointVolume::IID)?;
+        use windows::core::Interface;
+        let volume: IAudioEndpointVolume = Interface::from_raw(raw);
+        let level = volume.GetMasterVolumeLevelScalar().ok()?;
+        let muted = volume
+            .GetMute()
+            .map(|muted| muted.as_bool())
+            .unwrap_or(false);
+        let percent = (level.clamp(0.0, 1.0) * 100.0).round() as u8;
+        Some((percent, muted))
+    }
 }
 
 /// Only the two formats worth converting are accepted; anything else is

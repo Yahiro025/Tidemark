@@ -416,7 +416,14 @@ impl Settings {
             "bloom-music-compact-notch": bool_str(self.music_compact_notch),
             "bloom-notch-remember-panel": bool_str(self.notch_remember_panel),
             "bloom-notch-default-panel": self.notch_default_panel.as_str(),
-            "bloom-notch-last-panel": self.notch_last_panel.map(PanelKind::as_str),
+            // 3.11 reads every known key as a string, and the 41-key write
+            // invariant keeps the key present. An unset panel is `""`, which
+            // `PanelKind::parse` reads back as `None`; a JSON `null` would make
+            // the 3.11 reader and the key-count check disagree.
+            "bloom-notch-last-panel": self
+                .notch_last_panel
+                .map(PanelKind::as_str)
+                .unwrap_or(""),
             "bloom-notch-click-to-open": bool_str(self.notch_click_to_open),
 
             "bloom-shelf-persist": bool_str(self.shelf_persist),
@@ -599,6 +606,40 @@ mod tests {
             parsed.to_json_value().as_object().map(Map::len),
             Some(41),
             "a default settings write carries all 41 known keys"
+        );
+    }
+
+    #[test]
+    fn notch_last_panel_serializes_without_null() {
+        let value = Settings::default().to_json_value();
+        let last = value
+            .get("bloom-notch-last-panel")
+            .expect("the known key stays present in a write");
+        assert!(!last.is_null(), "an unset panel must not serialize as null");
+        assert_eq!(last, &json!(""));
+
+        // Every spelling the fixture files use reads back as `None`.
+        for raw in [
+            r#"{"bloom-notch-last-panel":null}"#,
+            r#"{"bloom-notch-last-panel":""}"#,
+            "{}",
+        ] {
+            let parsed = Settings::from_json_str(raw).expect("last panel parses");
+            assert_eq!(parsed.notch_last_panel, None, "{raw}");
+            assert_eq!(
+                parsed.to_json_value()["bloom-notch-last-panel"],
+                json!(""),
+                "{raw}"
+            );
+        }
+
+        // A real panel still round-trips as its 3.11 string.
+        let quotas = Settings::from_json_str(r#"{"bloom-notch-last-panel":"quotas"}"#)
+            .expect("set panel parses");
+        assert_eq!(quotas.notch_last_panel, Some(PanelKind::Quotas));
+        assert_eq!(
+            quotas.to_json_value()["bloom-notch-last-panel"],
+            json!("quotas")
         );
     }
 

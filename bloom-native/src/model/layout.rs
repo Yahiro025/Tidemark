@@ -195,6 +195,58 @@ impl NotchLayout {
             regions,
         }
     }
+
+    /// The open drawer: the resting pill with `content` hanging directly below
+    /// it, centred in the work area and clipped to it.
+    ///
+    /// The frame is exactly `content`, with no frame padding: GPUI sizes the
+    /// window's logical surface from this rect, and the drawer body already
+    /// carries its own inner padding. Padding here would paint a transparent
+    /// band the operator would read as a broken drawer.
+    pub fn solve_drawer(
+        work_area: Rect,
+        content: ContentExtent,
+        scale: f32,
+        host: HostSurface,
+    ) -> Self {
+        let scale = if scale.is_finite() {
+            scale.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        let work = work_area;
+        let frame_w = (content.w * scale).min(work.w.max(0.0));
+        let frame_h = (content.h * scale).min(work.h.max(0.0));
+        let frame = Rect::new(
+            work.x + (work.w - frame_w) * 0.5,
+            work.y + host.top_gap(scale),
+            frame_w,
+            frame_h,
+        )
+        .clamp_within(&work);
+
+        let pill_w = (PILL_WIDTH * scale).min(frame.w);
+        let pill_h = (PILL_HEIGHT * scale).min(frame.h);
+        let pill = Rect::new(frame.x + (frame.w - pill_w) * 0.5, frame.y, pill_w, pill_h)
+            .clamp_within(&frame);
+        let drawer = Rect::new(
+            frame.x,
+            pill.y + pill.h,
+            frame.w,
+            (frame.h - pill.h).max(0.0),
+        )
+        .clamp_within(&frame);
+
+        let regions = RegionPlan::new(vec![pill, drawer]);
+        let hit = HitMap::from_regions(regions.clone());
+        Self {
+            radius: pill_radius(pill.h, scale),
+            hit,
+            frame,
+            pill,
+            regions,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -258,6 +310,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn drawer_layout_covers_the_pill_and_the_body_inside_the_work_area() {
+        let work = work_area(1920.0, 1080.0, 48.0);
+        let content = ContentExtent { w: 460.0, h: 520.0 };
+        let layout = NotchLayout::solve_drawer(work, content, 1.0, HostSurface::MyFinder);
+
+        assert_inside(layout.frame, work, "drawer frame");
+        assert_inside(layout.pill, layout.frame, "drawer pill");
+        assert_eq!(layout.frame.w, content.w);
+        assert_eq!(layout.frame.h, content.h);
+
+        // Both surfaces take clicks; nothing outside the frame does.
+        assert!(layout.hit.paints(Point::new(
+            layout.pill.x + layout.pill.w * 0.5,
+            layout.pill.y + layout.pill.h * 0.5
+        )));
+        let body = &layout.regions.rects[1];
+        assert!(layout
+            .hit
+            .paints(Point::new(body.x + body.w * 0.5, body.y + body.h * 0.5)));
+        assert!(!layout.hit.paints(Point::new(
+            layout.frame.x - 1.0,
+            layout.frame.y + layout.frame.h * 0.5
+        )));
+    }
+
+    #[test]
+    fn drawer_layout_scales_and_shrinks_into_a_short_work_area() {
+        let work = Rect::new(0.0, 0.0, 400.0, 200.0);
+        let content = ContentExtent { w: 460.0, h: 520.0 };
+        let layout = NotchLayout::solve_drawer(work, content, 2.0, HostSurface::Taskbar);
+        assert_inside(layout.frame, work, "frame");
+        assert_inside(layout.pill, layout.frame, "pill");
+        let body = &layout.regions.rects[1];
+        assert_inside(*body, layout.frame, "drawer body");
+
+        let full = NotchLayout::solve_drawer(
+            work_area(2560.0, 1440.0, 60.0),
+            content,
+            1.25,
+            HostSurface::MyFinder,
+        );
+        assert_eq!(full.frame.w, content.w * 1.25);
+        assert_eq!(full.frame.h, content.h * 1.25);
     }
 
     #[test]

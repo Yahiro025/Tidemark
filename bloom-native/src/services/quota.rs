@@ -14,6 +14,9 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 // `std::os::windows` is the standard library's Windows module; the alias
@@ -406,6 +409,211 @@ impl QuotaService {
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
         self.child.as_mut().and_then(|child| child.stdout.take())
     }
+
+    /// Hard stop: ask the helper to close, give it a moment, then kill it.
+    ///
+    /// `shutdown` alone is enough for a healthy helper, but a helper wedged in
+    /// an HTTP read would otherwise outlive the app and hold the single-instance
+    /// mutex of its own protocol, so the process dies either way.
+    pub fn terminate(&mut self) {
+        let _ = self.send(ServiceCommand::Shutdown);
+        if let Some(mut child) = self.child.take() {
+            let exited = (0..40).any(|_| {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+                false
+            });
+            if !exited {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+        self.stdin = None;
+        self.state.note_exit();
+    }
+}
+
+/// One update the supervisor hands to the UI thread.
+#[derive(Clone, Debug, PartialEq)]
+pub enum QuotaEvent {
+    /// A fresh or cached snapshot. The first one is the cache, so frame one has
+    /// real rows before the helper has answered.
+    Snapshot(QuotaSnapshot),
+    /// The helper could not start or has gone away; rows stay, marked stale.
+    Degraded(String),
+}
+
+/// What the supervisor's select loop woke for.
+enum Next {
+    Command(Result<ServiceCommand, flume::RecvError>),
+    Line(Result<String, flume::RecvError>),
+}
+
+/// The live helper: one supervisor thread that owns the child, restarts it with
+/// backoff, and posts every snapshot to the UI thread.
+///
+/// The UI never polls. Each event sends a wake, and the parked action loop does
+/// the paint, so a collapsed notch costs nothing while the helper idles.
+pub struct QuotaWorker {
+    commands: flume::Sender<ServiceCommand>,
+    events: flume::Receiver<QuotaEvent>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl QuotaWorker {
+    /// Starts the supervisor. The helper itself starts on the supervisor thread,
+    /// so a slow Go binary never delays `Application::new`.
+    pub fn spawn(exe: impl Into<PathBuf>, cache_path: impl Into<PathBuf>) -> Self {
+        let (commands, command_rx) = flume::unbounded();
+        let (event_tx, events) = flume::unbounded();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let exe = exe.into();
+        let cache_path = cache_path.into();
+        let thread = std::thread::Builder::new()
+            .name("quota-supervisor".to_string())
+            .spawn(move || supervise(exe, cache_path, command_rx, event_tx, thread_stop))
+            .ok();
+        Self {
+            commands,
+            events,
+            stop,
+            thread,
+        }
+    }
+
+    /// Asks the helper for one agent, or every agent when `id` is `None`.
+    pub fn refresh(&self, id: Option<&str>) {
+        let _ = self.commands.send(ServiceCommand::refresh(id));
+    }
+
+    /// A second command pipe, for callers that outlive a borrow of the worker
+    /// (the tab hook, for instance).
+    pub fn commands(&self) -> flume::Sender<ServiceCommand> {
+        self.commands.clone()
+    }
+
+    pub fn events(&self) -> &flume::Receiver<QuotaEvent> {
+        &self.events
+    }
+
+    /// Stops the supervisor and proves the child is gone before returning.
+    pub fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.commands.send(ServiceCommand::Shutdown);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for QuotaWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Supervisor thread: start, fold stdout, restart on exit, stop on request.
+fn supervise(
+    exe: PathBuf,
+    cache_path: PathBuf,
+    commands: flume::Receiver<ServiceCommand>,
+    events: flume::Sender<QuotaEvent>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut service = QuotaService::new(exe, cache_path);
+    if service.prime_from_cache() {
+        if let Some(snapshot) = service.state().snapshot.clone() {
+            let _ = events.send(QuotaEvent::Snapshot(snapshot));
+            crate::platform::wake::wake();
+        }
+    }
+
+    let mut lines: Option<flume::Receiver<String>> = None;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+
+        if lines.is_none() {
+            match service.start() {
+                Ok(()) => {
+                    let (line_tx, line_rx) = flume::unbounded();
+                    if let Some(stdout) = service.take_stdout() {
+                        let _ = std::thread::Builder::new()
+                            .name("quota-helper-stdout".to_string())
+                            .spawn(move || read_stdout(stdout, line_tx));
+                    }
+                    lines = Some(line_rx);
+                }
+                Err(error) => {
+                    let _ = events.send(QuotaEvent::Degraded(error.to_string()));
+                    crate::platform::wake::wake();
+                    // A command cuts the backoff short, so shutdown is prompt
+                    // even while the helper keeps failing to start.
+                    let _ = commands.recv_timeout(service.restart_delay());
+                    continue;
+                }
+            }
+        }
+
+        let Some(line_rx) = lines.clone() else {
+            continue;
+        };
+        // Blocking select, with an hour as the ceiling only so a fully closed
+        // channel set can never panic this thread.
+        let next = flume::Selector::new()
+            .recv(&commands, Next::Command)
+            .recv(&line_rx, Next::Line)
+            .wait_timeout(Duration::from_secs(3_600));
+
+        match next {
+            Ok(Next::Command(Ok(ServiceCommand::Shutdown))) | Ok(Next::Command(Err(_))) => break,
+            Ok(Next::Command(Ok(command))) => {
+                let _ = service.send(command);
+            }
+            Ok(Next::Line(Ok(line))) => {
+                if service.handle_line(&line) == ServiceLine::Snapshot {
+                    if let Some(snapshot) = service.state().snapshot.clone() {
+                        let _ = events.send(QuotaEvent::Snapshot(snapshot));
+                        crate::platform::wake::wake();
+                    }
+                }
+            }
+            Ok(Next::Line(Err(_))) => {
+                // The reader ended: the child is gone. Rows stay and go stale.
+                service.note_exit();
+                service.terminate();
+                lines = None;
+                let reason = service.state().degraded.clone().unwrap_or_default();
+                let _ = events.send(QuotaEvent::Degraded(reason));
+                crate::platform::wake::wake();
+                let _ = commands.recv_timeout(service.restart_delay());
+            }
+            // Timeout: re-check the stop flag.
+            Err(_) => {}
+        }
+    }
+
+    service.terminate();
+}
+
+fn read_stdout(stdout: ChildStdout, sink: flume::Sender<String>) {
+    use std::io::BufRead;
+    let reader = std::io::BufReader::new(stdout);
+    for line in reader.lines() {
+        match line {
+            Ok(line) => {
+                if sink.send(line).is_err() {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -535,6 +743,32 @@ mod tests {
             .iter()
             .all(|agent| agent.state == QuotaState::Ok));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_reports_a_missing_helper_and_stops_promptly() {
+        let dir = std::env::temp_dir().join(format!("bloom-quota-worker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut worker = QuotaWorker::spawn(dir.join("no-such-agentquota.exe"), dir.join("cache"));
+        let event = worker
+            .events()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a missing helper is reported, not swallowed");
+        assert!(
+            matches!(event, QuotaEvent::Degraded(_)),
+            "unexpected first event: {event:?}"
+        );
+
+        // Shutdown must not wait for the 1 s restart backoff plus a start try.
+        let started = std::time::Instant::now();
+        worker.shutdown();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "shutdown took {:?}",
+            started.elapsed()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

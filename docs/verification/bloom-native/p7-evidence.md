@@ -284,3 +284,172 @@ fails on either condition.
    same scale and mode, capture each surface, and have the operator accept or
    list every diff. The 1,402 ms baseline above is quoted from the plan, not
    measured here.
+
+# P7.5 runtime wiring and live helper proof
+
+Verified 2026-12-01 on the same machine and display scale (125%), release
+binary `bloom-native\target\release\bloom-native.exe`, branch
+`feat/rust-only-migration`. Every number and path below came from a command
+that ran here; nothing is estimated.
+
+## The six P7.5 blockers, wired
+
+1. **Runtime services outlive `run`.** `run` returns as soon as the windows are
+   wired, so a local owner was dropped there and took the helper with it. The
+   services now live in a thread-local `Runtime` (`app.rs:275` `shutdown`,
+   `app.rs:481` install) holding the `Bloom`, the `QuotaWorker`, the
+   `SettingsWatcher`, the OLE receiver, the HUD hook, and the audio receiver;
+   `main.rs:203` calls `app::shutdown()` after GPUI returns.
+2. **Live `QuotaService` starts before `Application::new`.** `app::boot`
+   (`app.rs:203`) resolves the helper (`app.rs:233`: explicit `--quota-helper`,
+   then a sibling `agentquota.exe`, then `%LOCALAPPDATA%\com.sehaz.bloom\
+   agentquota.exe`) and spawns the supervisor; `main.rs:192` calls it before
+   `gpui::Application::new()`. The supervisor (`services\quota.rs:459`
+   `QuotaWorker`, `:469` `spawn`) owns the child, restarts it with the existing
+   backoff, folds stdout, and posts `QuotaEvent::Snapshot` plus `wake`. Every
+   snapshot reaches `NotchStrip::set_quota_snapshot` (`strip.rs:328`) from
+   `pump_quota` (`app.rs:1405`), which updates the pill badge, label, percent,
+   `data_complete_ms`, and the mounted `QuotasPanel` in one call. The child is
+   killed on shutdown (`quota.rs:368` `terminate`).
+3. **Mounted strip, drawer geometry, and lazy audio.** The strip is built with
+   `cx.new(NotchStrip::new_mounted)` (`app.rs:365`, `strip.rs:163`), the last
+   panel is restored through `NotchPanelTab::from_key`, and
+   `strip.set_callbacks` (`app.rs:422`) wires expand, tab, and shelf drag-out.
+   The window is drawer-sized from the first frame, so an expand is a
+   `SetWindowRgn` change only: `NotchLayout::solve_drawer` (`layout.rs:206`)
+   gives the pill and the drawer rects, `publish_region` (`app.rs:1185`)
+   publishes the pill alone while collapsed and pill-plus-drawer while open, and
+   `resize_notch` (`app.rs:1279`) never moves or resizes the window. WASAPI
+   loopback starts only while the Music tab is open and expanded
+   (`app.rs:1319` `sync_panel_audio`).
+4. **Real HUD trigger.** `platform\hud_trigger.rs:58` installs one
+   `WH_KEYBOARD_LL` hook that recognises volume and brightness keys
+   (`hud_trigger.rs:86`), queues the trigger, calls `wake`, and hands every key
+   back with `CallNextHookEx`; the hook never reads a COM property. `pump_hud`
+   (`app.rs:1525`) reads the real value on the UI thread
+   (`audio.rs:480` `read_master_volume` for percent and mute,
+   `brightness::read_primary_brightness`), honours
+   `bloom-volume-overlay-enabled` / `bloom-brightness-overlay-enabled`, and
+   keeps `HudZOrderDecision` fullscreen suppression.
+5. **OLE drop target and shelf drag-out.** `ole::install_drop_target` runs right
+   after `window::adopt` (`app.rs:450`) and a drop is drained by `pump_drops`
+   (`app.rs:1473`): the path lands in `OverviewPanel`'s shelf, the overview tab
+   is selected, and a collapsed notch expands. Drag-out goes through
+   `start_shelf_drag_out` (`app.rs:1346`) to
+   `ole::start_single_file_drag_out`. `app::shutdown` revokes the target.
+6. **Live `SettingsWatcher` and live media/host panels.**
+   `SettingsWatcher::start` (`app.rs:457`) posts external edits to
+   `pump_settings` (`app.rs:1442`), which updates the shared `Settings`, the
+   notch, the open Settings window, the AccessKit tree, and the audio lifecycle.
+   `--quota-fixture` and the Music tab's lazy tick feed the media panel:
+   `pump_audio` (`app.rs:1560`) keeps the newest spectrum and
+   `refresh_music` (`app.rs:1596`) merges it with one SMTC read per second
+   (`platform\smtc.rs:32`). `refresh_status` (`app.rs:1654`),
+   `refresh_overview` (`app.rs:1639`), and `refresh_pet` (`app.rs:1717`) read
+   power, CPU, memory, network, brightness, the timer, and the pet bridge on the
+   same one-second tick, which exists only while the drawer is open.
+
+Two defects found while proving the above, both fixed here:
+
+- `window::adopt` stamped the module's primary HWND for every window it
+  touched, so adopting the HUD pointed `publish_hit` and `place` at the HUD and
+  clipped it with the notch's region. `window::set_primary` (`window.rs:173`) is
+  now called after the HUD's adopt with the notch handle.
+- `shot::is_all_black_bgra` treated an alpha-only frame as a usable capture, so
+  the layered HUD saved as pure black. It now counts a frame with no RGB as a
+  failed capture and takes the desktop crop instead. `--shot-all` also no longer
+  lets the fullscreen probe hide the HUD it is about to photograph
+  (`CAPTURE_MODE`).
+
+## Live Go helper, end to end
+
+Raw output: `p7/live-helper-check.txt`.
+
+```
+go build -o %TEMP%\bloom-p75\agentquota.exe ./cmd/quota-service
+bloom-native.exe --bench-live-quota --settings-path %TEMP%\bloom-p75\settings.json \
+  --quota-helper %TEMP%\bloom-p75\agentquota.exe
+```
+
+| Observation | Value |
+| --- | --- |
+| Helper the app spawned | `%TEMP%\bloom-p75\agentquota.exe` (printed as `quota_helper=`) |
+| First real snapshot painted | `data_complete_ms=261.87`, before `first_render_ms=304.95` |
+| Agent IDs from the live session | 11, in roster order: claude, kiro, codex, opendesign, copilot, devin, antigravity, grokbot, commandcode, qoder, opencode |
+| Agents carrying a real reading | 4 at the probe read (`live_quota_readings=4`) |
+| Stray `bloom-native.exe` after exit | **0** |
+| Stray temp `agentquota.exe` after exit | **0** |
+| Installed `%LOCALAPPDATA%\com.sehaz.bloom\agentquota.exe` | still running, never signalled (PID 16060) |
+
+The probe waits for a *reading*, not just a roster: `hello` alone produces a
+waiting roster, so `live_quota_readings>0` is the proof a reader answered
+through the live session.
+
+## Five-run cold startup, re-measured with the drawer-sized window
+
+Raw output: `p7/startup-5runs.txt` (`probe-startup.ps1 -Runs 5`, fixture quotas,
+isolated settings file).
+
+| Metric | p50 | p95 | Max | Gate | Result |
+| --- | --- | --- | --- | --- | --- |
+| `first_render_ms` | **348.87** | 356.40 | 356.40 | p50 <= 1,000 / p95 <= 1,300 | pass |
+| `data_complete_ms` | **303.40** | 315.43 | 315.43 | p50 <= 1,000 / p95 <= 1,300 | pass |
+| Private Working Set | - | - | **17.62 MB** | <= 40 MB | pass |
+| Private Commit | - | - | **70.47 MB** | <= 120 MB | pass |
+| `msedgewebview2.exe` children | - | - | **0** | == 0 | pass |
+| Stray `bloom-native.exe` | - | - | **0** | == 0 | pass |
+
+`RESULT: PASS`. The values are a little better than the P7 table above because
+the notch no longer re-solves and re-places on a resize: the window opens at its
+final size.
+
+## Captures
+
+`--shot-all` with `bloom-native\tests\fixtures\quota\all_11.json`, release build,
+isolated settings file. `expanded-quotas.png` is new: the mounted strip is
+expanded on the live notch window, so the drawer is the real five-tab surface,
+not a mock.
+
+| File | Pixels | Non-black | Content |
+| --- | --- | --- | --- |
+| `pill-100.png` | 450x60 | yes | Resting pill, cropped from the window's top band |
+| `expanded-quotas.png` | 575x750 | yes | **New.** Open drawer: 5 tabs, all 11 agents with bars, percents, resets, the hover card, and the `Just checked` / `Refresh` footer |
+| `hud.png` | 323x185 | yes | Volume HUD at 64% |
+| `settings-general.png` | 777x639 | yes | Settings, General tab |
+| `quotas.png` | 527x839 | yes | Quotas panel, 11 fixture agents |
+
+`expanded-quotas.png` is 575x750 physical at 125% scale, i.e. the 460x600
+logical drawer; `EXPANDED_H` moved from 520 to 600 because the eleven rows plus
+the hover card need 555 logical pixels under the pill and 520 clipped the card.
+
+## Test and lint state
+
+- `cargo fmt --all -- --check`: clean.
+- `cargo clippy --locked --all-targets -- -D warnings`: clean.
+- `cargo test --locked`: **135 tests** (131 lib including `layer_purity`, plus 4
+  in `tests\p7_hardening.rs`), 0 failed.
+- `cargo build --release --locked`: ok.
+- New tests: `services::quota::worker_reports_a_missing_helper_and_stops_promptly`,
+  `platform::clock` (three: epoch days, day-boundary offsets, real-zone range),
+  `platform::hud_trigger::only_overlay_keys_map_to_a_trigger`,
+  `platform::smtc::source_labels_strip_the_package_identity`,
+  `model::layout::drawer_layout_covers_the_pill_and_the_body_inside_the_work_area`,
+  `model::layout::drawer_layout_scales_and_shrinks_into_a_short_work_area`, and
+  the tightened `is_all_black_bgra` assertion in `p7_hardening`.
+- `Cargo.toml` and `Cargo.lock` were not touched; `--locked` passes.
+
+## Still open after P7.5
+
+- **Media is read-only.** The Music panel paints live SMTC metadata and live
+  WASAPI FFT, but transport buttons call a no-op handler: the Spicetify
+  connector bridge and the lyric fetch are not in this crate, and adding them
+  needs an HTTP client the dependency freeze does not allow. Queue, seek, and
+  synced lyrics therefore stay unchecked in plan 4.6.
+- **Host surface detection is still the marker constant.** Every panel and the
+  drawer layout use `HostSurface::from_marker("mydockfinder")`; a real
+  `Dock.exe` probe is not wired, so plan 4.7's "detects the host surface" stays
+  open.
+- **Brightness keys are OEM virtual keys** (`0x6F`/`0x70`). Volume keys are
+  standard. A keyboard that sends brightness through ACPI without a key event
+  will not raise the brightness HUD.
+- Everything in the "needs a person at the desk" list above is still open.

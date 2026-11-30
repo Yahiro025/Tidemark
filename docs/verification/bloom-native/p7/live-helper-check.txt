@@ -1,0 +1,21 @@
+﻿# P7.5 live QuotaService proof (2026-12-01 07:40)
+# host: Windows, display scale 125%
+# command: go build -o %TEMP%\bloom-p75\agentquota.exe ./cmd/quota-service
+# command: bloom-native.exe --bench-live-quota --settings-path %TEMP%\bloom-p75\settings.json --quota-helper %TEMP%\bloom-p75\agentquota.exe
+
+main_start_ms=0.01
+quota_helper=C:\Users\Bennett\AppData\Local\Temp\bloom-p75\agentquota.exe
+app_new_ms=256.83
+data_complete_ms=261.87
+first_render_ms=304.95
+window_open_ms=308.58
+live_quota_wait_ms=0
+live_quota_ms=329.68
+live_quota_agents=11
+live_quota_readings=4
+live_quota_ids=claude,kiro,codex,opendesign,copilot,devin,antigravity,grokbot,commandcode,qoder,opencode
+exit_code=0
+
+stray_bloom_native=0
+stray_temp_agentquota=0
+installed_agentquota_untouched=1
