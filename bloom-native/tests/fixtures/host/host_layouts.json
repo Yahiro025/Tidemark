@@ -1,0 +1,103 @@
+{
+  "version": 1,
+  "note": "Host anchor matrix for the P5 solver. Physical pixels, screen space. Every case must clamp wholly inside workArea; the expectation is the surface the strict MyFinder > Taskbar > Standalone priority picks.",
+  "notch": { "width": 340, "height": 40 },
+  "cases": [
+    {
+      "name": "myfinder-100",
+      "scale": 1.0,
+      "workArea": { "x": 0, "y": 0, "w": 1920, "h": 1080 },
+      "notch": { "width": 340, "height": 40 },
+      "myfinder": { "edge": "top", "start": 192, "end": 1728, "thickness": 30 },
+      "taskbar": { "edge": "bottom", "start": 0, "end": 1920, "thickness": 48 },
+      "expect": { "surface": "myfinder" }
+    },
+    {
+      "name": "taskbar-100",
+      "scale": 1.0,
+      "workArea": { "x": 0, "y": 0, "w": 1920, "h": 1080 },
+      "notch": { "width": 340, "height": 40 },
+      "taskbar": { "edge": "bottom", "start": 0, "end": 1920, "thickness": 48 },
+      "expect": { "surface": "taskbar" }
+    },
+    {
+      "name": "standalone-100",
+      "scale": 1.0,
+      "workArea": { "x": 0, "y": 0, "w": 1920, "h": 1080 },
+      "notch": { "width": 340, "height": 40 },
+      "expect": { "surface": "standalone" }
+    },
+    {
+      "name": "myfinder-125",
+      "scale": 1.25,
+      "workArea": { "x": 0, "y": 0, "w": 2560, "h": 1440 },
+      "notch": { "width": 340, "height": 40 },
+      "myfinder": { "edge": "top", "start": 256, "end": 2304, "thickness": 38 },
+      "taskbar": { "edge": "bottom", "start": 0, "end": 2560, "thickness": 60 },
+      "expect": { "surface": "myfinder" }
+    },
+    {
+      "name": "taskbar-125",
+      "scale": 1.25,
+      "workArea": { "x": 0, "y": 0, "w": 2560, "h": 1440 },
+      "notch": { "width": 340, "height": 40 },
+      "taskbar": { "edge": "bottom", "start": 0, "end": 2560, "thickness": 60 },
+      "expect": { "surface": "taskbar" }
+    },
+    {
+      "name": "standalone-125",
+      "scale": 1.25,
+      "workArea": { "x": 0, "y": 0, "w": 2560, "h": 1440 },
+      "notch": { "width": 340, "height": 40 },
+      "expect": { "surface": "standalone" }
+    },
+    {
+      "name": "myfinder-150",
+      "scale": 1.5,
+      "workArea": { "x": 0, "y": 0, "w": 2560, "h": 1440 },
+      "notch": { "width": 340, "height": 40 },
+      "myfinder": { "edge": "top", "start": 256, "end": 2304, "thickness": 45 },
+      "taskbar": { "edge": "bottom", "start": 0, "end": 2560, "thickness": 72 },
+      "expect": { "surface": "myfinder" }
+    },
+    {
+      "name": "taskbar-150",
+      "scale": 1.5,
+      "workArea": { "x": 0, "y": 0, "w": 2560, "h": 1440 },
+      "notch": { "width": 340, "height": 40 },
+      "taskbar": { "edge": "bottom", "start": 0, "end": 2560, "thickness": 72 },
+      "expect": { "surface": "taskbar" }
+    },
+    {
+      "name": "standalone-150",
+      "scale": 1.5,
+      "workArea": { "x": 0, "y": 0, "w": 2560, "h": 1440 },
+      "notch": { "width": 340, "height": 40 },
+      "expect": { "surface": "standalone" }
+    },
+    {
+      "name": "myfinder-200",
+      "scale": 2.0,
+      "workArea": { "x": 0, "y": 0, "w": 3840, "h": 2160 },
+      "notch": { "width": 340, "height": 40 },
+      "myfinder": { "edge": "top", "start": 384, "end": 3456, "thickness": 60 },
+      "taskbar": { "edge": "bottom", "start": 0, "end": 3840, "thickness": 96 },
+      "expect": { "surface": "myfinder" }
+    },
+    {
+      "name": "taskbar-200",
+      "scale": 2.0,
+      "workArea": { "x": 0, "y": 0, "w": 3840, "h": 2160 },
+      "notch": { "width": 340, "height": 40 },
+      "taskbar": { "edge": "bottom", "start": 0, "end": 3840, "thickness": 96 },
+      "expect": { "surface": "taskbar" }
+    },
+    {
+      "name": "standalone-200",
+      "scale": 2.0,
+      "workArea": { "x": 0, "y": 0, "w": 3840, "h": 2160 },
+      "notch": { "width": 340, "height": 40 },
+      "expect": { "surface": "standalone" }
+    }
+  ]
+}
