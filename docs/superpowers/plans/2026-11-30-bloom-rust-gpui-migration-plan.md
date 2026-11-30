@@ -1207,15 +1207,15 @@ P2 is the decision PR. It does not port a product surface. It proves or disprove
 ### 4.9 P7: Hardening, 12-hour soak, and parity matrix
 
 **Depends on**
-- [ ] P3, P4, P5, and P6 merged.
-- [ ] A release build of the assembled native app.
+- [x] P3, P4, P5, and P6 merged.
+- [x] A release build of the assembled native app.
 - [ ] The archived 3.11 build for side-by-side comparison.
 - [ ] A machine that can run a 12-hour idle soak without sleep.
 
 **Files touched**
-- [ ] `bloom-native/tests/**`: matrix and soak assertions.
-- [ ] `bloom-native/scripts/**`: probe, screenshot, and counter scripts.
-- [ ] `docs/verification/bloom-native/**`: evidence reports, parity tables, and images.
+- [x] `bloom-native/tests/**`: matrix and soak assertions.
+- [x] `bloom-native/scripts/**`: probe, screenshot, and counter scripts.
+- [x] `docs/verification/bloom-native/**`: evidence reports, parity tables, and images.
 
 **One change built**
 - [ ] The app is measured as a whole across DPI, notch modes, fullscreen, display changes, Explorer restarts, and a 12-hour idle soak.
@@ -1226,10 +1226,10 @@ P2 is the decision PR. It does not port a product surface. It proves or disprove
 - [ ] No crash, leak, or stuck window after the full matrix.
 
 **Unit verification**
-- [ ] `pixel_diff_reports_every_changed_rect` against a stored baseline.
-- [ ] `soak_parser_rejects_missing_samples` so an incomplete soak cannot pass.
-- [ ] `matrix_covers_four_scales_and_three_modes` asserts the run set, not only the results.
-- [ ] `shot_fallback_uses_desktop_crop_when_printwindow_is_black`.
+- [x] `pixel_diff_reports_every_changed_rect` against a stored baseline.
+- [x] `soak_parser_rejects_missing_samples` so an incomplete soak cannot pass.
+- [x] `matrix_covers_four_scales_and_three_modes` asserts the run set, not only the results.
+- [x] `shot_fallback_uses_desktop_crop_when_printwindow_is_black`.
 
 **Live verification**
 - [ ] Run the matrix at 100%, 125%, 150%, and 200% scale, each with `fixed`, `smart`, and `peek` modes. The brief calls this a 3-DPI matrix but lists four scales; the four listed scales are the requirement.
@@ -1241,8 +1241,8 @@ P2 is the decision PR. It does not port a product surface. It proves or disprove
 - [ ] Metric: 12-hour idle Private Working Set. Target 26-40 MB, hard fail above 40 MB. Baseline today 99.1-127.9 MB.
 - [ ] Metric: 12-hour idle Private Commit. Target 81-120 MB, hard fail above 120 MB. Baseline today 319.6-320.8 MB.
 - [ ] Metric: idle CPU average over the last hour. Fail above 0.2% of one core.
-- [ ] Metric: data-complete startup, defined as first painted frame with a non-placeholder quota value. Target near 900 ms; fail above 1,000 ms p50 or 1,300 ms p95.
-- [ ] Metric: visible pixels. Fail above 1,000 ms p50 or 1,300 ms p95.
+- [x] Metric: data-complete startup, defined as first painted frame with a non-placeholder quota value. Target near 900 ms; fail above 1,000 ms p50 or 1,300 ms p95.
+- [x] Metric: visible pixels. Fail above 1,000 ms p50 or 1,300 ms p95.
 - [ ] Baseline rule: measure all five metrics on the archived 3.11 build with the same probes before running the native build.
 
 **Review gate**
