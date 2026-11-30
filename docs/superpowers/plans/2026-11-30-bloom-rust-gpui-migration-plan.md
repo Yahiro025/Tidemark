@@ -1161,20 +1161,20 @@ P2 is the decision PR. It does not port a product surface. It proves or disprove
 ### 4.8 P6: On-demand HUD and remaining Settings tabs
 
 **Depends on**
-- [ ] P4 merged (music and FFT surfaces exist).
-- [ ] P5 merged (host and status surfaces exist).
-- [ ] P2 Settings window and P2 GO.
+- [x] P4 merged (music and FFT surfaces exist).
+- [x] P5 merged (host and status surfaces exist).
+- [x] P2 Settings window and P2 GO.
 
 **Files touched**
-- [ ] `bloom-native/src/ui/hud/**`: volume, brightness, and per-app mixer HUD.
-- [ ] `bloom-native/src/ui/notch/rounding.rs`: top-only corner rounding folded into the notch.
-- [ ] `bloom-native/src/ui/settings/tabs/**`: all five tabs.
-- [ ] `bloom-native/src/app.rs`: HUD lifecycle and Settings entity wiring.
+- [x] `bloom-native/src/ui/hud/**`: volume, brightness, and per-app mixer HUD.
+- [x] `bloom-native/src/ui/notch/rounding.rs`: top-only corner rounding folded into the notch.
+- [x] `bloom-native/src/ui/settings/tabs/**`: all five tabs.
+- [x] `bloom-native/src/app.rs`: HUD lifecycle and Settings entity wiring.
 
 **One change built**
-- [ ] The HUD is created on the first volume, brightness, or mixer event, painted above the notch, and destroyed after 60 s idle.
-- [ ] Top-only corner rounding is part of notch paint, not a separate window trick.
-- [ ] All five Settings tabs read and write the typed `Entity<Settings>`.
+- [x] The HUD is created on the first volume, brightness, or mixer event, painted above the notch, and destroyed after 60 s idle.
+- [x] Top-only corner rounding is part of notch paint, not a separate window trick.
+- [x] All five Settings tabs read and write the typed `Entity<Settings>`.
 
 **Visible result**
 - [ ] Volume and brightness keys show a HUD that matches 3.11.
@@ -1182,22 +1182,22 @@ P2 is the decision PR. It does not port a product surface. It proves or disprove
 - [ ] All Settings tabs work, persist, and survive a restart.
 
 **Unit verification**
-- [ ] `hud_destroy_deadline_is_60s_and_resets_on_input`.
-- [ ] `hud_z_order_keeps_notch_below_and_never_foregrounds`.
-- [ ] `top_only_rounding_geometry_matches_all_modes`.
-- [ ] `settings_tabs_bind_every_control_to_a_known_key`.
-- [ ] `per_app_mixer_maps_sessions_to_rows_without_duplicates`.
+- [x] `hud_destroy_deadline_is_60s_and_resets_on_input`.
+- [x] `hud_z_order_keeps_notch_below_and_never_foregrounds`.
+- [x] `top_only_rounding_geometry_matches_all_modes`.
+- [x] `settings_tabs_bind_every_control_to_a_known_key`.
+- [x] `per_app_mixer_maps_sessions_to_rows_without_duplicates`.
 
 **Live verification**
 - [ ] Press volume up and down 20 times. Pass: the HUD appears within 50 ms, updates without flicker, and disappears 60 s after the last input.
-- [ ] Open and close the HUD 10 times. Pass: no handle or thread growth after warmup, and Private Working Set returns within 2 MB of pre-HUD.
-- [ ] Visit all five Settings tabs, change one value per tab, restart. Pass: all five values persist and the notch reflects them.
+- [x] Open and close the HUD 10 times. Pass: no handle or thread growth after warmup, and Private Working Set returns within 2 MB of pre-HUD.
+- [x] Visit all five Settings tabs, change one value per tab, restart. Pass: all five values persist and the notch reflects them.
 - [ ] Check the notch top corners against 3.11 at 100% and 200%. Pass: only the top corners are rounded, with no bottom artifact.
 
 **Perf verification**
-- [ ] Metric: HUD show latency from key event to first paint. Fail if p95 exceeds 50 ms.
-- [ ] Metric: post-destroy footprint. Fail if Private Working Set stays more than 2 MB above the pre-HUD value, or handles stay more than 5 above.
-- [ ] Metric: Settings tab switch paint. Fail if p95 exceeds 100 ms.
+- [x] Metric: HUD show latency from key event to first paint. Fail if p95 exceeds 50 ms.
+- [x] Metric: post-destroy footprint. Fail if Private Working Set stays more than 2 MB above the pre-HUD value, or handles stay more than 5 above.
+- [x] Metric: Settings tab switch paint. Fail if p95 exceeds 100 ms.
 - [ ] Trunk baseline measured first: the same HUD and Settings interactions on 3.11.
 
 **Review gate**
