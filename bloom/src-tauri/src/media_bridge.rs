@@ -1678,9 +1678,8 @@ fn truncate_bytes(text: &str, max: usize) -> String {
 fn lyrics_client() -> Result<&'static reqwest::Client, LyricsFetchStatus> {
     static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
     let client = CLIENT.get_or_init(|| {
-        // The updater links this provider already, but it only installs it as
-        // the process default when it runs a check. A lyric lookup can happen
-        // first, and `rustls-no-provider` panics without a default.
+        // `rustls-no-provider` panics without a process default, and nothing
+        // else installs one.
         let _ = rustls::crypto::ring::default_provider().install_default();
         reqwest::Client::builder()
             .timeout(LYRICS_TIMEOUT)

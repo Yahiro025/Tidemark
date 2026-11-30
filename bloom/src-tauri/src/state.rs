@@ -1,4 +1,4 @@
-use crate::types::{AppInfo, IntRect, SystemCommand};
+use crate::types::{IntRect, SystemCommand};
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 use std::sync::{
@@ -11,8 +11,6 @@ pub static COMMAND_SENDER: OnceLock<Sender<SystemCommand>> = OnceLock::new();
 pub static MAIN_APPBAR_REGISTERED: AtomicBool = AtomicBool::new(false);
 pub static CURRENT_NOTCH_OVERLAP: AtomicI32 = AtomicI32::new(-1);
 pub static NATIVE_TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
-/// A scoped native tray operation temporarily exposes Explorer's UI to UIA.
-pub static TRAY_INTERACTION_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Set first on every quit/restart path. While windows and webviews are torn
 /// down, Tauri's window table is mutably borrowed; a window call arriving then
 /// (from the mouse hook or a background loop) panics with "RefCell already
@@ -26,15 +24,14 @@ pub static NOTCH_IS_HOVERED: AtomicBool = AtomicBool::new(false);
 pub static NOTCH_IS_VISIBLE: AtomicBool = AtomicBool::new(true);
 pub static ICON_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
-pub static INSTALLED_APPS_CACHE: OnceLock<Mutex<Vec<AppInfo>>> = OnceLock::new();
-pub static IS_SCANNING: AtomicBool = AtomicBool::new(false);
-
 pub static BRIGHTNESS_SENDER: OnceLock<Sender<u32>> = OnceLock::new();
 pub static CURRENT_BRIGHTNESS: AtomicU32 = AtomicU32::new(50);
 pub static CURRENT_VOLUME: AtomicU32 = AtomicU32::new(50);
+/// Mute state of the default render endpoint, beside `CURRENT_VOLUME`, so a
+/// late-created overlay can seed an accurate volume HUD.
+pub static CURRENT_MUTED: AtomicBool = AtomicBool::new(false);
 pub static LAST_BRIGHTNESS_CHANGE: AtomicI64 = AtomicI64::new(0);
 pub static ANY_MEDIA_PLAYING: AtomicBool = AtomicBool::new(false);
-pub static LAST_START_TOGGLE_MS: AtomicI64 = AtomicI64::new(0);
 // Whether the Start menu was open when the left button last went down,
 // recorded by the mouse hook before Start can react to the press.
 pub static START_OPEN_AT_PRESS: AtomicBool = AtomicBool::new(false);
@@ -79,8 +76,6 @@ pub static VOLUME_MIXER_RECT: Mutex<Option<(f64, f64, f64, f64)>> = Mutex::new(N
 /// reading version info hits the filesystem.
 pub static PROCESS_NAME_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
-pub static FOCUS_TIMESTAMPS: OnceLock<Mutex<HashMap<isize, i64>>> = OnceLock::new();
 pub static SETTINGS_CACHE: OnceLock<Mutex<HashMap<String, serde_json::Value>>> = OnceLock::new();
 /// Serialize read/modify/write settings commands from all webviews.
 pub static SETTINGS_FILE_LOCK: Mutex<()> = Mutex::new(());
-pub static PINNED_FILE_LOCK: Mutex<()> = Mutex::new(());

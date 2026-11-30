@@ -13,8 +13,6 @@ import {
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { getVersion } from "@tauri-apps/api/app";
-import type { UpdateCheckResult } from "./updater";
 import { createRegionSender, constrainEdgeRegions, measureElements, notchPillBox, type RegionRect } from "./windowRegion";
 import "./App.css";
 import "./myfinder.css";
@@ -868,7 +866,7 @@ function App() {
 		let unlisten: (() => void) | undefined;
 		let disposed = false;
 
-		listen<UpdateCheckResult>("update-available", (event) => {
+		listen<{ available: boolean }>("update-available", (event) => {
 			setUpdateAvailable(event.payload.available);
 			if (!event.payload.available) {
 				setShowUpdatePulse(false);
@@ -885,14 +883,6 @@ function App() {
 			if (disposed) fn();
 			else unlisten = fn;
 		});
-
-		invoke<UpdateCheckResult>("get_update_state")
-			.then((state) => {
-				// Only restore a badge; clearing is left to check results so a
-				// late mount read cannot race an "update-available" event.
-				if (state.available) setUpdateAvailable(true);
-			})
-			.catch((e) => console.error("Failed to read update state:", e));
 
 		return () => {
 			disposed = true;
@@ -1003,9 +993,7 @@ function App() {
 		sendNotchRegion(wanted, barConstraint.current || taskbarBand.current ? 0 : 700);
 	};
 	const [systemSettingsReady, setSystemSettingsReady] = useState(false);
-	const [waitForStartupSplash, setWaitForStartupSplash] = useState(false);
 	const initialSystemSyncDone = useRef(false);
-	const splashDone = useRef(false);
 	const systemSyncQueue = useRef<Promise<void>>(Promise.resolve());
 	const appliedNotchMode = useRef<string | null>(null);
 
@@ -1142,66 +1130,10 @@ function App() {
 			return interval;
 		};
 
-		// Mirror Overlay.tsx's splash decision so we only wait when a splash will actually fire.
-		// Overlay always emits splash-done, but on a normal relaunch it emits it near-instantly
-		// (after one async getVersion() call) — before this listener would be registered.
-		// By making the same decision here we avoid a race and avoid any unnecessary delay.
-		const firstRun = localStorage.getItem("bloom-first-run") === null;
-		const storedVersion = localStorage.getItem("bloom-app-version");
-
-		const waitForSplash = () => {
-			// Splash is definitely coming — register listener now (2800ms animation gives us plenty of time)
-			let started = false;
-			let interval: any;
-			const unlistenSplash = listen("splash-done", () => {
-				if (started) return;
-				started = true;
-				interval = proceedWithStartup();
-				unlistenSplash.then((fn) => fn());
-			});
-			const safetyTimer = setTimeout(() => {
-				if (started) return;
-				started = true;
-				interval = proceedWithStartup();
-				unlistenSplash.then((fn) => fn());
-			}, 6000);
-			return () => {
-				clearTimeout(safetyTimer);
-				if (interval) clearInterval(interval);
-				unlistenSplash.then((fn) => fn());
-			};
-		};
-
-		if (firstRun || storedVersion === null) {
-			// Splash is definitely showing — wait for it
-			return waitForSplash();
-		}
-
-		// Has a version key — need async check to know if version changed
-		let interval: any;
-		let cancelled = false;
-		let splashCleanup: (() => void) | undefined;
-		getVersion()
-			.then((currentVersion) => {
-				if (cancelled) return;
-				if (storedVersion !== currentVersion) {
-					// Version changed — splash is coming, wait for it
-					// (splash takes 2800ms so there's plenty of time to register the listener)
-					splashCleanup = waitForSplash();
-				} else {
-					// Same version — no splash, start immediately
-					interval = proceedWithStartup();
-				}
-			})
-			.catch(() => {
-				if (cancelled) return;
-				interval = proceedWithStartup();
-			});
-		return () => {
-			cancelled = true;
-			splashCleanup?.();
-			if (interval) clearInterval(interval);
-		};
+		// The overlay no longer paints a startup splash, so the notch starts
+		// its entrance as soon as the window exists.
+		const interval = proceedWithStartup();
+		return () => clearInterval(interval);
 	}, [windowLabel]);
 
 	// Settings state
@@ -1344,17 +1276,7 @@ function App() {
 						}
 						localStorage.setItem("bloom-first-run", "done");
 					}
-					const storedVersion = localStorage.getItem("bloom-app-version");
-					let waitForSplash = firstRun || storedVersion === null;
-					if (!waitForSplash) {
-						try {
-							waitForSplash = storedVersion !== (await getVersion());
-						} catch {
-							// Version lookup is optional; continue startup without a splash.
-						}
-					}
 					if (cancelled) return;
-					setWaitForStartupSplash(waitForSplash);
 					setSystemSettingsReady(true);
 				}
 
@@ -1463,20 +1385,17 @@ function App() {
 		}
     );
 
-	// One owner applies the latest window settings. Superseded splash timers and
-	// retries are cancelled; an in-flight command finishes before the new state
-	// is applied, so an old startup retry cannot overwrite a user change.
+	// One owner applies the latest window settings. Superseded retries are
+	// cancelled; an in-flight command finishes before the new state is
+	// applied, so an old startup retry cannot overwrite a user change. The
+	// first reconciliation runs at once: there is no startup splash to wait for.
 	useEffect(() => {
 		if (windowLabel !== "main" || !systemSettingsReady) return;
 
 		let cancelled = false;
-		let started = false;
 		let attempts = 0;
-		let startTimer: number | undefined;
-		let splashTimer: number | undefined;
 		let retryTimer: number | undefined;
 		let settleTimer: number | undefined;
-		let unlistenSplash: (() => void) | undefined;
 
 		const reconcile = () => {
 			systemSyncQueue.current = systemSyncQueue.current
@@ -1512,35 +1431,15 @@ function App() {
 				});
 		};
 
-		const start = () => {
-			if (cancelled || started) return;
-			started = true;
-			splashDone.current = true;
-			if (splashTimer !== undefined) window.clearTimeout(splashTimer);
-			unlistenSplash?.();
-			startTimer = window.setTimeout(reconcile, initialSystemSyncDone.current ? 0 : 400);
-		};
-
-		if (waitForStartupSplash && !splashDone.current && !initialSystemSyncDone.current) {
-			void listen("splash-done", start)
-				.then((unlisten) => {
-					if (cancelled || started) unlisten();
-					else unlistenSplash = unlisten;
-				})
-				.catch(() => start());
-			splashTimer = window.setTimeout(start, 6000);
-		} else {
-			start();
-		}
+		reconcile();
 
 		return () => {
 			cancelled = true;
-			for (const timer of [startTimer, splashTimer, retryTimer, settleTimer]) {
+			for (const timer of [retryTimer, settleTimer]) {
 				if (timer !== undefined) window.clearTimeout(timer);
 			}
-			unlistenSplash?.();
 		};
-	}, [windowLabel, systemSettingsReady, waitForStartupSplash, notchMode]);
+	}, [windowLabel, systemSettingsReady, notchMode]);
 
 	// Bloom mode state: 'music', 'calendar', 'command-center', 'shelf', or 'status'
 	const [bloomMode, setBloomMode] = useState<BloomMode>(() =>

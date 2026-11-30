@@ -61,10 +61,6 @@ pub enum SystemCommand {
         position_ms: Option<i64>,
     },
     SetVolume(f32),
-    MediaPlayPause,
-    MediaNext,
-    MediaPrevious,
-    MediaSeek(i64),
     ToggleVisibility(bool),
 }
 
@@ -74,17 +70,6 @@ pub struct IntRect {
     pub y: i32,
     pub width: i32,
     pub height: i32,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct AppInfo {
-    pub name: String,
-    pub path: String,
-    pub icon: Option<String>,
-    pub is_running: bool,
-    pub hwnd: Option<isize>,
-    pub executable: Option<String>,
-    pub all_hwnds: Option<Vec<(isize, String)>>, // (hwnd, title)
 }
 
 #[derive(Clone, Serialize)]

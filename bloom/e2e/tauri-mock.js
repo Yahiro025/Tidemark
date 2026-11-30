@@ -7,9 +7,8 @@
 //   - plugin:event|listen / unlisten are honored; tests emit with
 //     window.__emit("quota-snapshot", readings) or "notch-pointer-left"
 //   - load_settings returns {} so the app falls back to localStorage,
-//     which is preset below (weather off, no first-run splash)
-//   - getVersion() ("plugin:app|version") -> "3.10.0" matching
-//     bloom-app-version so the splash wait is skipped
+//     which is preset below (weather off)
+//   - getVersion() ("plugin:app|version") -> "3.10.0" for the About tab
 //   - any command ending in "is_visible" -> true so the startup
 //     visibility poll completes and the notch becomes ready
 
@@ -60,7 +59,6 @@
 		if (cmd === "media_list_get")
 			return Promise.resolve(window.__mediaList ?? { cards: [], other_audio: false });
 		if (cmd === "load_settings") return Promise.resolve({});
-		if (cmd === "get_update_state") return Promise.resolve({ available: false });
 		// No MyFinder: the standalone notch. Without this the hook read `undefined.revision` and the page never rendered.
 		if (cmd === "get_myfinder_state") return Promise.resolve({ revision: 0, available: false, hidden: false, height: 0, color: null, menuRight: 0 });
 		if (cmd === "get_cpu_usage") return Promise.resolve(42);
@@ -91,7 +89,7 @@
 		plugins: {}
 	};
 
-	// Skip the first-run splash + autostart path and keep weather quiet:
+	// Skip the first-run autostart path and keep weather quiet:
 	// load_settings returns {}, so these localStorage fallbacks win.
 	localStorage.setItem("bloom-first-run", "done");
 	localStorage.setItem("bloom-app-version", "3.10.0");

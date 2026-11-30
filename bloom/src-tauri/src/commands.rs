@@ -1,12 +1,11 @@
 use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Emitter, Manager, Window};
 use windows::core::Interface;
-use windows::Win32::Foundation::{HWND, LPARAM};
-use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+use windows::Win32::Foundation::HWND;
 
-use crate::services::{enum_windows_proc, sync_overlays, unregister_appbar_native};
+use crate::services::{sync_overlays, unregister_appbar_native};
 use crate::state::*;
-use crate::types::{AppInfo, AudioSessionInfo, BrightnessChangeEvent, IntRect, VolumeChangeEvent};
+use crate::types::{AudioSessionInfo, BrightnessChangeEvent, IntRect, VolumeChangeEvent};
 use crate::utils::*;
 use std::collections::HashMap;
 
@@ -111,25 +110,10 @@ pub async fn update_notch_rect(rect: IntRect) {
 }
 
 #[tauri::command]
-pub fn set_window_height(window: Window, height: f64) {
-    if let Ok(scale_factor) = window.scale_factor() {
-        if let Ok(physical_size) = window.inner_size() {
-            let logical_width = physical_size.width as f64 / scale_factor;
-            let _ = window.set_size(tauri::LogicalSize::new(logical_width, height));
-        }
-    }
-}
-
-#[tauri::command]
 pub fn resize_settings_window(app: AppHandle, width: f64, height: f64) {
     if let Some(win) = app.get_webview_window("settings") {
         let _ = win.set_size(tauri::LogicalSize::new(width, height));
     }
-}
-
-#[tauri::command]
-pub fn set_ignore_cursor_events(window: Window, ignore: bool) {
-    let _ = window.set_ignore_cursor_events(ignore);
 }
 
 #[tauri::command]
@@ -272,100 +256,6 @@ pub fn media_panel_bounds(app: AppHandle, height: f64) -> Result<f64, String> {
     Ok(available / factor)
 }
 
-fn get_uwp_launch_cmd(exe_path: &str) -> Option<String> {
-    // A packaged app can only be started through its AppUserModelID, and the
-    // application part after `!` is whatever the package declares ("Claude",
-    // not always "App"). Look the real one up; guess `!App` only if that fails.
-    if let Some(family) = package_family_from_windows_apps_path(exe_path) {
-        unsafe {
-            let _ = windows::Win32::System::Com::CoInitializeEx(
-                None,
-                windows::Win32::System::Com::COINIT_MULTITHREADED,
-            );
-        }
-        if let Some(aumid) = find_aumid_by_family(&family) {
-            return Some(format!("shell:AppsFolder\\{aumid}"));
-        }
-    }
-
-    let path = std::path::Path::new(exe_path);
-    let mut is_windows_apps = false;
-    let mut package_folder = String::new();
-
-    for component in path.components() {
-        if let std::path::Component::Normal(s) = component {
-            let s_str = s.to_string_lossy();
-            if is_windows_apps {
-                package_folder = s_str.to_string();
-                break;
-            }
-            if s_str.eq_ignore_ascii_case("WindowsApps") {
-                is_windows_apps = true;
-            }
-        }
-    }
-
-    if !package_folder.is_empty() {
-        // package_folder format: PackageName_Version_Architecture__PublisherId
-        // We want: PackageName_PublisherId!App
-        if let Some(publisher_idx) = package_folder.rfind("__") {
-            let publisher_id = &package_folder[publisher_idx + 2..];
-            if let Some(first_underscore) = package_folder.find('_') {
-                let package_name = &package_folder[..first_underscore];
-                return Some(format!(
-                    "shell:AppsFolder\\{}_{}!App",
-                    package_name, publisher_id
-                ));
-            }
-        }
-    }
-    None
-}
-
-/// Duplicate-event guard. Kept well below the double-click interval so a
-/// double-click still toggles twice.
-const START_TOGGLE_DEBOUNCE_MS: i64 = 80;
-/// Hold time for the Windows key so the shell registers a deliberate tap.
-/// A zero-length tap is dropped by the shell and never opens Start.
-const START_WIN_KEY_HOLD_MS: u64 = 40;
-
-fn send_key_tap(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY, hold_ms: u64) {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, KEYBDINPUT, KEYEVENTF_KEYUP,
-    };
-    let down = [INPUT {
-        r#type: windows::Win32::UI::Input::KeyboardAndMouse::INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                wScan: 0,
-                dwFlags: Default::default(),
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    }];
-    let up = [INPUT {
-        r#type: windows::Win32::UI::Input::KeyboardAndMouse::INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                wScan: 0,
-                dwFlags: KEYEVENTF_KEYUP,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    }];
-    unsafe {
-        SendInput(&down, std::mem::size_of::<INPUT>() as i32);
-        if hold_ms > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(hold_ms));
-        }
-        SendInput(&up, std::mem::size_of::<INPUT>() as i32);
-    }
-}
-
 /// True while the native Start menu owns the foreground window.
 /// Depending on the Windows build it is hosted by StartMenuExperienceHost
 /// (older) or SearchHost (Windows 11 24H2+), so match both. The dock is
@@ -408,510 +298,6 @@ pub fn is_start_menu_open() -> bool {
     }
 }
 
-/// Toggle the native Start menu. Checks whether the menu currently owns the
-/// foreground window instead of blindly tapping Win: rapid Win taps are ignored
-/// by the shell while the menu animates, which made a second click replay the
-/// open animation. When the menu is open it is dismissed with Escape, which is
-/// deterministic. The tiny debounce only coalesces duplicate events; it must
-/// stay well below the double-click interval so a double-click still closes.
-///
-/// Start also closes itself on the press of a click outside it, the Start
-/// button included, so by the time the click arrives the menu is often gone.
-/// The mouse hook records whether Start was open at this click's press: if it
-/// was, the press closed it and the click leaves it closed, however long the
-/// button was held.
-fn toggle_start_menu() {
-    let now = get_now_ms();
-    if now - LAST_START_TOGGLE_MS.load(Ordering::Relaxed) < START_TOGGLE_DEBOUNCE_MS {
-        return;
-    }
-    LAST_START_TOGGLE_MS.store(now, Ordering::Relaxed);
-    // Taken here, so a press is only ever used by the click it started.
-    let open_at_press = START_OPEN_AT_PRESS.swap(false, Ordering::Relaxed);
-
-    tauri::async_runtime::spawn_blocking(move || {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LWIN};
-        if is_start_menu_open() {
-            send_key_tap(VK_ESCAPE, 0);
-        } else if !open_at_press {
-            send_key_tap(VK_LWIN, START_WIN_KEY_HOLD_MS);
-        }
-    });
-}
-
-#[tauri::command]
-pub async fn open_app(app: AppHandle, app_name: String) {
-    if app_name == "start" {
-        toggle_start_menu();
-        return;
-    }
-
-    if is_bloom_launch_target(&app_name, &app.config().identifier) {
-        open_settings_window(app);
-        return;
-    }
-
-    tauri::async_runtime::spawn_blocking(move || launch_path(&app_name));
-}
-
-fn is_bloom_launch_target(target: &str, identifier: &str) -> bool {
-    target == "bloom-settings"
-        || target.eq_ignore_ascii_case(identifier)
-        || std::path::Path::new(target)
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("bloom.exe"))
-}
-
-
-
-/// Opens a file path, shortcut, or shell application id through the shell.
-fn launch_path(path: &str) {
-    unsafe {
-        use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        let wide_open: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
-
-        // Shortcuts and shell app ids must be launched through the shell itself so
-        // that arguments (Chrome/Edge PWAs) and package identities (Store apps) survive.
-        let shell_target = if path.to_lowercase().ends_with(".lnk") {
-            Some(path.to_string())
-        } else if is_aumid_path(path) {
-            let id = path.trim().trim_start_matches("shell:AppsFolder\\");
-            Some(format!("shell:AppsFolder\\{}", id))
-        } else {
-            None
-        };
-
-        if let Some(target) = shell_target {
-            let wide_target: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
-            let res = ShellExecuteW(
-                None,
-                windows::core::PCWSTR(wide_open.as_ptr()),
-                windows::core::PCWSTR(wide_target.as_ptr()),
-                None,
-                None,
-                SW_SHOWNORMAL,
-            );
-            if res.0 as usize <= 32 {
-                eprintln!("Failed to open {}: error code {}", target, res.0 as usize);
-            }
-            return;
-        }
-
-        if let Some(uwp_cmd) = crate::commands::get_uwp_launch_cmd(path) {
-            let wide_cmd: Vec<u16> = uwp_cmd.encode_utf16().chain(std::iter::once(0)).collect();
-
-            let res = ShellExecuteW(
-                None,
-                windows::core::PCWSTR(wide_open.as_ptr()),
-                windows::core::PCWSTR(wide_cmd.as_ptr()),
-                None,
-                None,
-                SW_SHOWNORMAL,
-            );
-
-            if res.0 as usize <= 32 {
-                eprintln!(
-                    "Failed to open UWP app {}: error code {}",
-                    uwp_cmd, res.0 as usize
-                );
-            }
-            return;
-        }
-
-        use std::path::Path;
-        let mut final_path = path.to_string();
-
-        if !Path::new(&final_path).exists() {
-            let file_name = Path::new(&final_path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-
-            // Handle Discord/Slack style auto-updaters (app-x.x.x folder structure)
-            if file_name == "discord.exe"
-                || file_name == "slack.exe"
-                || file_name == "githubdesktop.exe"
-                || file_name == "zentwilight.exe"
-            {
-                if let Some(parent) = Path::new(&final_path).parent().and_then(|p| p.parent()) {
-                    if parent.exists() {
-                        if let Ok(entries) = std::fs::read_dir(parent) {
-                            let mut app_dirs = Vec::new();
-                            for entry in entries.flatten() {
-                                let name = entry.file_name().to_string_lossy().to_string();
-                                if (name.starts_with("app-") || name.starts_with("current"))
-                                    && entry.path().is_dir()
-                                {
-                                    app_dirs.push(entry.path());
-                                }
-                            }
-                            app_dirs.sort();
-                            if let Some(latest) = app_dirs.last() {
-                                let exe = latest.join(Path::new(&final_path).file_name().unwrap());
-                                if exe.exists() {
-                                    final_path = exe.to_string_lossy().to_string();
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let wide_path: Vec<u16> = final_path
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let wide_open: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
-
-        let res = ShellExecuteW(
-            None,
-            windows::core::PCWSTR(wide_open.as_ptr()),
-            windows::core::PCWSTR(wide_path.as_ptr()),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        );
-
-        if res.0 as usize <= 32 {
-            eprintln!(
-                "Failed to open app {}: error code {}",
-                final_path, res.0 as usize
-            );
-        }
-    }
-}
-
-#[tauri::command]
-pub async fn get_active_windows() -> Vec<AppInfo> {
-    tauri::async_runtime::spawn_blocking(move || {
-        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-        // COM is required while enumerating: each window's AppUserModelID is read
-        // through the shell property store.
-        let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
-
-        let mut apps: Vec<AppInfo> = Vec::new();
-        unsafe {
-            let _ = EnumWindows(
-                Some(enum_windows_proc),
-                LPARAM(&mut apps as *mut Vec<AppInfo> as isize),
-            );
-        }
-
-        let mut grouped: HashMap<String, AppInfo> = HashMap::new();
-
-        for app in apps {
-            let path = app.path.to_lowercase();
-            let name = app.name.to_lowercase();
-
-            // For host processes (Edge, Chrome, Brave, ApplicationFrameHost), use path + name
-            // so that different PWAs/UWP apps are separate dock items.
-            let key = if path.contains("msedge.exe")
-                || path.contains("chrome.exe")
-                || path.contains("brave.exe")
-                || path.contains("applicationframehost.exe")
-            {
-                format!("{}:{}", path, name)
-            } else if let Some(ref exe) = app.executable {
-                format!("{}:{}", path, exe.to_lowercase())
-            } else {
-                path.clone()
-            };
-
-            if let Some(existing) = grouped.get_mut(&key) {
-                if let Some(ref mut hwnds) = existing.all_hwnds {
-                    hwnds.push((app.hwnd.unwrap_or(0), app.name.clone()));
-                } else {
-                    existing.all_hwnds = Some(vec![
-                        (existing.hwnd.unwrap_or(0), existing.name.clone()),
-                        (app.hwnd.unwrap_or(0), app.name.clone()),
-                    ]);
-                }
-            } else {
-                let mut new_app = app.clone();
-                new_app.all_hwnds = Some(vec![(app.hwnd.unwrap_or(0), app.name.clone())]);
-                grouped.insert(key, new_app);
-            }
-        }
-
-        let focus_guard = if let Some(map) = crate::state::FOCUS_TIMESTAMPS.get() {
-            map.lock().ok()
-        } else {
-            None
-        };
-
-        let mut result_apps: Vec<AppInfo> = grouped.into_values().collect();
-
-        for app in &mut result_apps {
-            if let Some(ref mut hwnds) = app.all_hwnds {
-                hwnds.sort_by(|a, b| {
-                    let ts_a = focus_guard
-                        .as_ref()
-                        .and_then(|g| g.get(&a.0))
-                        .copied()
-                        .unwrap_or(0);
-                    let ts_b = focus_guard
-                        .as_ref()
-                        .and_then(|g| g.get(&b.0))
-                        .copied()
-                        .unwrap_or(0);
-                    ts_b.cmp(&ts_a)
-                });
-            }
-        }
-
-        if com_initialized {
-            unsafe {
-                CoUninitialize();
-            }
-        }
-
-        result_apps
-    })
-    .await
-    .unwrap_or_default()
-}
-
-/// Where to put a window whose restore rectangle is on no screen, in screen
-/// coordinates: centered in `work`, at its own size if that is at least a
-/// third of the work area each way (shrunk to fit), otherwise at two thirds
-/// of the work area. An off-screen restore rectangle usually carries a broken
-/// size too, such as an app's minimum size.
-fn on_screen_restore_rect(
-    normal: windows::Win32::Foundation::RECT,
-    work: windows::Win32::Foundation::RECT,
-) -> windows::Win32::Foundation::RECT {
-    let work_w = work.right - work.left;
-    let work_h = work.bottom - work.top;
-    let fit = |size: i32, available: i32| {
-        if size >= available / 3 {
-            size.min(available)
-        } else {
-            available * 2 / 3
-        }
-    };
-    let w = fit(normal.right - normal.left, work_w);
-    let h = fit(normal.bottom - normal.top, work_h);
-    let left = work.left + (work_w - w) / 2;
-    let top = work.top + (work_h - h) / 2;
-    windows::Win32::Foundation::RECT {
-        left,
-        top,
-        right: left + w,
-        bottom: top + h,
-    }
-}
-
-/// Before the dock restores a minimized window: if the position Windows will
-/// restore it to lies on no monitor, move that position onto the monitor
-/// under the cursor (the dock's), so the window doesn't come back off-screen.
-/// Apps can leave the off-screen spot Windows parks minimized windows at
-/// (-32000, -32000) as their restore position, and the taskbar would restore
-/// them there too.
-unsafe fn bring_restore_position_on_screen(hwnd: HWND) {
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-        MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, GetWindowLongW, GetWindowPlacement, SetWindowPlacement, GWL_EXSTYLE,
-        WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
-    };
-
-    let mut placement = WINDOWPLACEMENT {
-        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-        ..Default::default()
-    };
-    if GetWindowPlacement(hwnd, &mut placement).is_err() {
-        return;
-    }
-
-    let monitor_info = |monitor| {
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        GetMonitorInfoW(monitor, &mut info)
-            .as_bool()
-            .then_some(info)
-    };
-    // The restore rectangle is in workspace coordinates, which are offset by
-    // the work area of the monitor it belongs to, unless the window is a tool
-    // window. An off-screen rectangle has no monitor; the nearest one is it.
-    let tool_window = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
-    let normal = placement.rcNormalPosition;
-    let Some(source) = monitor_info(MonitorFromRect(&normal, MONITOR_DEFAULTTONEAREST)) else {
-        return;
-    };
-    let source_offset = workspace_offset(&source, tool_window);
-    let on_screen = shift_rect(normal, source_offset);
-    if !MonitorFromRect(&on_screen, MONITOR_DEFAULTTONULL).is_invalid() {
-        return;
-    }
-
-    let mut cursor = POINT::default();
-    let _ = GetCursorPos(&mut cursor);
-    let Some(target) = monitor_info(MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY)) else {
-        return;
-    };
-    placement.rcNormalPosition = restore_rect_on_monitor(on_screen, &target, tool_window);
-    let _ = SetWindowPlacement(hwnd, &placement);
-}
-
-/// How far `monitor`'s work area is inset from its top-left corner: what
-/// separates screen from workspace coordinates on it. Tool windows use
-/// screen coordinates, so none.
-fn workspace_offset(
-    monitor: &windows::Win32::Graphics::Gdi::MONITORINFO,
-    tool_window: bool,
-) -> (i32, i32) {
-    if tool_window {
-        (0, 0)
-    } else {
-        (
-            monitor.rcWork.left - monitor.rcMonitor.left,
-            monitor.rcWork.top - monitor.rcMonitor.top,
-        )
-    }
-}
-
-fn shift_rect(
-    rect: windows::Win32::Foundation::RECT,
-    (dx, dy): (i32, i32),
-) -> windows::Win32::Foundation::RECT {
-    windows::Win32::Foundation::RECT {
-        left: rect.left + dx,
-        top: rect.top + dy,
-        right: rect.right + dx,
-        bottom: rect.bottom + dy,
-    }
-}
-
-/// The restore rectangle, in the target monitor's workspace coordinates, that
-/// centers a window (sized from its screen rectangle `on_screen`) in that
-/// monitor's work area.
-fn restore_rect_on_monitor(
-    on_screen: windows::Win32::Foundation::RECT,
-    target: &windows::Win32::Graphics::Gdi::MONITORINFO,
-    tool_window: bool,
-) -> windows::Win32::Foundation::RECT {
-    let (dx, dy) = workspace_offset(target, tool_window);
-    shift_rect(on_screen_restore_rect(on_screen, target.rcWork), (-dx, -dy))
-}
-
-/// The window outside Bloom that most recently became the foreground window.
-fn last_focused_window() -> Option<HWND> {
-    let map = crate::state::FOCUS_TIMESTAMPS.get()?.lock().ok()?;
-    let (&last, _) = map.iter().max_by_key(|(_, &at)| at)?;
-    let last = HWND(last as *mut _);
-    unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(last)) }
-        .as_bool()
-        .then_some(last)
-}
-
-#[tauri::command]
-pub async fn focus_window(app: AppHandle, hwnd: isize) -> bool {
-    let dock = app
-        .get_webview_window("dock")
-        .and_then(|window| window.hwnd().ok())
-        .map(|dock| dock.0 as isize);
-    tauri::async_runtime::spawn_blocking(move || unsafe {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            BringWindowToTop, FlashWindow, GetAncestor, GetForegroundWindow, IsIconic, IsWindow,
-            IsWindowVisible, SetForegroundWindow, ShowWindow, GA_ROOTOWNER, SW_MINIMIZE,
-            SW_RESTORE, SW_SHOW,
-        };
-        let hwnd = HWND(hwnd as *mut _);
-        if !IsWindow(Some(hwnd)).as_bool() {
-            return false;
-        }
-
-        // A second click toggles only this exact foreground window. Another
-        // window from the same process (or a recently focused target) is not
-        // grounds to minimize it. A popup or dialog the window owns (a WinUI
-        // flyout, a Save dialog) counts as the window itself, as on the taskbar.
-        let mut foreground = GetForegroundWindow();
-        // Clicking the dock can make it the foreground window for a moment.
-        // The window in front is then the one focused last before the click.
-        if dock == Some(foreground.0 as isize) {
-            if let Some(last) = last_focused_window() {
-                foreground = last;
-            }
-        }
-        if (foreground == hwnd || GetAncestor(foreground, GA_ROOTOWNER) == hwnd)
-            && IsWindowVisible(hwnd).as_bool()
-            && !IsIconic(hwnd).as_bool()
-        {
-            let _ = ShowWindow(hwnd, SW_MINIMIZE);
-            return IsIconic(hwnd).as_bool();
-        }
-
-        if !IsWindowVisible(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-        }
-        if IsIconic(hwnd).as_bool() {
-            bring_restore_position_on_screen(hwnd);
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        }
-
-        if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
-            return true;
-        }
-        // Foreground activation is restricted by Windows. Uncover the window,
-        // retry once, then request attention instead of silently claiming focus.
-        let _ = BringWindowToTop(hwnd);
-        if GetForegroundWindow() == hwnd
-            || (SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd)
-        {
-            return true;
-        }
-        let _ = FlashWindow(hwnd, true);
-        false
-    })
-    .await
-    .unwrap_or(false)
-}
-
-/// Brings one window of a multi-window dock item forward, like the taskbar's
-/// Win+number / Ctrl+click. `hwnds` comes most-recently-focused first: with
-/// none of them in front, that one is activated; with one in front, the next
-/// window in a stable order is, so repeated clicks visit every window instead
-/// of flipping between the two most recent.
-#[tauri::command]
-pub async fn focus_app_windows(hwnds: Vec<isize>) {
-    tauri::async_runtime::spawn_blocking(move || unsafe {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetForegroundWindow, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
-            SW_RESTORE, SW_SHOW,
-        };
-        let Some(&most_recent) = hwnds.first() else {
-            return;
-        };
-        let foreground = GetForegroundWindow().0 as isize;
-        let mut ring = hwnds.clone();
-        ring.sort_unstable();
-        let target = match ring.iter().position(|&h| h == foreground) {
-            Some(i) => ring[(i + 1) % ring.len()],
-            None => most_recent,
-        };
-
-        let hwnd = HWND(target as *mut _);
-        if !IsWindowVisible(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-        }
-        if IsIconic(hwnd).as_bool() {
-            bring_restore_position_on_screen(hwnd);
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        }
-        let _ = SetForegroundWindow(hwnd);
-    })
-    .await
-    .unwrap_or_default();
-}
-
 fn get_cache_key(path: &str, name: Option<&str>) -> String {
     let path_lc = path.to_lowercase();
     let name_lc = name.map(|n| n.to_lowercase()).unwrap_or_default();
@@ -924,16 +310,6 @@ fn get_cache_key(path: &str, name: Option<&str>) -> String {
     } else {
         path.to_string()
     }
-}
-
-fn get_custom_icons_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
-    let dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|e| e.to_string())?
-        .join("custom_icons");
-    let _ = std::fs::create_dir_all(&dir);
-    Ok(dir)
 }
 
 fn sanitize_filename(key: &str) -> String {
@@ -1663,256 +1039,6 @@ pub async fn get_app_icon(
 }
 
 #[tauri::command]
-pub fn save_pinned_apps(app: AppHandle, apps: Vec<AppInfo>) -> Result<(), String> {
-    let path = app
-        .path()
-        .app_config_dir()
-        .map_err(|e| e.to_string())?
-        .join("pinned_apps.json");
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let _guard = PINNED_FILE_LOCK.lock().map_err(|e| e.to_string())?;
-    if path.exists() {
-        let old = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        serde_json::from_str::<Vec<AppInfo>>(&old)
-            .map_err(|e| format!("Pinned apps file is invalid; refusing to overwrite it: {e}"))?;
-    }
-    let content = serde_json::to_string(&apps).map_err(|e| e.to_string())?;
-    crate::utils::atomic_write_file(&path, content.as_bytes())?;
-    Ok(())
-}
-
-/// Apps pinned while running were saved under their executable's name
-/// ("WhatsApp.Root", "localsend_app"). Gives those their Start menu name, once
-/// the installed-apps scan has results: the dock loads its pins again when the
-/// scan emits `installed-apps-updated`, then saves the corrected list. Names
-/// that differ from the file name are kept as they are.
-fn refresh_pinned_names(mut apps: Vec<AppInfo>) -> Vec<AppInfo> {
-    for app in &mut apps {
-        let stem = std::path::Path::new(&app.path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default();
-        if stem.is_empty() || !app.name.eq_ignore_ascii_case(stem) {
-            continue;
-        }
-        if let Some(name) = installed_app_name(&app.path) {
-            app.name = name;
-        }
-    }
-    apps
-}
-
-#[tauri::command]
-pub async fn load_pinned_apps(app: AppHandle) -> Vec<AppInfo> {
-    let path = app
-        .path()
-        .app_config_dir()
-        .unwrap_or_default()
-        .join("pinned_apps.json");
-    if let Ok(content) = std::fs::read_to_string(path) {
-        if let Ok(apps) = serde_json::from_str::<Vec<AppInfo>>(&content) {
-            return tauri::async_runtime::spawn_blocking(move || refresh_pinned_names(apps))
-                .await
-                .unwrap_or_default();
-        }
-    }
-    vec![
-        AppInfo {
-            name: "File Explorer".into(),
-            path: "C:\\Windows\\explorer.exe".into(),
-            icon: None,
-            is_running: false,
-            hwnd: None,
-            executable: Some("explorer.exe".into()),
-            all_hwnds: None,
-        },
-        AppInfo {
-            name: "Microsoft Edge".into(),
-            path: "msedge".into(),
-            icon: None,
-            is_running: false,
-            hwnd: None,
-            executable: Some("msedge.exe".into()),
-            all_hwnds: None,
-        },
-        AppInfo {
-            name: "Notepad".into(),
-            path: "notepad.exe".into(),
-            icon: None,
-            is_running: false,
-            hwnd: None,
-            executable: Some("notepad.exe".into()),
-            all_hwnds: None,
-        },
-        AppInfo {
-            name: "Settings".into(),
-            path: "bloom-settings".into(),
-            icon: None,
-            is_running: false,
-            hwnd: None,
-            executable: None,
-            all_hwnds: None,
-        },
-    ]
-}
-
-
-
-#[tauri::command]
-pub async fn set_custom_icon(
-    app: AppHandle,
-    cache_key: String,
-    icon_data: String,
-) -> Result<String, String> {
-    use base64::Engine;
-    use image::GenericImageView;
-
-    if icon_data.len() > 8 * 1024 * 1024 {
-        return Err("Icon data exceeds 8 MiB limit".to_string());
-    }
-
-    // Validate and decode the base64 data URI
-    let b64_str = if icon_data.starts_with("data:") {
-        icon_data.split(',').nth(1).ok_or("Invalid data URI")?
-    } else {
-        &icon_data
-    };
-
-    let raw_bytes = base64::engine::general_purpose::STANDARD
-        .decode(b64_str)
-        .map_err(|e| format!("Invalid base64: {}", e))?;
-
-    // Decode image to validate and get dimensions
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(&raw_bytes))
-        .with_guessed_format()
-        .map_err(|e| format!("Invalid image: {}", e))?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(1024);
-    limits.max_image_height = Some(1024);
-    limits.max_alloc = Some(16 * 1024 * 1024);
-    reader.limits(limits);
-    let img = reader
-        .decode()
-        .map_err(|e| format!("Invalid image: {}", e))?;
-
-    let (w, h) = img.dimensions();
-    if w < 16 || h < 16 {
-        return Err("Icon must be at least 16x16 pixels".into());
-    }
-
-    // Resize to fit within 256x256 preserving aspect ratio, then center on transparent canvas
-    let target = 256u32;
-    let final_img = if w > target || h > target {
-        let scaled = img.resize(target, target, image::imageops::FilterType::Lanczos3);
-        let (sw, sh) = scaled.dimensions();
-        let mut canvas = image::RgbaImage::new(target, target);
-        let ox = (target - sw) / 2;
-        let oy = (target - sh) / 2;
-        image::imageops::overlay(&mut canvas, &scaled, ox as i64, oy as i64);
-        image::DynamicImage::ImageRgba8(canvas)
-    } else {
-        img
-    };
-
-    // Encode to PNG bytes
-    let mut png_bytes: Vec<u8> = Vec::new();
-    final_img
-        .write_to(
-            &mut std::io::Cursor::new(&mut png_bytes),
-            image::ImageFormat::Png,
-        )
-        .map_err(|e| format!("Failed to encode PNG: {}", e))?;
-
-    // Save to custom_icons directory
-    let icons_dir = get_custom_icons_dir(&app)?;
-    let filename = format!("{}.png", sanitize_filename(&cache_key));
-    let file_path = icons_dir.join(&filename);
-    std::fs::write(&file_path, &png_bytes).map_err(|e| e.to_string())?;
-
-    // Update manifest mapping sanitized filename -> original cache key
-    let manifest_path = icons_dir.join("custom_icons.json");
-    let mut manifest: std::collections::HashMap<String, String> =
-        if let Ok(content) = std::fs::read_to_string(&manifest_path) {
-            serde_json::from_str(&content).unwrap_or_default()
-        } else {
-            std::collections::HashMap::new()
-        };
-    manifest.insert(sanitize_filename(&cache_key), cache_key);
-    let _ = std::fs::write(
-        &manifest_path,
-        serde_json::to_string(&manifest).unwrap_or_default(),
-    );
-
-    // Return the data URI for immediate use
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
-    Ok(format!("data:image/png;base64,{}", b64))
-}
-
-#[tauri::command]
-pub async fn remove_custom_icon(
-    app: AppHandle,
-    path: String,
-    name: Option<String>,
-) -> Result<(), String> {
-    let cache_key = get_cache_key(&path, name.as_deref());
-    let icons_dir = get_custom_icons_dir(&app)?;
-    let sanitized = sanitize_filename(&cache_key);
-    let filename = format!("{}.png", sanitized);
-    let file_path = icons_dir.join(&filename);
-    if file_path.exists() {
-        std::fs::remove_file(&file_path).map_err(|e| e.to_string())?;
-    }
-    // Remove from manifest
-    let manifest_path = icons_dir.join("custom_icons.json");
-    if let Ok(content) = std::fs::read_to_string(&manifest_path) {
-        if let Ok(mut manifest) =
-            serde_json::from_str::<std::collections::HashMap<String, String>>(&content)
-        {
-            manifest.remove(&sanitized);
-            let _ = std::fs::write(
-                &manifest_path,
-                serde_json::to_string(&manifest).unwrap_or_default(),
-            );
-        }
-    }
-    // Also remove from persistent cache so the original icon is re-fetched
-    if let Some(c) = ICON_CACHE.get() {
-        if let Ok(mut lock) = c.lock() {
-            lock.remove(&cache_key);
-        }
-    }
-    schedule_icon_cache_save(app);
-    Ok(())
-}
-
-
-
-#[tauri::command]
-pub async fn get_installed_apps() -> Vec<AppInfo> {
-    let cache = INSTALLED_APPS_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
-    let is_empty = if let Ok(lock) = cache.lock() {
-        lock.is_empty()
-    } else {
-        true
-    };
-    if is_empty && !IS_SCANNING.load(Ordering::Relaxed) {
-        crate::services::trigger_app_scan();
-    }
-    let start = std::time::Instant::now();
-    while IS_SCANNING.load(Ordering::Relaxed) && start.elapsed() < std::time::Duration::from_secs(5)
-    {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    if let Ok(cache_lock) = cache.lock() {
-        cache_lock.clone()
-    } else {
-        Vec::new()
-    }
-}
-
-#[tauri::command]
 pub fn hide_native_osd() {
     unsafe {
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -2124,36 +1250,101 @@ mod settings_window_tests {
     }
 }
 
-#[tauri::command]
-pub fn hide_overlay(app: AppHandle) {
+/// Serializes lazy overlay creation: a volume key and the right-edge band can
+/// demand the overlay at the same moment, and only one build may run.
+static OVERLAY_OPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Builds the overlay on first demand (`create: false` in tauri.conf.json), so
+/// boot spends no renderer on it. Call from a worker thread:
+/// `WebviewWindowBuilder::from_config` must not run on the main loop.
+pub fn ensure_overlay_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
     if let Some(win) = app.get_webview_window("overlay") {
-        let _ = win.hide();
+        return Some(win);
     }
+    let _open = OVERLAY_OPEN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Teardown holds the window table; a queued build must not create a window then.
+    if SHUTTING_DOWN.load(Ordering::Relaxed) {
+        return None;
+    }
+    // Another worker may have built it while this one waited for the lock.
+    if let Some(win) = app.get_webview_window("overlay") {
+        return Some(win);
+    }
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "overlay")?;
+    let page_handle = app.clone();
+    let built = tauri::WebviewWindowBuilder::from_config(app, config).and_then(|builder| {
+        builder
+            // The event that demanded this overlay fired before its page could
+            // listen; replay it once the page has loaded.
+            .on_page_load(move |_, payload| {
+                if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                    crate::services::replay_pending_osd(&page_handle);
+                }
+            })
+            .build()
+    });
+    let win = match built {
+        Ok(win) => win,
+        Err(err) => {
+            crate::diagnostics::record("overlay_window", &format!("create failed: {err}"));
+            return None;
+        }
+    };
+    // Layered from the start, like the notch (see set_click_through): the overlay
+    // has a window region too. Position it before the demand path shows it.
+    let _ = win.set_ignore_cursor_events(true);
+    let overlay_handle = app.clone();
+    win.on_window_event(move |e| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = e {
+            api.prevent_close();
+            let handle = overlay_handle.clone();
+            std::thread::spawn(move || restore_taskbar_and_exit(&handle));
+        }
+    });
+    crate::services::sync_overlays(app);
+    Some(win)
 }
 
 #[tauri::command]
 pub fn set_splash_fullscreen(app: AppHandle, fullscreen: bool) {
     crate::state::OVERLAY_IN_SPLASH.store(fullscreen, Ordering::Relaxed);
-    if let Some(win) = app.get_webview_window("overlay") {
-        if fullscreen {
+    if !fullscreen {
+        if let Some(win) = app.get_webview_window("overlay") {
             let _ = win.hide();
-            if let Ok(Some(monitor)) = win.primary_monitor() {
-                let size = monitor.size();
-                let pos = monitor.position();
-                let _ = win.set_position(tauri::PhysicalPosition::new(pos.x, pos.y));
-                let _ = win.set_size(tauri::PhysicalSize::new(size.width, size.height));
-            }
-            let _ = win.show();
-        } else {
-            let _ = win.hide();
-            crate::services::sync_overlays(&app);
         }
+        crate::services::sync_overlays(&app);
+        return;
     }
+    // The splash is a real demand for the overlay: build it off the main loop.
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(win) = ensure_overlay_window(&app) else {
+            return;
+        };
+        let _ = win.hide();
+        if let Ok(Some(monitor)) = win.primary_monitor() {
+            let size = monitor.size();
+            let pos = monitor.position();
+            let _ = win.set_position(tauri::PhysicalPosition::new(pos.x, pos.y));
+            let _ = win.set_size(tauri::PhysicalSize::new(size.width, size.height));
+        }
+        let _ = win.show();
+    });
 }
 
 #[tauri::command]
 pub fn sync_overlay_position(app: AppHandle) {
-    crate::services::sync_overlays(&app);
+    // Anything asking to position the overlay needs it: build on first demand.
+    tauri::async_runtime::spawn_blocking(move || {
+        ensure_overlay_window(&app);
+        crate::services::sync_overlays(&app);
+    });
 }
 
 #[tauri::command]
@@ -2170,13 +1361,6 @@ pub fn open_sound_settings() {
             windows::core::PCSTR::null(),
             SW_SHOWNORMAL,
         );
-    }
-}
-
-#[tauri::command]
-pub fn media_play_pause() {
-    if let Some(sender) = COMMAND_SENDER.get() {
-        let _ = sender.send(crate::types::SystemCommand::MediaPlayPause);
     }
 }
 
@@ -2243,29 +1427,6 @@ pub async fn media_lyrics_fetch(
 }
 
 #[tauri::command]
-pub fn media_next() {
-    if let Some(sender) = COMMAND_SENDER.get() {
-        let _ = sender.send(crate::types::SystemCommand::MediaNext);
-    }
-}
-
-#[tauri::command]
-pub fn media_previous() {
-    if let Some(sender) = COMMAND_SENDER.get() {
-        let _ = sender.send(crate::types::SystemCommand::MediaPrevious);
-    }
-}
-
-#[tauri::command]
-pub fn media_seek(position_ms: f64) {
-    if let Some(sender) = COMMAND_SENDER.get() {
-        let _ = sender.send(crate::types::SystemCommand::MediaSeek(position_ms as i64));
-    }
-}
-
-
-
-#[tauri::command]
 pub fn set_volume(volume: f32) {
     if let Some(sender) = COMMAND_SENDER.get() {
         let _ = sender.send(crate::types::SystemCommand::SetVolume(volume));
@@ -2292,61 +1453,6 @@ pub(crate) unsafe fn process_image_path(pid: u32) -> Option<String> {
     let _ = CloseHandle(handle);
     res.ok()?;
     Some(String::from_utf16_lossy(&buf[..size as usize]))
-}
-
-/// The name an app goes by in the Start menu, from the installed-apps scan:
-/// a packaged app by its AppUserModelID or package family, a desktop app by
-/// its executable. Programs often leave their own description unset or set it
-/// to an internal name ("WhatsApp.Root", "localsend_app"), so this is the
-/// preferred label for running and tray apps. `None` when the scan has no
-/// single answer, e.g. a browser executable shared by several web apps.
-pub(crate) fn installed_app_name(path_or_aumid: &str) -> Option<String> {
-    let apps = INSTALLED_APPS_CACHE.get()?.lock().ok()?;
-    let unique = |names: Vec<&str>| -> Option<String> {
-        let (first, rest) = names.split_first()?;
-        rest.iter()
-            .all(|n| n.eq_ignore_ascii_case(first))
-            .then(|| first.to_string())
-    };
-
-    if path_or_aumid.contains('!') && !path_or_aumid.contains('\\') {
-        return apps
-            .iter()
-            .find(|app| app.path.eq_ignore_ascii_case(path_or_aumid))
-            .map(|app| app.name.clone());
-    }
-    if let Some(family) = package_family_from_windows_apps_path(path_or_aumid) {
-        let prefix = format!("{}!", family.to_lowercase());
-        if let Some(name) = unique(
-            apps.iter()
-                .filter(|app| app.path.to_lowercase().starts_with(&prefix))
-                .map(|app| app.name.as_str())
-                .collect(),
-        ) {
-            return Some(name);
-        }
-    }
-    let exe = std::path::Path::new(path_or_aumid).file_name()?.to_str()?;
-    unique(
-        apps.iter()
-            .filter(|app| {
-                app.executable
-                    .as_deref()
-                    .is_some_and(|e| e.eq_ignore_ascii_case(exe))
-            })
-            .map(|app| app.name.as_str())
-            .collect(),
-    )
-}
-
-/// Label for a running or tray app: its Start menu name when known, else the
-/// executable's own description, else its file name.
-pub(crate) fn app_display_name(exe_path: &str, aumid: Option<&str>) -> String {
-    aumid
-        .filter(|id| id.contains('!'))
-        .and_then(installed_app_name)
-        .or_else(|| installed_app_name(exe_path))
-        .unwrap_or_else(|| unsafe { friendly_process_name(exe_path) })
 }
 
 /// Friendly name for an executable: the shell's `FileDescription` from version
@@ -2609,10 +1715,14 @@ pub async fn set_app_mute(pid: u32, muted: bool) -> Result<(), String> {
 /// Reports the on-screen bounds of the expanded mixer panel (overlay CSS px)
 /// so the mouse hook keeps forwarding cursor events while it is open.
 #[tauri::command]
-pub fn set_volume_mixer_rect(x: f64, y: f64, width: f64, height: f64) {
+pub fn set_volume_mixer_rect(app: AppHandle, x: f64, y: f64, width: f64, height: f64) {
     if let Ok(mut rect) = VOLUME_MIXER_RECT.lock() {
         *rect = Some((x, y, width, height));
     }
+    // The mixer renders inside the overlay: opening it demands the window.
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = ensure_overlay_window(&app);
+    });
 }
 
 #[tauri::command]
@@ -2672,22 +1782,6 @@ pub async fn restart_bloom(handle: AppHandle) {
     handle.restart();
 }
 
-#[tauri::command]
-pub async fn close_window(hwnd: isize) {
-    tauri::async_runtime::spawn_blocking(move || unsafe {
-        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
-        let hwnd = HWND(hwnd as *mut _);
-        let _ = PostMessageW(
-            Some(hwnd),
-            WM_CLOSE,
-            windows::Win32::Foundation::WPARAM(0),
-            windows::Win32::Foundation::LPARAM(0),
-        );
-    })
-    .await
-    .unwrap_or_default();
-}
-
 fn re_register_appbars(app: &AppHandle, _settings: &HashMap<String, serde_json::Value>) {
     // Reconcile the notch from the live mode: a scale change alters the
     // reserved strip height, and peek/smart must never hold a reservation.
@@ -2743,21 +1837,10 @@ pub fn settings_file_readable(app: AppHandle) -> bool {
     })
 }
 
-
-
-// ── Radio helpers — Windows Runtime Windows.Devices.Radios ───────────────────
-// Replaces PowerShell -ExecutionPolicy Bypass scripts for WiFi/Bluetooth state.
-
-#[tauri::command]
-pub fn get_volume() -> f32 {
-    crate::state::CURRENT_VOLUME.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.0
-}
-
-/// Live volume and mute state of the default render endpoint, also refreshing
-/// the cache `get_volume` reads. The system worker only emits `volume-change`
-/// when the value differs from its last poll, and its first poll happens before
-/// the overlay webview can register listeners, so HUDs must seed themselves
-/// with this instead of the cached default.
+/// Live volume and mute state of the default render endpoint. The system worker
+/// only emits `volume-change` when the value differs from its last poll, and its
+/// first poll happens before the overlay webview can register listeners, so HUDs
+/// must seed themselves with this instead of a cached default.
 #[tauri::command]
 pub async fn get_volume_state() -> Result<VolumeChangeEvent, String> {
     tauri::async_runtime::spawn_blocking(|| unsafe {
@@ -3405,113 +2488,8 @@ mod settings_import_tests {
 }
 
 #[cfg(test)]
-mod restore_rect_tests {
-    use super::*;
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::Graphics::Gdi::MONITORINFO;
-
-    fn rect(left: i32, top: i32, w: i32, h: i32) -> RECT {
-        RECT {
-            left,
-            top,
-            right: left + w,
-            bottom: top + h,
-        }
-    }
-
-    fn monitor(screen: RECT, work: RECT) -> MONITORINFO {
-        MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            rcMonitor: screen,
-            rcWork: work,
-            dwFlags: 0,
-        }
-    }
-
-    #[test]
-    fn converts_with_each_monitors_own_reservation() {
-        // Primary with no reservation; a secondary to its right with a 60px
-        // bar along its top, so its workspace origin is 60px below its screen
-        // origin.
-        let primary = monitor(rect(0, 0, 2880, 1800), rect(0, 0, 2880, 1800));
-        let secondary = monitor(rect(2880, 0, 1920, 1080), rect(2880, 60, 1920, 1020));
-        assert_eq!(workspace_offset(&primary, false), (0, 0));
-        assert_eq!(workspace_offset(&secondary, false), (0, 60));
-
-        // A 945x200 stub restored on the secondary keeps its width (over a
-        // third of 1920) and gets two thirds of the height, 680. Centered in
-        // the work area that is (3367, 230) on screen, (3367, 170) in that
-        // monitor's workspace coordinates.
-        let stub = rect(-32000, -32000, 945, 200);
-        assert_eq!(
-            restore_rect_on_monitor(stub, &secondary, false),
-            rect(3367, 170, 945, 680)
-        );
-        // On the primary, screen and workspace coordinates coincide.
-        assert_eq!(
-            restore_rect_on_monitor(stub, &primary, false),
-            rect(480, 300, 1920, 1200)
-        );
-    }
-
-    #[test]
-    fn keeps_tool_windows_in_screen_coordinates() {
-        let secondary = monitor(rect(2880, 0, 1920, 1080), rect(2960, 0, 1840, 1080));
-        assert_eq!(workspace_offset(&secondary, true), (0, 0));
-        let stub = rect(-32000, -32000, 945, 200);
-        // Centered in the work area right of an 80px bar along the left edge,
-        // and returned in screen coordinates.
-        assert_eq!(
-            restore_rect_on_monitor(stub, &secondary, true),
-            rect(3407, 180, 945, 720)
-        );
-    }
-
-    #[test]
-    fn keeps_a_usable_size_and_centers_it() {
-        let work = rect(0, 0, 2880, 1800);
-        assert_eq!(
-            on_screen_restore_rect(rect(-32000, -32000, 1200, 800), work),
-            rect(840, 500, 1200, 800)
-        );
-    }
-
-    #[test]
-    fn replaces_a_stub_size_with_two_thirds_of_the_work_area() {
-        // A Windows Terminal left at its minimum size at the parking spot.
-        let work = rect(0, 0, 2880, 1800);
-        assert_eq!(
-            on_screen_restore_rect(rect(-32000, -32000, 945, 200), work),
-            rect(480, 300, 1920, 1200)
-        );
-    }
-
-    #[test]
-    fn shrinks_an_oversized_window_to_the_work_area_of_its_monitor() {
-        let work = rect(2880, 100, 1920, 980);
-        assert_eq!(
-            on_screen_restore_rect(rect(-32000, -32000, 3000, 2000), work),
-            work
-        );
-    }
-}
-
-#[cfg(test)]
 mod pwa_icon_tests {
     use super::*;
-
-    #[test]
-    fn bloom_launch_targets_reuse_the_running_settings_window() {
-        let identifier = "com.sehaz.bloom";
-        assert!(is_bloom_launch_target(identifier, identifier));
-        assert!(is_bloom_launch_target("bloom-settings", identifier));
-        assert!(is_bloom_launch_target(
-            "C:\\Users\\test\\AppData\\Local\\bloom\\bloom.exe",
-            identifier
-        ));
-        assert!(!is_bloom_launch_target("C:\\Apps\\Discord.exe", identifier));
-        assert!(!is_bloom_launch_target("com.other.app", identifier));
-    }
 
     #[test]
     fn aumid_detection() {
@@ -3613,33 +2591,6 @@ mod pwa_icon_tests {
         );
         assert_eq!(image_size_score(Path::new("C:\\x\\icon.png")), 0);
     }
-
-
-
-
-}
-
-#[tauri::command]
-pub async fn get_tray_apps() -> Vec<crate::tray::TrayApp> {
-    tauri::async_runtime::spawn_blocking(crate::tray::enumerate)
-        .await
-        .unwrap_or_default()
-}
-
-#[tauri::command]
-pub async fn show_tray_context_menu(tray_id: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || crate::tray::interact(&tray_id, true))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-
-
-#[tauri::command]
-pub async fn activate_tray_icon(tray_id: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || crate::tray::interact(&tray_id, false))
-        .await
-        .map_err(|e| e.to_string())?
 }
 
 static EPHEMERAL_PROMPTER_NOTES: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());

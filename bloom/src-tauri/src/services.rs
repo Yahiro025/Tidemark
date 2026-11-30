@@ -19,8 +19,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetWindowLongW, GetWindowThreadProcessId, IsWindowVisible, SetWindowsHookExW,
-    GWL_EXSTYLE, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MOUSEMOVE, WS_EX_APPWINDOW,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    GWL_EXSTYLE, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MOUSEMOVE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT,
 };
 use wmi::{COMLibrary, WMIConnection};
 
@@ -28,6 +28,62 @@ fn overlay_enabled(app: &AppHandle, key: &str) -> bool {
     crate::utils::get_setting_str(app, key)
         .map(|v| v != "false")
         .unwrap_or(true)
+}
+
+/// Which OSD demanded the overlay while it did not exist yet.
+#[derive(Clone, Copy)]
+enum PendingOsd {
+    Volume,
+    Brightness,
+    Controls,
+}
+
+/// The demand that is building the overlay. The page cannot hear the event that
+/// caused the build, so it is replayed once the page has mounted.
+static PENDING_OSD: Mutex<Option<PendingOsd>> = Mutex::new(None);
+
+/// Demand the lazily created overlay before an OSD it renders. Free once the
+/// window exists; the first demand builds it on this worker thread.
+fn show_overlay_for_osd(app: &AppHandle, pending: PendingOsd) {
+    if app.get_webview_window("overlay").is_some() {
+        return;
+    }
+    *PENDING_OSD.lock().unwrap_or_else(|e| e.into_inner()) = Some(pending);
+    let _ = crate::commands::ensure_overlay_window(app);
+}
+
+/// Re-emit the OSD that created a fresh overlay. Runs from the page-load hook,
+/// after a short settle so the page's listeners are registered.
+pub(crate) fn replay_pending_osd(app: &AppHandle) {
+    let Some(pending) = PENDING_OSD.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        match pending {
+            PendingOsd::Volume => {
+                let _ = app.emit(
+                    "volume-change",
+                    VolumeChangeEvent {
+                        volume: CURRENT_VOLUME.load(Ordering::Relaxed) as f32 / 100.0,
+                        is_muted: CURRENT_MUTED.load(Ordering::Relaxed),
+                    },
+                );
+            }
+            PendingOsd::Brightness => {
+                let _ = app.emit(
+                    "brightness-change",
+                    BrightnessChangeEvent {
+                        brightness: CURRENT_BRIGHTNESS.load(Ordering::Relaxed),
+                    },
+                );
+            }
+            PendingOsd::Controls => {
+                let _ = app.emit("controls-edge-hover", true);
+            }
+        }
+    });
 }
 
 /// Windows' own media type, read once per session poll. A missing or failed
@@ -348,9 +404,7 @@ pub fn setup_window_change_hook(app_handle: AppHandle) {
                             let size_ok = match crate::taskbar::anchor_size()
                                 .or_else(crate::taskbar::restore_size)
                             {
-                                Some((w, h)) => {
-                                    rc.right - rc.left == w && rc.bottom - rc.top == h
-                                }
+                                Some((w, h)) => rc.right - rc.left == w && rc.bottom - rc.top == h,
                                 None => true,
                             };
                             rc.left != tx || rc.top != ty || !size_ok
@@ -455,80 +509,82 @@ unsafe extern "system" fn window_change_event_proc(
     _ms_event_time: u32,
 ) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-    if hwnd.0.is_null() {
-        return;
-    }
+        if hwnd.0.is_null() {
+            return;
+        }
 
-    // WinEvent reports child controls under a valid parent HWND too. Their
-    // create/show/hide activity is not an app-window change and can otherwise
-    // queue hundreds of dock rescans during slider interaction.
-    if id_object != 0 || id_child != 0 {
-        return;
-    }
-    crate::myfinder::event(hwnd);
+        // WinEvent reports child controls under a valid parent HWND too. Their
+        // create/show/hide activity is not an app-window change and can otherwise
+        // queue hundreds of dock rescans during slider interaction.
+        if id_object != 0 || id_child != 0 {
+            return;
+        }
+        crate::myfinder::event(hwnd);
 
-    // A top-level window appeared/disappeared (or focus moved): capture UI
-    // state may have changed. Cheap flag; the worker thread does the scan.
-    {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
-        };
-        if event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_HIDE || event == EVENT_OBJECT_DESTROY
+        // A top-level window appeared/disappeared (or focus moved): capture UI
+        // state may have changed. Cheap flag; the worker thread does the scan.
         {
-            CAPTURE_RECHECK.store(true, Ordering::Relaxed);
-        }
-    }
-
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetClassNameA, GetWindowLongW, GetWindowThreadProcessId, IsWindow, GWL_EXSTYLE,
-        WS_EX_TOOLWINDOW,
-    };
-
-    if !IsWindow(Some(hwnd)).as_bool() {
-        // A destroyed window is no longer queryable, but the dock still needs
-        // to remove its app. Other notifications with an invalid HWND are stale.
-        if event != windows::Win32::UI::WindowsAndMessaging::EVENT_OBJECT_DESTROY {
-            return;
-        }
-    } else {
-        // Windows recreates its native volume/brightness flyout during slider
-        // changes. It is not a taskbar app.
-        let mut class_name = [0u8; 256];
-        let len = GetClassNameA(hwnd, &mut class_name);
-        if &class_name[..len as usize] == b"NativeHWNDHost"
-            || &class_name[..len as usize] == b"#32768"
-        {
-            return;
-        }
-
-        // Skip tool windows (docks, trays, etc.) and our own process.
-        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
-            return;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == std::process::id() {
-            return;
-        }
-    }
-
-    // Debounce bursts: closing a window (especially a UWP app) emits several
-    // show/hide/destroy events within milliseconds. Every event stores its
-    // timestamp and schedules an emit; only the newest one actually fires, so
-    // the final state of a burst is always reported. Dropping the trailing
-    // events would leave closed apps visible in the dock.
-    let now = crate::utils::get_now_ms();
-    LAST_WINDOW_CHANGE_MS.store(now, Ordering::Relaxed);
-
-    if let Some(app_handle) = WINDOW_CHANGE_APP_HANDLE.get().cloned() {
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-            if LAST_WINDOW_CHANGE_MS.load(Ordering::Relaxed) == now {
-                let _ = app_handle.emit("windows-changed", ());
+            use windows::Win32::UI::WindowsAndMessaging::{
+                EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
+            };
+            if event == EVENT_OBJECT_SHOW
+                || event == EVENT_OBJECT_HIDE
+                || event == EVENT_OBJECT_DESTROY
+            {
+                CAPTURE_RECHECK.store(true, Ordering::Relaxed);
             }
-        });
-    }
+        }
+
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetClassNameA, GetWindowLongW, GetWindowThreadProcessId, IsWindow, GWL_EXSTYLE,
+            WS_EX_TOOLWINDOW,
+        };
+
+        if !IsWindow(Some(hwnd)).as_bool() {
+            // A destroyed window is no longer queryable, but the dock still needs
+            // to remove its app. Other notifications with an invalid HWND are stale.
+            if event != windows::Win32::UI::WindowsAndMessaging::EVENT_OBJECT_DESTROY {
+                return;
+            }
+        } else {
+            // Windows recreates its native volume/brightness flyout during slider
+            // changes. It is not a taskbar app.
+            let mut class_name = [0u8; 256];
+            let len = GetClassNameA(hwnd, &mut class_name);
+            if &class_name[..len as usize] == b"NativeHWNDHost"
+                || &class_name[..len as usize] == b"#32768"
+            {
+                return;
+            }
+
+            // Skip tool windows (docks, trays, etc.) and our own process.
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+                return;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == std::process::id() {
+                return;
+            }
+        }
+
+        // Debounce bursts: closing a window (especially a UWP app) emits several
+        // show/hide/destroy events within milliseconds. Every event stores its
+        // timestamp and schedules an emit; only the newest one actually fires, so
+        // the final state of a burst is always reported. Dropping the trailing
+        // events would leave closed apps visible in the dock.
+        let now = crate::utils::get_now_ms();
+        LAST_WINDOW_CHANGE_MS.store(now, Ordering::Relaxed);
+
+        if let Some(app_handle) = WINDOW_CHANGE_APP_HANDLE.get().cloned() {
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+                if LAST_WINDOW_CHANGE_MS.load(Ordering::Relaxed) == now {
+                    let _ = app_handle.emit("windows-changed", ());
+                }
+            });
+        }
     }));
 }
 
@@ -1024,35 +1080,6 @@ fn setup_media_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                             hide_osd("bloom-volume-overlay-enabled");
                         }
                         (SystemCommand::SetVolume(_), None) => {}
-                        (SystemCommand::MediaPlayPause, _) => {
-                            if let Some(ref mgr) = manager {
-                                if let Ok(session) = mgr.GetCurrentSession() {
-                                    let _ = session.TryTogglePlayPauseAsync();
-                                }
-                            }
-                        }
-                        (SystemCommand::MediaNext, _) => {
-                            if let Some(ref mgr) = manager {
-                                if let Ok(session) = mgr.GetCurrentSession() {
-                                    let _ = session.TrySkipNextAsync();
-                                }
-                            }
-                        }
-                        (SystemCommand::MediaPrevious, _) => {
-                            if let Some(ref mgr) = manager {
-                                if let Ok(session) = mgr.GetCurrentSession() {
-                                    let _ = session.TrySkipPreviousAsync();
-                                }
-                            }
-                        }
-                        (SystemCommand::MediaSeek(position_ms), _) => {
-                            if let Some(ref mgr) = manager {
-                                if let Ok(session) = mgr.GetCurrentSession() {
-                                    let ticks = position_ms * 10_000;
-                                    let _ = session.TryChangePlaybackPositionAsync(ticks);
-                                }
-                            }
-                        }
                         (SystemCommand::ToggleVisibility(visible), _) => {
                             let _ = handle_system.emit("visibility-change", visible);
                             if let Some(w) = handle_system.get_webview_window("bottom-corners") {
@@ -1074,6 +1101,8 @@ fn setup_media_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                             last_muted = is_muted;
                             crate::state::CURRENT_VOLUME
                                 .store((vol * 100.0) as u32, Ordering::Relaxed);
+                            crate::state::CURRENT_MUTED.store(is_muted, Ordering::Relaxed);
+                            show_overlay_for_osd(&handle_system, PendingOsd::Volume);
                             let _ = handle_system.emit(
                                 "volume-change",
                                 VolumeChangeEvent {
@@ -1102,8 +1131,9 @@ fn setup_media_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
 										.ok()
 										.and_then(|p| p.PlaybackStatus().ok())
 										== Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
-                                    if let Ok(props) =
-                                        session.TryGetMediaPropertiesAsync().and_then(|op| op.join())
+                                    if let Ok(props) = session
+                                        .TryGetMediaPropertiesAsync()
+                                        .and_then(|op| op.join())
                                     {
                                         let title = props.Title().unwrap_or_default().to_string();
                                         if !title.is_empty() {
@@ -1575,6 +1605,7 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                 }
                 last_brightness = brightness;
                 CURRENT_BRIGHTNESS.store(brightness, Ordering::Relaxed);
+                show_overlay_for_osd(&handle_brightness, PendingOsd::Brightness);
                 let _ = handle_brightness
                     .emit("brightness-change", BrightnessChangeEvent { brightness });
             }
@@ -1591,6 +1622,7 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                     if brightness != last_brightness {
                         last_brightness = brightness;
                         CURRENT_BRIGHTNESS.store(brightness, Ordering::Relaxed);
+                        show_overlay_for_osd(&handle_brightness, PendingOsd::Brightness);
                         let _ = handle_brightness
                             .emit("brightness-change", BrightnessChangeEvent { brightness });
                     }
@@ -1730,46 +1762,48 @@ fn set_physical_monitors_brightness(brightness: u32) {
             lparam: LPARAM,
         ) -> BOOL {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-            let brightness = lparam.0 as u32;
-            #[repr(C)]
-            #[derive(Clone, Copy)]
-            struct PHYSICAL_MONITOR {
-                h_physical_monitor: usize,
-                sz_physical_monitor_description: [u16; 128],
-            }
-            #[link(name = "dxva2")]
-            extern "system" {
-                fn GetNumberOfPhysicalMonitorsFromHMONITOR(
-                    hMonitor: HMONITOR,
-                    pdwNumberOfPhysicalMonitors: *mut u32,
-                ) -> BOOL;
-                fn GetPhysicalMonitorsFromHMONITOR(
-                    hMonitor: HMONITOR,
-                    dwPhysicalMonitorArraySize: u32,
-                    pPhysicalMonitorArray: *mut PHYSICAL_MONITOR,
-                ) -> BOOL;
-                fn DestroyPhysicalMonitors(
-                    dwPhysicalMonitorArraySize: u32,
-                    pPhysicalMonitorArray: *mut PHYSICAL_MONITOR,
-                ) -> BOOL;
-                fn SetMonitorBrightness(hMonitor: usize, dwNewBrightness: u32) -> BOOL;
-            }
-
-            let mut count = 0u32;
-            if GetNumberOfPhysicalMonitorsFromHMONITOR(hmonitor, &mut count).as_bool() && count > 0
-            {
-                let mut monitors = vec![std::mem::zeroed::<PHYSICAL_MONITOR>(); count as usize];
-                if GetPhysicalMonitorsFromHMONITOR(hmonitor, count, monitors.as_mut_ptr()).as_bool()
-                {
-                    for mon in &monitors {
-                        if mon.h_physical_monitor != 0 {
-                            let _ = SetMonitorBrightness(mon.h_physical_monitor, brightness);
-                        }
-                    }
-                    let _ = DestroyPhysicalMonitors(count, monitors.as_mut_ptr());
+                let brightness = lparam.0 as u32;
+                #[repr(C)]
+                #[derive(Clone, Copy)]
+                struct PHYSICAL_MONITOR {
+                    h_physical_monitor: usize,
+                    sz_physical_monitor_description: [u16; 128],
                 }
-            }
-            true.into()
+                #[link(name = "dxva2")]
+                extern "system" {
+                    fn GetNumberOfPhysicalMonitorsFromHMONITOR(
+                        hMonitor: HMONITOR,
+                        pdwNumberOfPhysicalMonitors: *mut u32,
+                    ) -> BOOL;
+                    fn GetPhysicalMonitorsFromHMONITOR(
+                        hMonitor: HMONITOR,
+                        dwPhysicalMonitorArraySize: u32,
+                        pPhysicalMonitorArray: *mut PHYSICAL_MONITOR,
+                    ) -> BOOL;
+                    fn DestroyPhysicalMonitors(
+                        dwPhysicalMonitorArraySize: u32,
+                        pPhysicalMonitorArray: *mut PHYSICAL_MONITOR,
+                    ) -> BOOL;
+                    fn SetMonitorBrightness(hMonitor: usize, dwNewBrightness: u32) -> BOOL;
+                }
+
+                let mut count = 0u32;
+                if GetNumberOfPhysicalMonitorsFromHMONITOR(hmonitor, &mut count).as_bool()
+                    && count > 0
+                {
+                    let mut monitors = vec![std::mem::zeroed::<PHYSICAL_MONITOR>(); count as usize];
+                    if GetPhysicalMonitorsFromHMONITOR(hmonitor, count, monitors.as_mut_ptr())
+                        .as_bool()
+                    {
+                        for mon in &monitors {
+                            if mon.h_physical_monitor != 0 {
+                                let _ = SetMonitorBrightness(mon.h_physical_monitor, brightness);
+                            }
+                        }
+                        let _ = DestroyPhysicalMonitors(count, monitors.as_mut_ptr());
+                    }
+                }
+                true.into()
             }))
             .unwrap_or(BOOL(0))
         }
@@ -2252,54 +2286,54 @@ pub(crate) fn is_capture_ui_window_identity(
 /// the way even if the capture window isn't recognised as fullscreen.
 unsafe extern "system" fn capture_ui_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
-    let found = &mut *(lparam.0 as *mut bool);
-    if *found {
-        return BOOL(0);
-    }
-    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-        return BOOL(1);
-    }
-
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if pid != 0 && pid == std::process::id() {
-        return BOOL(1);
-    }
-
-    let mut process_image_path = None;
-    if pid != 0 {
-        if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-            let mut buf = [0u16; 512];
-            let mut len = buf.len() as u32;
-            if QueryFullProcessImageNameW(
-                handle,
-                PROCESS_NAME_WIN32,
-                windows::core::PWSTR(buf.as_mut_ptr()),
-                &mut len,
-            )
-            .is_ok()
-            {
-                process_image_path = Some(String::from_utf16_lossy(&buf[..len as usize]));
-            }
-            let _ = CloseHandle(handle);
+        use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+        let found = &mut *(lparam.0 as *mut bool);
+        if *found {
+            return BOOL(0);
         }
-    }
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
 
-    if is_capture_ui_window_identity(true, false, false, process_image_path.as_deref(), "") {
-        *found = true;
-        return BOOL(1);
-    }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 && pid == std::process::id() {
+            return BOOL(1);
+        }
 
-    use windows::Win32::UI::WindowsAndMessaging::GetClassNameA;
-    let mut class_buf = [0u8; 256];
-    let len = GetClassNameA(hwnd, &mut class_buf);
-    let class = std::str::from_utf8(&class_buf[..len as usize]).unwrap_or("");
-    if is_capture_ui_window_identity(true, false, false, None, class) {
-        *found = true;
-    }
+        let mut process_image_path = None;
+        if pid != 0 {
+            if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let mut buf = [0u16; 512];
+                let mut len = buf.len() as u32;
+                if QueryFullProcessImageNameW(
+                    handle,
+                    PROCESS_NAME_WIN32,
+                    windows::core::PWSTR(buf.as_mut_ptr()),
+                    &mut len,
+                )
+                .is_ok()
+                {
+                    process_image_path = Some(String::from_utf16_lossy(&buf[..len as usize]));
+                }
+                let _ = CloseHandle(handle);
+            }
+        }
 
-    BOOL(1)
+        if is_capture_ui_window_identity(true, false, false, process_image_path.as_deref(), "") {
+            *found = true;
+            return BOOL(1);
+        }
+
+        use windows::Win32::UI::WindowsAndMessaging::GetClassNameA;
+        let mut class_buf = [0u8; 256];
+        let len = GetClassNameA(hwnd, &mut class_buf);
+        let class = std::str::from_utf8(&class_buf[..len as usize]).unwrap_or("");
+        if is_capture_ui_window_identity(true, false, false, None, class) {
+            *found = true;
+        }
+
+        BOOL(1)
     }))
     .unwrap_or(BOOL(0))
 }
@@ -2655,8 +2689,8 @@ fn update_main_interaction(
         // A held left button means a possible OS drag: OLE cannot hit-test a
         // click-through window, so the drag stays interactive while it is
         // over a painted box. A hidden MyDockFinder bar does not count.
-        is_click_interactive = inside
-            && (notch_visible || (drag_held && (!finder.available || !finder_hidden)));
+        is_click_interactive =
+            inside && (notch_visible || (drag_held && (!finder.available || !finder_hidden)));
         if inside && notch_visible {
             is_notch_hovered = true;
             MH_TOPBAR_EXPIRY_MS.store(now + 500, Ordering::Relaxed);
@@ -2740,18 +2774,19 @@ unsafe extern "system" fn mouse_hook_proc(
     lparam: LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-    if code >= 0 && wparam.0 == WM_MOUSEMOVE as usize && !SHUTTING_DOWN.load(Ordering::Relaxed) {
-        let cursor = (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt;
-        queue_cursor(cursor);
-        MOUSE_HOOK_LAST_EVENT_MS.store(hook_tick_ms(), Ordering::Relaxed);
-    }
-    // Start closes itself on the press of a click outside it, the dock's
-    // Start button included, before that click reaches Bloom. The hook sees
-    // the press first, so it records whether Start was open for the click to
-    // use. A cheap foreground check, and only on presses.
-    if code >= 0 && wparam.0 == WM_LBUTTONDOWN as usize {
-        START_OPEN_AT_PRESS.store(crate::commands::is_start_menu_open(), Ordering::Relaxed);
-    }
+        if code >= 0 && wparam.0 == WM_MOUSEMOVE as usize && !SHUTTING_DOWN.load(Ordering::Relaxed)
+        {
+            let cursor = (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt;
+            queue_cursor(cursor);
+            MOUSE_HOOK_LAST_EVENT_MS.store(hook_tick_ms(), Ordering::Relaxed);
+        }
+        // Start closes itself on the press of a click outside it, the dock's
+        // Start button included, before that click reaches Bloom. The hook sees
+        // the press first, so it records whether Start was open for the click to
+        // use. A cheap foreground check, and only on presses.
+        if code >= 0 && wparam.0 == WM_LBUTTONDOWN as usize {
+            START_OPEN_AT_PRESS.store(crate::commands::is_start_menu_open(), Ordering::Relaxed);
+        }
     }));
     CallNextHookEx(None, code, wparam, lparam)
 }
@@ -2794,8 +2829,7 @@ fn process_mouse_position(app_handle: &AppHandle, cursor: windows::Win32::Founda
             if let Ok(Some(monitor)) = app_handle.primary_monitor() {
                 let pos = *monitor.position();
                 let size = *monitor.size();
-                *MH_CACHED_MON_POS.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some((pos.x, pos.y));
+                *MH_CACHED_MON_POS.lock().unwrap_or_else(|e| e.into_inner()) = Some((pos.x, pos.y));
                 *MH_CACHED_MON_SIZE.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some((size.width, size.height));
                 MH_LAST_MONITOR_UPDATE_MS.store(now, Ordering::Relaxed);
@@ -2867,6 +2901,9 @@ fn process_mouse_position(app_handle: &AppHandle, cursor: windows::Win32::Founda
             let prev = MH_LAST_CONTROLS_EDGE_HOVER.load(Ordering::Relaxed);
             let new_val = if final_hover { 1 } else { 0 };
             if prev != new_val {
+                if final_hover {
+                    show_overlay_for_osd(app_handle, PendingOsd::Controls);
+                }
                 let _ = app_handle.emit("controls-edge-hover", final_hover);
                 MH_LAST_CONTROLS_EDGE_HOVER.store(new_val, Ordering::Relaxed);
             }
@@ -2921,291 +2958,6 @@ fn process_mouse_position(app_handle: &AppHandle, cursor: windows::Win32::Founda
                 // Every update, as for the notch and dock.
                 if let Ok(hwnd) = ov_win.hwnd() {
                     set_click_through(hwnd, should_ignore);
-                }
-            }
-        }
-    }
-}
-
-pub fn trigger_app_scan() {
-    if IS_SCANNING.load(Ordering::Relaxed) {
-        return;
-    }
-    IS_SCANNING.store(true, Ordering::Relaxed);
-
-    std::thread::spawn(|| {
-        use windows::Win32::System::Com::{
-            CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
-        };
-        use windows::Win32::UI::Shell::{
-            FOLDERID_AppsFolder, IEnumIDList, ILCombine, ILFree, IShellFolder, SHGetDesktopFolder,
-            SHGetKnownFolderIDList, SHGetNameFromIDList, SIGDN_DESKTOPABSOLUTEPARSING,
-            SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIGDN_URL,
-        };
-        let mut apps = Vec::new();
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            // Use a scope to ensure COM objects are dropped before CoUninitialize
-            {
-                if let Ok(pidl_apps) = SHGetKnownFolderIDList(&FOLDERID_AppsFolder, 0, None) {
-                    if let Ok(desktop) = SHGetDesktopFolder() {
-                        if let Ok(apps_folder) =
-                            desktop.BindToObject::<_, IShellFolder>(pidl_apps, None)
-                        {
-                            let mut enum_id: Option<IEnumIDList> = None;
-                            let res = apps_folder.EnumObjects(
-                                HWND(std::ptr::null_mut()),
-                                (windows::Win32::UI::Shell::SHCONTF_FOLDERS.0
-                                    | windows::Win32::UI::Shell::SHCONTF_NONFOLDERS.0)
-                                    as u32,
-                                &mut enum_id,
-                            );
-
-                            if res.is_ok() {
-                                if let Some(enum_id) = enum_id {
-                                    // Must be a real array the enumerator can write into;
-                                    // `&mut [pidl_item]` would write into a temporary copy.
-                                    let mut pidl_buf: [*mut windows::Win32::UI::Shell::Common::ITEMIDLIST; 1] =
-										[std::ptr::null_mut()];
-                                    let mut fetched = 0;
-                                    while enum_id.Next(&mut pidl_buf, Some(&mut fetched)).is_ok()
-                                        && fetched > 0
-                                    {
-                                        let pidl_item = pidl_buf[0];
-                                        pidl_buf[0] = std::ptr::null_mut();
-                                        if pidl_item.is_null() {
-                                            continue;
-                                        }
-
-                                        // Child PIDLs from EnumObjects are relative; SHGetNameFromIDList
-                                        // needs an absolute PIDL, otherwise every call fails with E_INVALIDARG.
-                                        let absolute_pidl = ILCombine(
-                                            Some(pidl_apps as *const _),
-                                            Some(pidl_item as *const _),
-                                        );
-                                        if absolute_pidl.is_null() {
-                                            CoTaskMemFree(Some(pidl_item as *const _));
-                                            continue;
-                                        }
-
-                                        let name = if let Ok(n_ptr) =
-                                            SHGetNameFromIDList(absolute_pidl, SIGDN_NORMALDISPLAY)
-                                        {
-                                            let s = String::from_utf16_lossy(
-                                                windows::core::PCWSTR(n_ptr.0).as_wide(),
-                                            );
-                                            CoTaskMemFree(Some(n_ptr.0 as *const _));
-                                            s
-                                        } else {
-                                            "Unknown".to_string()
-                                        };
-
-                                        // Parsing name: a full exe path for Win32 apps, an
-                                        // AppUserModelID for packaged apps (Store/UWP/PWAs).
-                                        let path = if let Ok(p_ptr) = SHGetNameFromIDList(
-                                            absolute_pidl,
-                                            SIGDN_DESKTOPABSOLUTEPARSING,
-                                        ) {
-                                            let s = String::from_utf16_lossy(
-                                                windows::core::PCWSTR(p_ptr.0).as_wide(),
-                                            );
-                                            CoTaskMemFree(Some(p_ptr.0 as *const _));
-                                            s
-                                        } else if let Ok(p_ptr) =
-                                            SHGetNameFromIDList(absolute_pidl, SIGDN_FILESYSPATH)
-                                        {
-                                            let s = String::from_utf16_lossy(
-                                                windows::core::PCWSTR(p_ptr.0).as_wide(),
-                                            );
-                                            CoTaskMemFree(Some(p_ptr.0 as *const _));
-                                            s
-                                        } else if let Ok(p_ptr) =
-                                            SHGetNameFromIDList(absolute_pidl, SIGDN_URL)
-                                        {
-                                            let s = String::from_utf16_lossy(
-                                                windows::core::PCWSTR(p_ptr.0).as_wide(),
-                                            );
-                                            CoTaskMemFree(Some(p_ptr.0 as *const _));
-                                            s
-                                        } else {
-                                            name.clone()
-                                        };
-
-                                        if is_launchable_entry(&name, &path) {
-                                            // AUMIDs have no executable of their own; storing the
-                                            // whole id here would make exe-name matching think any
-                                            // browser window belongs to this app.
-                                            let executable =
-                                                if path.contains('\\') || path.contains('/') {
-                                                    std::path::Path::new(&path)
-                                                        .file_name()
-                                                        .and_then(|n| n.to_str())
-                                                        .map(|s| s.to_string())
-                                                } else {
-                                                    None
-                                                };
-                                            apps.push(AppInfo {
-                                                name,
-                                                path,
-                                                icon: None,
-                                                is_running: false,
-                                                hwnd: None,
-                                                executable,
-                                                all_hwnds: None,
-                                            });
-                                        }
-                                        ILFree(Some(absolute_pidl as *const _));
-                                        CoTaskMemFree(Some(pidl_item as *const _));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    CoTaskMemFree(Some(pidl_apps as *const _));
-                }
-            } // Close COM scope
-            CoUninitialize();
-        }
-
-        // Scan Start Menu .lnk shortcuts (depth-limited, no .exe scanning)
-        // This catches Win32 apps that FOLDERID_AppsFolder may miss
-        let mut start_menu_dirs: Vec<String> = Vec::new();
-        if let Ok(programdata) = std::env::var("PROGRAMDATA") {
-            start_menu_dirs.push(format!(
-                r"{}\Microsoft\Windows\Start Menu\Programs",
-                programdata
-            ));
-        }
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            start_menu_dirs.push(format!(
-                r"{}\Microsoft\Windows\Start Menu\Programs",
-                appdata
-            ));
-        }
-
-        // Shortcut resolution uses IShellLinkW, which needs COM on this thread.
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
-        for dir in &start_menu_dirs {
-            let root = std::path::Path::new(dir);
-            if root.exists() {
-                collect_shortcuts(root, &mut apps, 0);
-            }
-        }
-        unsafe {
-            CoUninitialize();
-        }
-
-        if let Some(c) = INSTALLED_APPS_CACHE.get() {
-            if let Ok(mut lock) = c.lock() {
-                *lock = apps;
-            }
-        }
-        IS_SCANNING.store(false, Ordering::Relaxed);
-        // Pinned dock items saved under their executable's name pick up their
-        // Start menu name once this list exists (see refresh_pinned_names).
-        if let Some(app) = crate::state::DISPLAY_MONITOR_HANDLE.get() {
-            let _ = app.emit("installed-apps-updated", ());
-        }
-    });
-}
-
-/// Filters out shell entries that are not real launchable apps (web links,
-/// documents, protocol handlers, helpers) so the add-app list stays clean.
-fn is_launchable_entry(name: &str, path: &str) -> bool {
-    if name.is_empty() || name == "Unknown" || is_helper_name(name) {
-        return false;
-    }
-    let lower = path.to_lowercase();
-    if lower.is_empty() {
-        return false;
-    }
-    if lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("file:")
-        || lower.starts_with("steam:")
-        || lower.starts_with("::{")
-        || (lower.starts_with("shell:") && !lower.starts_with("shell:appsfolder"))
-    {
-        return false;
-    }
-    true
-}
-
-/// Companion/helper entries nobody pins: uninstallers, installers, help and
-/// documentation, troubleshooters. Matched on whole words only — substring
-/// matching would nuke legit names like "Helper" or "Remover".
-fn is_helper_name(name: &str) -> bool {
-    const HELPER_WORDS: &[&str] = &[
-        "uninstall",
-        "uninstaller",
-        "installer",
-        "setup",
-        "help",
-        "readme",
-        "manual",
-        "documentation",
-        "troubleshoot",
-        "troubleshooting",
-        "repair",
-    ];
-    let lower = name.to_lowercase();
-    if lower.contains("release notes") {
-        return true;
-    }
-    lower
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|token| HELPER_WORDS.contains(&token))
-}
-
-fn collect_shortcuts(dir: &std::path::Path, apps: &mut Vec<AppInfo>, depth: i32) {
-    if depth > 3 {
-        return;
-    }
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                collect_shortcuts(&path, apps, depth + 1);
-            } else if path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
-            {
-                let name = path.file_stem().unwrap().to_string_lossy().to_string();
-                if is_helper_name(&name) || name.starts_with("Install") {
-                    continue;
-                }
-
-                // Keep the .lnk itself: its args identify PWAs and arguments must be
-                // passed through when launching. The resolved target is stored as the
-                // executable name so pinned entries still match running windows.
-                let path_str = path.to_string_lossy().to_string();
-                let executable =
-                    crate::utils::resolve_shortcut(&path_str).and_then(|(target, _args)| {
-                        let file = std::path::Path::new(&target)
-                            .file_name()
-                            .and_then(|n| n.to_str())?
-                            .to_string();
-                        // UWP shortcuts launch explorer.exe with a shell:AppsFolder argument;
-                        // storing that would wrongly match File Explorer windows.
-                        if file.eq_ignore_ascii_case("explorer.exe") {
-                            None
-                        } else {
-                            Some(file)
-                        }
-                    });
-
-                if !apps.iter().any(|a| a.name == name || a.path == path_str) {
-                    apps.push(AppInfo {
-                        name,
-                        path: path_str,
-                        icon: None,
-                        is_running: false,
-                        hwnd: None,
-                        executable,
-                        all_hwnds: None,
-                    });
                 }
             }
         }
@@ -3294,12 +3046,7 @@ fn main_anchor_target(main_win: &tauri::WebviewWindow) -> Option<(i32, i32)> {
         .map(|(w, _)| w)
         .or_else(|| main_win.outer_size().ok().map(|size| size.width as i32))?;
     let rc = primary_monitor_rc()?;
-    Some(notch_top_left(
-        rc.left,
-        rc.top,
-        rc.right - rc.left,
-        width,
-    ))
+    Some(notch_top_left(rc.left, rc.top, rc.right - rc.left, width))
 }
 
 /// The visible top-level frame: `WebviewWindow::hwnd()` can resolve to a
@@ -3318,22 +3065,22 @@ fn main_frame_hwnd() -> Option<windows::Win32::Foundation::HWND> {
         }
         unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-            let ctx = &mut *(lp.0 as *mut Ctx);
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == ctx.pid && IsWindowVisible(hwnd).as_bool() {
-                let mut cls = [0u16; 64];
-                let cn = GetClassNameW(hwnd, &mut cls) as usize;
-                if String::from_utf16_lossy(&cls[..cn]) == "Tauri Window" {
-                    let mut t = [0u16; 128];
-                    let tn = GetWindowTextW(hwnd, &mut t) as usize;
-                    if String::from_utf16_lossy(&t[..tn]) == "bloom" {
-                        ctx.found = hwnd;
-                        return BOOL(0);
+                let ctx = &mut *(lp.0 as *mut Ctx);
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid == ctx.pid && IsWindowVisible(hwnd).as_bool() {
+                    let mut cls = [0u16; 64];
+                    let cn = GetClassNameW(hwnd, &mut cls) as usize;
+                    if String::from_utf16_lossy(&cls[..cn]) == "Tauri Window" {
+                        let mut t = [0u16; 128];
+                        let tn = GetWindowTextW(hwnd, &mut t) as usize;
+                        if String::from_utf16_lossy(&t[..tn]) == "bloom" {
+                            ctx.found = hwnd;
+                            return BOOL(0);
+                        }
                     }
                 }
-            }
-            BOOL(1)
+                BOOL(1)
             }))
             .unwrap_or(BOOL(0))
         }
@@ -3350,26 +3097,54 @@ fn main_frame_hwnd() -> Option<windows::Win32::Foundation::HWND> {
     }
 }
 
+/// What the last `main_appbar` line described. The pin retries every two
+/// seconds and on every cursor-driven hook pass; logging each identical result
+/// made this event 99% of `diagnostics.log`, so a tick only logs a change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MainAppbarLogSnapshot {
+    resolved_hwnds: String,
+    target: (i32, i32),
+    before: (i32, i32, i32, i32),
+    after: (i32, i32, i32, i32),
+    ok: bool,
+}
+
+/// Change-only gate for the pin log. One lock covers the whole decision so two
+/// threads cannot both see a change and write the same line twice.
+#[derive(Default)]
+pub(crate) struct MainAppbarLogGate {
+    last: Mutex<Option<MainAppbarLogSnapshot>>,
+}
+
+impl MainAppbarLogGate {
+    /// True on the first tick and whenever the result differs from the last
+    /// logged one: resolved HWNDs, target, before/after rects, or status.
+    pub(crate) fn should_log(&self, snapshot: &MainAppbarLogSnapshot) -> bool {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if last.as_ref() == Some(snapshot) {
+            return false;
+        }
+        *last = Some(snapshot.clone());
+        true
+    }
+}
+
+static MAIN_APPBAR_LOG_GATE: MainAppbarLogGate = MainAppbarLogGate {
+    last: Mutex::new(None),
+};
+
 fn pin_main_to_monitor_top(
     main_win: &tauri::WebviewWindow,
     hwnd: windows::Win32::Foundation::HWND,
 ) {
     // hwnd() may resolve to a child host rather than the visible frame —
     // pin the frame we can enumerate, falling back to the root ancestor.
+    let raw_hwnd = hwnd;
     let enum_hwnd = main_frame_hwnd();
     let root_hwnd = unsafe {
         use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
         GetAncestor(hwnd, GA_ROOT)
     };
-    crate::diagnostics::record(
-        "main_appbar",
-        &format!(
-            "hwnd-resolve: raw={:p} root={:p} enum={:?}",
-            hwnd.0,
-            root_hwnd.0,
-            enum_hwnd.map(|h| format!("{:p}", h.0)),
-        ),
-    );
     let hwnd = enum_hwnd.unwrap_or_else(|| {
         if root_hwnd.0.is_null() {
             hwnd
@@ -3411,21 +3186,29 @@ fn pin_main_to_monitor_top(
         );
         let mut after = windows::Win32::Foundation::RECT::default();
         let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut after);
-        crate::diagnostics::record(
-            "main_appbar",
-            &format!(
-                "pin: hwnd={:p} target={x},{y} ok={ok:?} before={},{}-{},{} after={},{}-{},{}",
-                hwnd.0,
-                before.left,
-                before.top,
-                before.right,
-                before.bottom,
-                after.left,
-                after.top,
-                after.right,
-                after.bottom,
+        let snapshot = MainAppbarLogSnapshot {
+            resolved_hwnds: format!(
+                "raw={:p} root={:p} enum={:?}",
+                raw_hwnd.0,
+                root_hwnd.0,
+                enum_hwnd.map(|h| format!("{:p}", h.0)),
             ),
-        );
+            target: (x, y),
+            before: (before.left, before.top, before.right, before.bottom),
+            after: (after.left, after.top, after.right, after.bottom),
+            ok: ok.is_ok(),
+        };
+        if MAIN_APPBAR_LOG_GATE.should_log(&snapshot) {
+            let (bl, bt, br, bb) = snapshot.before;
+            let (al, at, ar, ab) = snapshot.after;
+            crate::diagnostics::record(
+                "main_appbar",
+                &format!(
+                    "pin: hwnd={:p} target={x},{y} ok={:?} before={bl},{bt}-{br},{bb} after={al},{at}-{ar},{ab} resolve: {}",
+                    hwnd.0, snapshot.ok, snapshot.resolved_hwnds,
+                ),
+            );
+        }
     }
 }
 
@@ -3831,244 +3614,6 @@ pub fn apply_main_appbar_mode(app: &AppHandle, reserve: bool) {
     }
 }
 
-/// True when a top-level dialog is a Windows property sheet, detected by its
-/// tab-control child. This is locale-independent, unlike matching the
-/// "Properties" window title.
-unsafe fn dialog_has_tab_control(hwnd: HWND) -> bool {
-    unsafe extern "system" fn child_proc(child: HWND, lparam: LPARAM) -> BOOL {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-        let found = &mut *(lparam.0 as *mut bool);
-        let mut class_name = [0u8; 64];
-        let len = windows::Win32::UI::WindowsAndMessaging::GetClassNameA(child, &mut class_name);
-        if std::str::from_utf8(&class_name[..len as usize]).unwrap_or("") == "SysTabControl32" {
-            *found = true;
-            return BOOL(0);
-        }
-        BOOL(1)
-        }))
-        .unwrap_or(BOOL(0))
-    }
-
-    let mut found = false;
-    let _ = windows::Win32::UI::WindowsAndMessaging::EnumChildWindows(
-        Some(hwnd),
-        Some(child_proc),
-        LPARAM(&mut found as *mut bool as isize),
-    );
-    found
-}
-
-/// True if another window that is on screen owns `hwnd`.
-unsafe fn has_visible_owner(hwnd: HWND) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindow, GW_OWNER};
-    GetWindow(hwnd, GW_OWNER)
-        .is_ok_and(|owner| !owner.is_invalid() && IsWindowVisible(owner).as_bool())
-}
-
-pub unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-    let apps = &mut *(lparam.0 as *mut Vec<AppInfo>);
-
-    if IsWindowVisible(hwnd).as_bool() {
-        // DWM-cloaked windows are not actually on screen: closed/suspended UWP
-        // apps keep a cloaked frame alive, and windows on other virtual desktops
-        // are shell-cloaked. Neither belongs in the dock. IsWindowVisible stays
-        // true for them, so this needs the DWM check.
-        {
-            let mut cloaked = 0u32;
-            let size = std::mem::size_of::<u32>() as u32;
-            if windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
-                hwnd,
-                windows::Win32::Graphics::Dwm::DWMWA_CLOAKED,
-                &mut cloaked as *mut _ as *mut _,
-                size,
-            )
-            .is_ok()
-                && cloaked != 0
-            {
-                return true.into();
-            }
-        }
-
-        let mut text = [0u16; 512];
-        let len = windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(hwnd, &mut text);
-        if len > 0 {
-            let title = String::from_utf16_lossy(&text[..len as usize]);
-
-            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-
-            // Basic filter for top-level app windows
-            // We include windows without captions if they don't have the ToolWindow style,
-            // as many games and modern apps (like Spotify/Valorant) lack WS_CAPTION.
-            if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
-                return true.into();
-            }
-
-            // Dialogs such as Find or Save As belong to the window that owns
-            // them, as on the taskbar, so they don't show as windows of their
-            // own. Some frameworks give the real main window a hidden owner;
-            // those, and windows that ask for a taskbar button, still show.
-            if (ex_style & WS_EX_APPWINDOW.0) == 0 && has_visible_owner(hwnd) {
-                return true.into();
-            }
-
-            // Filter out system containers and background stuff
-            if title == "Program Manager" || title == "Bloom" || title == "Bloom Dock" {
-                return true.into();
-            }
-
-            let mut process_id = 0u32;
-            GetWindowThreadProcessId(hwnd, Some(&mut process_id));
-
-            if let Ok(process_handle) =
-                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id)
-            {
-                let mut path_buf = [0u16; 1024];
-                let mut path_len = path_buf.len() as u32;
-                if QueryFullProcessImageNameW(
-                    process_handle,
-                    PROCESS_NAME_WIN32,
-                    windows::core::PWSTR(path_buf.as_mut_ptr()),
-                    &mut path_len,
-                )
-                .is_ok()
-                {
-                    let path = String::from_utf16_lossy(&path_buf[..path_len as usize]);
-                    let lowercase_path = path.to_lowercase();
-
-                    let mut class_name = [0u8; 256];
-                    let class_len = windows::Win32::UI::WindowsAndMessaging::GetClassNameA(
-                        hwnd,
-                        &mut class_name,
-                    );
-                    let window_class =
-                        std::str::from_utf8(&class_name[..class_len as usize]).unwrap_or("");
-
-                    // Explorer hosts folder windows (CabinetWClass/ExploreWClass) and
-                    // shell property sheets (`#32770` dialogs that contain a tab
-                    // control). Both are tracked so the Properties window shows up
-                    // under the File Explorer dock item.
-                    let is_explorer_window = window_class == "CabinetWClass"
-                        || window_class == "ExploreWClass"
-                        || (window_class == "#32770" && dialog_has_tab_control(hwnd));
-
-                    // Filter out Bloom itself (except the Settings window) and some common background processes
-                    if (lowercase_path.contains("bloom.exe") && title != "Settings")
-                        || lowercase_path.contains("conhost.exe")
-                        || (lowercase_path.contains("explorer.exe") && !is_explorer_window)
-                        || lowercase_path.contains("shellexperiencehost.exe")
-                        || lowercase_path.contains("searchhost.exe")
-                        || lowercase_path.contains("textinputhost.exe")
-                        || (lowercase_path.contains("applicationframehost.exe")
-                            && window_class != "ApplicationFrameWindow")
-                    {
-                        let _ = CloseHandle(process_handle);
-                        return true.into();
-                    }
-
-                    let name = Path::new(&path)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(&title)
-                        .replace(".exe", "");
-
-                    let exe_name = Path::new(&path)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(|s| s.to_string());
-
-                    // The visible top-level window of a UWP app is the
-                    // ApplicationFrameWindow owned by ApplicationFrameHost.exe; the
-                    // app's own Windows.UI.Core.CoreWindow is a separate top-level
-                    // window and not the one users interact with. The frame carries
-                    // the title and package identity, so track it and skip the inner
-                    // core window to avoid duplicate dock items.
-                    let is_uwp_core_window = window_class == "Windows.UI.Core.CoreWindow";
-                    let is_uwp_frame = window_class == "ApplicationFrameWindow";
-
-                    let is_browser_host = lowercase_path.contains("msedge.exe")
-                        || lowercase_path.contains("chrome.exe")
-                        || lowercase_path.contains("brave.exe");
-
-                    // A browser window and an installed PWA running under the same
-                    // browser can share a title, so the title alone cannot tell them
-                    // apart. The window's AppUserModelID can: PWA windows carry a web
-                    // app id (or a package id for Store-installed PWAs), while regular
-                    // browser windows only carry the browser itself ("MSEdge", "Chrome",
-                    // "Brave", ...). A missing id falls back to the title so unusual
-                    // hosts keep the previous behaviour.
-                    let window_aumid = if is_uwp_frame
-                        || lowercase_path.contains("\\windowsapps\\")
-                        || is_browser_host
-                    {
-                        crate::utils::get_window_app_user_model_id(hwnd)
-                    } else {
-                        None
-                    };
-                    let is_browser_pwa = is_browser_host
-                        && window_aumid
-                            .as_deref()
-                            .is_some_and(crate::commands::is_browser_pwa_aumid);
-
-                    let final_name = if ((is_browser_host
-                        && (is_browser_pwa || window_aumid.is_none()))
-                        || name == "ApplicationFrameHost"
-                        || name == "SystemSettings")
-                        && !title.is_empty()
-                    {
-                        // Extract a cleaner name from the window title for host processes (PWAs, UWP apps)
-                        title
-                            .split(" - ")
-                            .next()
-                            .map(|s| s.trim())
-                            .unwrap_or(&title)
-                            .to_string()
-                    } else if name == "explorer" && title.is_empty() {
-                        "File Explorer".to_string()
-                    } else {
-                        // The Start menu name ("WhatsApp", "LocalSend") rather than
-                        // the executable's ("WhatsApp.Root", "localsend_app").
-                        crate::commands::app_display_name(&path, window_aumid.as_deref())
-                    };
-
-                    // Only avoid adding the exact same window handle (HWND) multiple times
-                    let already_exists = apps.iter().any(|a| a.hwnd == Some(hwnd.0 as isize));
-
-                    if !already_exists && !is_uwp_core_window {
-                        // Packaged apps (Store/UWP/PWAs) expose their package identity on the
-                        // window. Using it as the path makes pinned shell-app entries match
-                        // their running windows and gives the icon code an exact AUMID.
-                        let path = if is_uwp_frame
-                            || lowercase_path.contains("\\windowsapps\\")
-                            || is_browser_host
-                        {
-                            match window_aumid {
-                                Some(aumid) if aumid.contains('!') => aumid,
-                                _ => path,
-                            }
-                        } else {
-                            path
-                        };
-                        apps.push(AppInfo {
-                            name: final_name,
-                            path,
-                            icon: None,
-                            is_running: true,
-                            hwnd: Some(hwnd.0 as isize),
-                            executable: exe_name,
-                            all_hwnds: None,
-                        });
-                    }
-                }
-                let _ = CloseHandle(process_handle);
-            }
-        }
-    }
-    true.into()
-    }))
-    .unwrap_or(BOOL(0))
-}
-
 pub fn unregister_appbar_native(hwnd: HWND) {
     unsafe {
         use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_REMOVE, APPBARDATA};
@@ -4161,99 +3706,99 @@ unsafe extern "system" fn display_monitor_proc(
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-    use windows::Win32::Foundation::LRESULT;
-    use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::Win32::Foundation::LRESULT;
+        use windows::Win32::UI::WindowsAndMessaging::*;
 
-    const WM_DISPLAYCHANGE: u32 = 0x007E;
-    const WM_POWERBROADCAST: u32 = 0x0218;
-    const PBT_APMPOWERSTATUSCHANGE: u32 = 0x000A;
-    const PBT_APMRESUMESUSPEND: u32 = 0x0007;
-    const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
-    const WM_SETTINGCHANGE: u32 = 0x001A;
+        const WM_DISPLAYCHANGE: u32 = 0x007E;
+        const WM_POWERBROADCAST: u32 = 0x0218;
+        const PBT_APMPOWERSTATUSCHANGE: u32 = 0x000A;
+        const PBT_APMRESUMESUSPEND: u32 = 0x0007;
+        const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
+        const WM_SETTINGCHANGE: u32 = 0x001A;
 
-    if msg != 0 && msg == TASKBAR_CREATED_MESSAGE.load(Ordering::Relaxed) {
-        // Explorer has rebuilt its AppBar list. A primary-monitor DPI change
-        // can send the same broadcast, so re-register in either case.
-        MAIN_APPBAR_REGISTERED.store(false, Ordering::Relaxed);
-        if let Some(app_handle) = DISPLAY_MONITOR_HANDLE.get() {
-            let ah = app_handle.clone();
-            tauri::async_runtime::spawn(async move {
-                for delay in [300, 1200] {
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
-                    if SHUTTING_DOWN.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    refresh_taskbar_owner();
-                    reposition_all_windows(&ah);
-                }
-            });
-        }
-        return LRESULT(0);
-    }
-
-    match msg {
-        WM_DISPLAYCHANGE => {
-            let now = get_now_ms();
-            let last = LAST_DISPLAY_CHANGE_MS.load(Ordering::Relaxed);
-            if now - last > 500 {
-                LAST_DISPLAY_CHANGE_MS.store(now, Ordering::Relaxed);
-                if let Some(app_handle) = DISPLAY_MONITOR_HANDLE.get() {
-                    let ah = app_handle.clone();
-                    tauri::async_runtime::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        if msg != 0 && msg == TASKBAR_CREATED_MESSAGE.load(Ordering::Relaxed) {
+            // Explorer has rebuilt its AppBar list. A primary-monitor DPI change
+            // can send the same broadcast, so re-register in either case.
+            MAIN_APPBAR_REGISTERED.store(false, Ordering::Relaxed);
+            if let Some(app_handle) = DISPLAY_MONITOR_HANDLE.get() {
+                let ah = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    for delay in [300, 1200] {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        if SHUTTING_DOWN.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        refresh_taskbar_owner();
                         reposition_all_windows(&ah);
-                    });
-                }
+                    }
+                });
             }
-            LRESULT(0)
+            return LRESULT(0);
         }
-        WM_POWERBROADCAST => {
-            let pw = wparam.0 as u32;
-            if pw == PBT_APMPOWERSTATUSCHANGE || pw == PBT_APMRESUMESUSPEND {
+
+        match msg {
+            WM_DISPLAYCHANGE => {
                 let now = get_now_ms();
                 let last = LAST_DISPLAY_CHANGE_MS.load(Ordering::Relaxed);
-                if now - last > 1000 {
+                if now - last > 500 {
                     LAST_DISPLAY_CHANGE_MS.store(now, Ordering::Relaxed);
                     if let Some(app_handle) = DISPLAY_MONITOR_HANDLE.get() {
                         let ah = app_handle.clone();
                         tauri::async_runtime::spawn(async move {
-                            // Longer delay for wake from sleep to allow display to fully initialize
-                            let delay = if pw == PBT_APMRESUMESUSPEND { 500 } else { 300 };
-                            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                             reposition_all_windows(&ah);
                         });
                     }
                 }
+                LRESULT(0)
             }
-            LRESULT(0)
-        }
-        WM_DWMCOLORIZATIONCOLORCHANGED | WM_SETTINGCHANGE => {
-            if let Some(app_handle) = DISPLAY_MONITOR_HANDLE.get() {
-                let color_hex = if let Some(c) = crate::commands::get_windows_accent_color() {
-                    c
-                } else {
-                    let mut color = 0u32;
-                    let mut opaque = windows::core::BOOL(0);
-                    if windows::Win32::Graphics::Dwm::DwmGetColorizationColor(
-                        &mut color,
-                        &mut opaque,
-                    )
-                    .is_ok()
-                    {
-                        let r = ((color >> 16) & 0xff) as u8;
-                        let g = ((color >> 8) & 0xff) as u8;
-                        let b = (color & 0xff) as u8;
-                        format!("#{:02x}{:02x}{:02x}", r, g, b)
-                    } else {
-                        "#0078d4".to_string()
+            WM_POWERBROADCAST => {
+                let pw = wparam.0 as u32;
+                if pw == PBT_APMPOWERSTATUSCHANGE || pw == PBT_APMRESUMESUSPEND {
+                    let now = get_now_ms();
+                    let last = LAST_DISPLAY_CHANGE_MS.load(Ordering::Relaxed);
+                    if now - last > 1000 {
+                        LAST_DISPLAY_CHANGE_MS.store(now, Ordering::Relaxed);
+                        if let Some(app_handle) = DISPLAY_MONITOR_HANDLE.get() {
+                            let ah = app_handle.clone();
+                            tauri::async_runtime::spawn(async move {
+                                // Longer delay for wake from sleep to allow display to fully initialize
+                                let delay = if pw == PBT_APMRESUMESUSPEND { 500 } else { 300 };
+                                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                                reposition_all_windows(&ah);
+                            });
+                        }
                     }
-                };
-                let _ = app_handle.emit("system-accent-changed", color_hex);
+                }
+                LRESULT(0)
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+            WM_DWMCOLORIZATIONCOLORCHANGED | WM_SETTINGCHANGE => {
+                if let Some(app_handle) = DISPLAY_MONITOR_HANDLE.get() {
+                    let color_hex = if let Some(c) = crate::commands::get_windows_accent_color() {
+                        c
+                    } else {
+                        let mut color = 0u32;
+                        let mut opaque = windows::core::BOOL(0);
+                        if windows::Win32::Graphics::Dwm::DwmGetColorizationColor(
+                            &mut color,
+                            &mut opaque,
+                        )
+                        .is_ok()
+                        {
+                            let r = ((color >> 16) & 0xff) as u8;
+                            let g = ((color >> 8) & 0xff) as u8;
+                            let b = (color & 0xff) as u8;
+                            format!("#{:02x}{:02x}{:02x}", r, g, b)
+                        } else {
+                            "#0078d4".to_string()
+                        }
+                    };
+                    let _ = app_handle.emit("system-accent-changed", color_hex);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
     }))
     .unwrap_or(windows::Win32::Foundation::LRESULT(0))
 }
@@ -4351,11 +3896,12 @@ fn recover_from_webview_failure(handle: &AppHandle) {
 mod tests {
     use super::{
         classify_window_overlap, controls_card_physical_rect, in_top_edge_band_for_bounds,
-        is_capture_ui_window_identity, is_helper_name, is_launchable_entry, is_primary_monitor,
-        is_start_menu_process_path, lyrics_lookup_eligible_for, native_lyrics_lookup_eligible,
-        notch_mode_is_fixed, notch_mode_reserves_work_area, notch_top_left, pack_cursor,
-        parse_notch_edge_delay_ms, parse_notch_mode, right_edge_band, step_top_edge_dwell,
-        unpack_cursor, EmittedInfo, MediaInfo, NativeTrackKeys, NotchMode, TOP_EDGE_DWELL_MS,
+        is_capture_ui_window_identity, is_primary_monitor, is_start_menu_process_path,
+        lyrics_lookup_eligible_for, native_lyrics_lookup_eligible, notch_mode_is_fixed,
+        notch_mode_reserves_work_area, notch_top_left, pack_cursor, parse_notch_edge_delay_ms,
+        parse_notch_mode, right_edge_band, step_top_edge_dwell, unpack_cursor, EmittedInfo,
+        MainAppbarLogGate, MainAppbarLogSnapshot, MediaInfo, NativeTrackKeys, NotchMode,
+        TOP_EDGE_DWELL_MS,
     };
 
     #[test]
@@ -4409,6 +3955,41 @@ mod tests {
         assert!(!right_edge_band(pt(7, 500), pos, size));
         assert!(!right_edge_band(pt(1911, 500), pos, size));
         assert!(!right_edge_band(pt(1919, 1081), pos, size));
+    }
+
+    /// The pin runs every two seconds and on every cursor pass. Only a changed
+    /// result may reach diagnostics.log, or one run fills the whole file.
+    #[test]
+    fn main_appbar_logs_on_change_only() {
+        let gate = MainAppbarLogGate::default();
+        let snapshot = MainAppbarLogSnapshot {
+            resolved_hwnds: "raw=0x1 root=0x1 enum=Some(\"0x1\")".into(),
+            target: (960, 0),
+            before: (960, 0, 3840, 84),
+            after: (960, 0, 3840, 84),
+            ok: true,
+        };
+        let mut logs = 0;
+        for _ in 0..100 {
+            if gate.should_log(&snapshot) {
+                logs += 1;
+            }
+        }
+        assert_eq!(logs, 1, "identical ticks must log once, not per tick");
+
+        let mut moved = snapshot.clone();
+        moved.after = (960, 24, 3840, 108);
+        if gate.should_log(&moved) {
+            logs += 1;
+        }
+        assert_eq!(logs, 2, "a changed rect must log once more");
+
+        for _ in 0..100 {
+            if gate.should_log(&moved) {
+                logs += 1;
+            }
+        }
+        assert_eq!(logs, 2, "no further logs while the result is unchanged");
     }
 
     #[test]
@@ -4658,24 +4239,6 @@ mod tests {
         assert_eq!(notch_top_left(1920, 0, 2560, 2560), (1920, 0));
         // Window wider than the monitor clamps at the monitor's left edge.
         assert_eq!(notch_top_left(0, 0, 1536, 2000), (0, 0));
-    }
-
-    #[test]
-    fn helper_shortcuts_are_not_launchable() {
-        assert!(is_helper_name("Uninstall Brave"));
-        assert!(is_helper_name("7-Zip Help"));
-        assert!(is_helper_name("Readme"));
-        assert!(is_helper_name("Get Help"));
-        // Whole-word matching: legit names containing helper words survive.
-        assert!(!is_helper_name("Helper"));
-        assert!(!is_helper_name("Photo Remover"));
-        assert!(!is_helper_name("7-Zip File Manager"));
-        assert!(!is_helper_name("Brave"));
-        assert!(!is_launchable_entry("Docs", "https://example.com"));
-        assert!(is_launchable_entry(
-            "Brave",
-            "C:\\Program Files\\Brave\\brave.exe"
-        ));
     }
 
     fn media_info(track_key: &str, eligible: bool) -> MediaInfo {

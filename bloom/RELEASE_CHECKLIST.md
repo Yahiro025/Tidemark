@@ -13,11 +13,6 @@ silently. Run this checklist for every release, every time.
   - [ ] volume/brightness overlays and per-app mixer
   - [ ] Settings → About: "Check for Updates" reaches the network without erroring
   - [ ] tray → Quit restores the native taskbar (and no crash flag is left behind)
-- [ ] Updater channel health: `bun scripts/verify-updater.mjs v<current>` passes.
-      This fetches `latest.json` and every installer the way the app does, within
-      the app's own `CHECK_TIMEOUT_SECS` budget (`src-tauri/src/updater.rs`). If it
-      fails on the release machine, users on similar networks cannot update —
-      fix the manifest/network path before tagging.
 - [ ] Any network/timeout change was tested against a degraded connection, not
       just a fast one. Update paths must tolerate slow GitHub routes (SYN retries
       alone can take ~21 s).
@@ -29,7 +24,6 @@ silently. Run this checklist for every release, every time.
 
 ## 3. After the workflow
 
-- [ ] `bun scripts/verify-updater.mjs vX.Y.Z` passes.
 - [ ] **N‑1 install smoke test**: on a machine still running the previous
       version, click Settings → About → Check for Updates. It must find the new
       version. Auto-install waits ~24 h by design (`MIN_AUTO_INSTALL_AGE_SECS`),

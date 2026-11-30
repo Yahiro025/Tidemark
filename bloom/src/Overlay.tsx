@@ -1,11 +1,10 @@
 import { StrictMode, useState, useEffect, useRef, useCallback, useLayoutEffect, useMemo } from "react";
 import { createRoot } from "react-dom/client";
 import { motion, AnimatePresence } from "framer-motion";
-import { listen, emit } from "@tauri-apps/api/event";
+import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { useSettingsSync } from "./hooks/useSettingsSync";
 import { useTrailingThrottle } from "./hooks/useTrailingThrottle";
-import { getVersion } from "@tauri-apps/api/app";
 import { reloadIfMirrorWasStale } from "./hooks/settingsMirror";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { MixerIcon, SpeakerIcon } from "./icons";
@@ -579,10 +578,8 @@ function OverlayApp() {
 		return initTheme();
 	}, []);
 
-	type Mode = "idle" | "controls" | "splash" | "updating";
+	type Mode = "idle" | "controls";
 	const [mode, setMode] = useState<Mode>("idle");
-	const [updateStatus, setUpdateStatus] = useState<string>("checking");
-	const [updateProgress, setUpdateProgress] = useState(0);
 
 	// Volume state
 	const [volume, setVolume] = useState(0.5);
@@ -610,7 +607,6 @@ function OverlayApp() {
 	);
 	const timeoutRef = useRef<any>(null);
 	const hideWindowTimeoutRef = useRef<any>(null);
-	const splashActiveRef = useRef(false);
 	const mixerExpandedRef = useRef(false);
 
 	const resetHideTimeout = useCallback(() => {
@@ -619,7 +615,7 @@ function OverlayApp() {
 		if (mixerExpandedRef.current) return;
 		if (timeoutRef.current) clearTimeout(timeoutRef.current);
 		timeoutRef.current = setTimeout(() => {
-			if (!splashActiveRef.current) setMode("idle");
+			setMode("idle");
 		}, 2000);
 	}, []);
 
@@ -652,60 +648,13 @@ function OverlayApp() {
 			.catch(() => {});
 	}, []);
 
-	// ── Splash Detection ──
-	useEffect(() => {
-		const firstRun = localStorage.getItem("bloom-first-run") === null;
-		const storedVersion = localStorage.getItem("bloom-app-version");
-
-		const showSplash = (version?: string) => {
-			splashActiveRef.current = true;
-			setMode("splash");
-			invoke("set_splash_fullscreen", { fullscreen: true });
-			if (version) localStorage.setItem("bloom-app-version", version);
-			setTimeout(() => emit("splash-done"), 2800);
-		};
-
-		// First run or old version without version key — splash immediately
-		if (firstRun || storedVersion === null) {
-			showSplash();
-			// Still try to store the version in the background
-			getVersion()
-				.then((v) => localStorage.setItem("bloom-app-version", v))
-				.catch(() => {});
-			return;
-		}
-
-		// Has version key — check if it matches
-		getVersion()
-			.then((currentVersion) => {
-				if (storedVersion !== currentVersion) {
-					showSplash(currentVersion);
-				} else {
-					emit("splash-done");
-				}
-			})
-			.catch(() => {
-				// Version check failed — let bloom start
-				emit("splash-done");
-			});
-	}, []);
-
-	const onSplashComplete = useCallback(() => {
-		localStorage.setItem("bloom-first-run", "done");
-		setTimeout(() => {
-			splashActiveRef.current = false;
-			setMode("idle");
-			invoke("set_splash_fullscreen", { fullscreen: false });
-		}, 300);
-	}, []);
-
 	// ── Event Listeners ──
 	useEffect(() => {
 		const preventContext = (e: MouseEvent) => e.preventDefault();
 		document.addEventListener("contextmenu", preventContext);
 
 		const volPromise = listen("volume-change", (event: any) => {
-			if (splashActiveRef.current || !volumeOverlayEnabled) return;
+			if (!volumeOverlayEnabled) return;
 			invoke("hide_native_osd");
 			const { volume: newVolume, is_muted } = event.payload;
 			setVolume(newVolume);
@@ -720,7 +669,7 @@ function OverlayApp() {
 			const revealable =
 				(volumeOverlayEnabled && volumeEdgeEnabled) ||
 				(brightnessOverlayEnabled && brightnessEdgeEnabled);
-			if (splashActiveRef.current || !revealable) return;
+			if (!revealable) return;
 			if (event.payload) {
 				setMode("controls");
 				if (timeoutRef.current) clearTimeout(timeoutRef.current);
@@ -734,7 +683,7 @@ function OverlayApp() {
 		});
 
 		const brightPromise = listen("brightness-change", (event: any) => {
-			if (splashActiveRef.current || !brightnessOverlayEnabled) return;
+			if (!brightnessOverlayEnabled) return;
 			invoke("hide_native_osd");
 			const { brightness: newBrightness } = event.payload;
 			setBrightness(newBrightness);
@@ -742,30 +691,10 @@ function OverlayApp() {
 			resetHideTimeout();
 		});
 
-		const autoUpdatePromise = listen<{ status: string; progress?: number }>(
-			"auto-update-status",
-			(event) => {
-				const { status, progress } = event.payload;
-				setUpdateStatus(status);
-				if (progress !== undefined) setUpdateProgress(progress);
-
-				if (status === "checking" || status === "downloading" || status === "installing") {
-					splashActiveRef.current = true;
-					setMode("updating");
-					invoke("set_splash_fullscreen", { fullscreen: true });
-				} else if (status === "done") {
-					splashActiveRef.current = false;
-					setMode("idle");
-					invoke("set_splash_fullscreen", { fullscreen: false });
-				}
-			}
-		);
-
 		return () => {
 			volPromise.then((fn) => fn());
 			controlsEdgePromise.then((fn) => fn());
 			brightPromise.then((fn) => fn());
-			autoUpdatePromise.then((fn) => fn());
 			document.removeEventListener("contextmenu", preventContext);
 		};
 	}, [
@@ -786,7 +715,6 @@ function OverlayApp() {
 
 	// Side effects: reset overlay mode to idle when overlay is disabled
 	useEffect(() => {
-		if (splashActiveRef.current) return;
 		if (!volumeOverlayEnabled && !brightnessOverlayEnabled && mode === "controls") {
 			setMode("idle");
 		}
@@ -817,10 +745,7 @@ function OverlayApp() {
 			}
 		};
 
-		// Don't manage window visibility during splash — Rust handles it
-		if (mode !== "splash" && !splashActiveRef.current) {
-			syncWindow();
-		}
+		syncWindow();
 
 		return () => {
 			if (hideWindowTimeoutRef.current) clearTimeout(hideWindowTimeoutRef.current);
@@ -862,18 +787,11 @@ function OverlayApp() {
 
 	// Collapse the mixer only after the notch's exit animation finishes (see
 	// onExitComplete on AnimatePresence) so an open panel retracts as one
-	// surface. Splash/update modes unmount the overlay without an exit, so
-	// reset there instead; otherwise the mixer would reopen expanded.
+	// surface; otherwise the mixer would reopen expanded.
 	const collapseMixer = useCallback(() => {
 		mixerExpandedRef.current = false;
 		setMixerExpanded(false);
 	}, []);
-
-	useEffect(() => {
-		if ((mode === "splash" || mode === "updating") && mixerExpanded) {
-			collapseMixer();
-		}
-	}, [mode, mixerExpanded, collapseMixer]);
 
 	// ── Brightness Controls ──
 	const sendBrightness = useTrailingThrottle((newBrightness: number) => {
@@ -898,18 +816,13 @@ function OverlayApp() {
 	);
 
 	// Clip the full-screen overlay to what it draws (see window_region.rs).
-	// The splashes cover the screen. Otherwise the controls card has a home
-	// zone on the right edge at its full size, so a card scaling in from the
-	// edge is never clipped; with the mixer open the zone spans the widest
-	// panel, which grows leftward. The card and panel are measured on top,
-	// padded for their shadows.
+	// The controls card has a home zone on the right edge at its full size, so
+	// a card scaling in from the edge is never clipped; with the mixer open
+	// the zone spans the widest panel, which grows leftward. The card and
+	// panel are measured on top, padded for their shadows.
 	useEffect(() => {
 		const width = window.innerWidth;
 		const height = window.innerHeight;
-		if (mode === "splash" || mode === "updating") {
-			sendOverlayRegion([{ x: 0, y: 0, width, height }]);
-			return;
-		}
 		const pad = 24 * scale;
 		const cardHeight = HUD_CARD_HEIGHT * scale;
 		const rightWidth =
@@ -933,96 +846,39 @@ function OverlayApp() {
 
 	return (
 		<div className="overlay-container">
-			{/* Splash Screen */}
-			<AnimatePresence>
-				{mode === "splash" && (
-					<motion.div
-						className="splash-screen"
-						initial={{ opacity: 1 }}
-						exit={{ opacity: 0 }}
-						transition={{ duration: 0.3 }}
-					>
-						<motion.img
-							src="/bloom.png"
-							className="splash-logo"
-							draggable={false}
-							initial={{ scale: 0, opacity: 0, rotate: 0 }}
-							animate={{
-								scale: [0, 1.1, 1, 1.2, 1, 1, 0.2],
-								opacity: [0, 1, 1, 1, 1, 1, 0],
-								rotate: [0, 0, 0, 0, 0, 540, 1080]
-							}}
-							transition={{
-								duration: 3.2,
-								times: [0, 0.17, 0.3, 0.43, 0.56, 0.78, 1],
-								ease: ["easeOut", "easeInOut", "easeInOut", "easeInOut", "linear", "linear"]
-							}}
-							onAnimationComplete={onSplashComplete}
-						/>
-					</motion.div>
-				)}
-			</AnimatePresence>
-
-			{/* Auto-Update Splash */}
-			<AnimatePresence>
-				{mode === "updating" && (
-					<motion.div
-						className="update-splash"
-						initial={{ opacity: 0 }}
-						animate={{ opacity: 1 }}
-						exit={{ opacity: 0 }}
-						transition={{ duration: 0.3 }}
-					>
-						<img src="/bloom.png" className="update-splash-logo" alt="Bloom" />
-						<p className="update-splash-text">
-							{updateStatus === "checking" && "Checking for updates..."}
-							{updateStatus === "downloading" && `Downloading update... ${updateProgress}%`}
-							{updateStatus === "installing" && "Installing update..."}
-						</p>
-						{updateStatus === "downloading" && (
-							<div className="update-progress-bar">
-								<div className="update-progress-fill" style={{ width: `${updateProgress}%` }} />
-							</div>
-						)}
-					</motion.div>
-				)}
-			</AnimatePresence>
-
 			{/* Volume / Brightness Overlay */}
-			{mode !== "splash" && mode !== "updating" && (
-				<div
-					style={{
-						zoom: scale,
-						height: "100%",
-						display: "flex",
-						alignItems: "center",
-						justifyContent: "flex-end",
-						width: "100%"
+			<div
+				style={{
+					zoom: scale,
+					height: "100%",
+					display: "flex",
+					alignItems: "center",
+					justifyContent: "flex-end",
+					width: "100%"
+				}}
+			>
+				<AnimatePresence
+					mode="wait"
+					onExitComplete={() => {
+						if (mixerExpandedRef.current) collapseMixer();
 					}}
 				>
-					<AnimatePresence
-						mode="wait"
-						onExitComplete={() => {
-							if (mixerExpandedRef.current) collapseMixer();
-						}}
-					>
-						{mode === "controls" && (
-							<ControlsNotch
-								volume={volume}
-								isMuted={isMuted}
-								brightness={brightness}
-								onVolumeChange={handleVolumeChange}
-								onBrightnessChange={handleBrightnessChange}
-								mixerExpanded={mixerExpanded}
-								onMixerExpandedChange={handleMixerExpandedChange}
-								showVolume={volumeOverlayEnabled}
-								showBrightness={brightnessOverlayEnabled}
-								key="controls-island"
-							/>
-						)}
-					</AnimatePresence>
-				</div>
-			)}
+					{mode === "controls" && (
+						<ControlsNotch
+							volume={volume}
+							isMuted={isMuted}
+							brightness={brightness}
+							onVolumeChange={handleVolumeChange}
+							onBrightnessChange={handleBrightnessChange}
+							mixerExpanded={mixerExpanded}
+							onMixerExpandedChange={handleMixerExpandedChange}
+							showVolume={volumeOverlayEnabled}
+							showBrightness={brightnessOverlayEnabled}
+							key="controls-island"
+						/>
+					)}
+				</AnimatePresence>
+			</div>
 		</div>
 	);
 }

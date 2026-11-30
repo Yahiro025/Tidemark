@@ -1,9 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod backup_retention;
 mod commands;
 mod diagnostics;
 mod display_affinity;
-mod excluded;
 mod fullscreen;
 mod media_artwork;
 mod media_bridge;
@@ -16,9 +16,7 @@ mod shelf;
 mod shelf_preview;
 mod state;
 mod taskbar;
-mod tray;
 mod types;
-mod updater;
 mod utils;
 mod window_region;
 
@@ -161,9 +159,7 @@ fn main() {
         .on_permission_request(|webview, kind| match kind {
             PermissionKind::Camera
                 if webview.label() == "main"
-                    && webview
-                        .url()
-                        .is_ok_and(|url| is_allowed_webview_url(&url)) =>
+                    && webview.url().is_ok_and(|url| is_allowed_webview_url(&url)) =>
             {
                 PermissionResponse::Allow
             }
@@ -175,28 +171,20 @@ fn main() {
             open_settings_window,
             close_settings_window,
             open_sound_settings,
-            set_ignore_cursor_events,
-            set_window_height,
             resize_settings_window,
-            hide_overlay,
             set_splash_fullscreen,
             sync_overlay_position,
-            media_play_pause,
             media_action,
             media_lyrics_seek,
             media_lyrics_fetch,
             media_bridge::media_queue_get,
             media_bridge::media_list_get,
             media_bridge::media_queue_select,
-            media_next,
-            media_previous,
-            media_seek,
             change_notch_mode,
             refresh_quota,
             set_quota_panel_height,
             media_panel_bounds,
             sync_appbar,
-            open_app,
             update_notch_rect,
             window_region::set_window_region,
             myfinder::get_myfinder_state,
@@ -208,22 +196,9 @@ fn main() {
             shelf_drag_icon,
             shelf_prune,
             shelf_open,
-            get_active_windows,
-            get_tray_apps,
-            show_tray_context_menu,
-            activate_tray_icon,
             get_app_icon,
-            get_installed_apps,
-            save_pinned_apps,
-            load_pinned_apps,
-            set_custom_icon,
-            remove_custom_icon,
-            focus_window,
-            focus_app_windows,
-            close_window,
             quit_bloom,
             restart_bloom,
-            get_volume,
             get_volume_state,
             set_volume,
             get_audio_sessions,
@@ -242,9 +217,6 @@ fn main() {
             export_settings_to_file,
             import_settings_from_file,
             reset_settings,
-            updater::check_for_updates,
-            updater::install_update,
-            updater::get_update_state,
             display_affinity::set_presentation_privacy_state,
             get_prompter_notes,
             set_prompter_notes,
@@ -267,15 +239,19 @@ fn main() {
                 NATIVE_TASKBAR_HIDDEN.store(false, Ordering::Relaxed);
             }
 
-            // Update check on startup (non-blocking). Runs only when the
-            // excluded.rs switch is on; auto-install only happens when the
-            // user enabled it and the release has aged past the rollout gate.
-            if excluded::run_update_check_on_startup() {
-                let app_handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    updater::run_startup_check(app_handle).await;
-                });
-            }
+            // Old builds are copied next to the live exe by hand; keep that
+            // directory from growing without bound. Off-thread so startup never
+            // waits on the disk, and a missing directory is simply ignored.
+            std::thread::spawn(|| {
+                let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+                    return;
+                };
+                let dir = std::path::PathBuf::from(local).join("bloom");
+                let _ = backup_retention::prune_backup_executables(
+                    &dir,
+                    backup_retention::DEFAULT_KEEP_NEWEST,
+                );
+            });
 
             let window = app.get_webview_window("main").unwrap();
             // tao rebuilds the extended style from its own flags whenever one
@@ -334,35 +310,13 @@ fn main() {
             // MyDockFinder's bar.
             reconcile_main_appbar(app.handle());
 
-            // Initialize the overlay window — on Windows, set_position doesn't
-            // take effect on a window that has never been shown. Show it once
-            // to register it with the compositor, then hide immediately.
-            if let Some(ov_win) = app.get_webview_window("overlay") {
-                // Layered from the start, like the notch and dock (see
-                // set_click_through): the overlay has a window region too.
-                let _ = ov_win.set_ignore_cursor_events(true);
-                let _ = ov_win.show();
-                let _ = ov_win.hide();
-                let overlay_handle = app.handle().clone();
-                ov_win.on_window_event(move |e| {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = e {
-                        api.prevent_close();
-                        let handle = overlay_handle.clone();
-                        std::thread::spawn(move || restore_taskbar_and_exit(&handle));
-                    }
-                });
-            }
+            // The overlay is created on first demand (`create: false` in
+            // tauri.conf.json), so boot spends no renderer on it.
 
             watch_webview_processes(app.handle());
             setup_mouse_hook(app.handle().clone());
             setup_display_change_monitor(app.handle().clone());
             setup_window_change_hook(app.handle().clone());
-            {
-                let _ = crate::state::FOCUS_TIMESTAMPS
-                    .set(std::sync::Mutex::new(std::collections::HashMap::new()));
-                // Initialize before the scan so its results are actually stored.
-                let _ = crate::state::INSTALLED_APPS_CACHE.set(std::sync::Mutex::new(Vec::new()));
-            }
             let tx = setup_system_worker(app.handle().clone());
             let _ = COMMAND_SENDER.set(tx.clone());
             setup_taskbar_hook();
@@ -475,5 +429,49 @@ mod tests {
     fn rejects_remote_and_local_file_urls() {
         assert!(!is_allowed_webview_url(&url("https://evil.example")));
         assert!(!is_allowed_webview_url(&url("file:///C:/Windows/win.ini")));
+    }
+
+    /// The dock and updater surfaces were removed with their commands. Check the
+    /// handler list itself, so a re-added entry fails here instead of shipping.
+    #[test]
+    fn removed_commands_are_not_registered() {
+        let source = include_str!("main.rs");
+        let start = source
+            .find("tauri::generate_handler![")
+            .expect("handler list");
+        let rest = &source[start..];
+        let end = rest.find("])").expect("handler list end");
+        let handlers = &rest[..end];
+        for name in [
+            "set_ignore_cursor_events",
+            "set_window_height",
+            "hide_overlay",
+            "media_play_pause",
+            "media_next",
+            "media_previous",
+            "media_seek",
+            "open_app",
+            "get_active_windows",
+            "get_tray_apps",
+            "show_tray_context_menu",
+            "activate_tray_icon",
+            "get_installed_apps",
+            "save_pinned_apps",
+            "load_pinned_apps",
+            "set_custom_icon",
+            "remove_custom_icon",
+            "focus_window",
+            "focus_app_windows",
+            "close_window",
+            "get_volume",
+            "check_for_updates",
+            "install_update",
+            "get_update_state",
+        ] {
+            assert!(
+                !handlers.contains(&format!("{name},")),
+                "{name} is still registered"
+            );
+        }
     }
 }
