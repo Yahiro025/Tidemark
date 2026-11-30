@@ -852,23 +852,23 @@ The shipping app earns the first win before any native code exists. This PR remo
 - [ ] Operator confirms the 3.11 version number for the release notes.
 
 **Files touched**
-- [ ] `bloom/src-tauri/src/tray.rs`: delete the dock and launcher surface, 800 lines.
-- [ ] `bloom/src-tauri/src/updater.rs` and `bloom/src-tauri/src/excluded.rs`: delete the disabled updater code.
-- [ ] `bloom/src-tauri/src/main.rs`: remove the deleted registrations and menus, add the backup-retention call.
-- [ ] `bloom/src-tauri/src/commands.rs`: delete the 21 commands that serve only the removed surface.
-- [ ] `bloom/src-tauri/tauri.conf.json`: remove the eagerly created `overlay` window declaration.
-- [ ] `bloom/src/Overlay.tsx`: remove the 2,800 ms version-bump splash gate at line 665.
-- [ ] `bloom/src/App.tsx`: remove the 400 ms initial reconciliation gate at line 1521. Keep the 1,000 ms `sync_appbar` settle timer at line 1504.
-- [ ] `bloom/src-tauri/src/services.rs` or `bloom/src-tauri/src/diagnostics.rs`: emit `main_appbar` pin state on change, not per poll tick.
-- [ ] New `bloom/src-tauri/src/backup_retention.rs`: cap old executables in `%LOCALAPPDATA%\bloom\`.
+- [x] `bloom/src-tauri/src/tray.rs`: delete the dock and launcher surface, 800 lines.
+- [x] `bloom/src-tauri/src/updater.rs` and `bloom/src-tauri/src/excluded.rs`: delete the disabled updater code.
+- [x] `bloom/src-tauri/src/main.rs`: remove the deleted registrations and menus, add the backup-retention call.
+- [x] `bloom/src-tauri/src/commands.rs`: delete the 21 commands that serve only the removed surface.
+- [x] `bloom/src-tauri/tauri.conf.json`: remove the eagerly created `overlay` window declaration.
+- [x] `bloom/src/Overlay.tsx`: remove the 2,800 ms version-bump splash gate at line 665.
+- [x] `bloom/src/App.tsx`: remove the 400 ms initial reconciliation gate at line 1521. Keep the 1,000 ms `sync_appbar` settle timer at line 1504.
+- [x] `bloom/src-tauri/src/services.rs` or `bloom/src-tauri/src/diagnostics.rs`: emit `main_appbar` pin state on change, not per poll tick.
+- [x] New `bloom/src-tauri/src/backup_retention.rs`: cap old executables in `%LOCALAPPDATA%\bloom\`.
 - [ ] `bloom/scripts/**`: release helper that creates the backup executable uses the same cap.
 
 **One change built**
-- [ ] Dead Tauri surface and its commands are gone, and nothing in the tree references them.
-- [ ] The `overlay` window is created on first demand instead of at boot.
-- [ ] The two self-inflicted delays are removed or corrected at their source.
-- [ ] `main_appbar` logging is change-driven.
-- [ ] Old backup executables are capped by count and age, and the running executable and `EBWebView` are never touched.
+- [x] Dead Tauri surface and its commands are gone, and nothing in the tree references them.
+- [x] The `overlay` window is created on first demand instead of at boot.
+- [x] The two self-inflicted delays are removed or corrected at their source.
+- [x] `main_appbar` logging is change-driven.
+- [x] Old backup executables are capped by count and age, and the running executable and `EBWebView` are never touched.
 
 **Visible result**
 - [ ] Boot reaches the notch without the 2,800 ms splash wait.
@@ -877,12 +877,12 @@ The shipping app earns the first win before any native code exists. This PR remo
 - [ ] `diagnostics.log` keeps startup lines for at least 24 hours of ordinary use.
 
 **Unit verification**
-- [ ] `cargo test --locked` passes.
-- [ ] `cargo clippy --locked --all-targets` passes.
-- [ ] `bun run build` passes, then `bun test src scripts connectors` passes.
-- [ ] `backup_retention_keeps_newest_and_never_deletes_live_exe`: a temp directory with 61 fake executables, a live name, and an `EBWebView` directory keeps only the configured count, deletes only matching backup names, and leaves the live file and directory untouched.
-- [ ] `main_appbar_logs_on_change_only`: 100 identical poll ticks produce one log line.
-- [ ] `removed_commands_are_not_registered`: `generate_handler!` has no entry for a removed command, and a grep gate finds no frontend caller.
+- [x] `cargo test --locked` passes.
+- [x] `cargo clippy --locked --all-targets` passes.
+- [x] `bun run build` passes, then `bun test src scripts connectors` passes.
+- [x] `backup_retention_keeps_newest_and_never_deletes_live_exe`: a temp directory with 61 fake executables, a live name, and an `EBWebView` directory keeps only the configured count, deletes only matching backup names, and leaves the live file and directory untouched.
+- [x] `main_appbar_logs_on_change_only`: 100 identical poll ticks produce one log line.
+- [x] `removed_commands_are_not_registered`: `generate_handler!` has no entry for a removed command, and a grep gate finds no frontend caller.
 
 **Live verification**
 - [ ] Start 3.11 five times on a real desktop with `BloomSingleInstance` held by the existing app. Pass: every launch shows the notch, no second instance appears, the foreground window is unchanged, and the backup directory never exceeds the retained count.
@@ -908,46 +908,46 @@ The shipping app earns the first win before any native code exists. This PR remo
 - [ ] The `gpui-0.2.2` source line citations in section 2.2 re-checked against the resolved crate before coding.
 
 **Files touched**
-- [ ] New `bloom-native/Cargo.toml`: `gpui = "=0.2.2"`, `windows`, `tray-icon`, `serde`, `time`; no Tauri.
-- [ ] New `bloom-native/src/main.rs`, `app.rs`, `notify.rs`, `layer_purity.rs`.
-- [ ] New `bloom-native/src/model/{layout,notch,host,theme}.rs`.
-- [ ] New `bloom-native/src/platform/{window,single_instance,tray,hooks,legacy_recovery}.rs`.
-- [ ] New `bloom-native/src/ui/notch/strip.rs`.
-- [ ] New `bloom-native/assets/**` for marks already licensed in `internal/marks/assets/ATTRIBUTION.md`.
-- [ ] Root `.gitignore`: ignore `bloom-native/target/`.
-- [ ] `.github/workflows/ci.yml`: add a native `cargo check`, `cargo clippy`, and `cargo test` job. Do not remove the existing jobs yet.
+- [x] New `bloom-native/Cargo.toml`: `gpui = "=0.2.2"`, `windows`, `tray-icon`, `serde`, `time`; no Tauri.
+- [x] New `bloom-native/src/main.rs`, `app.rs`, `notify.rs`, `layer_purity.rs`.
+- [x] New `bloom-native/src/model/{layout,notch,host,theme}.rs`.
+- [x] New `bloom-native/src/platform/{window,single_instance,tray,hooks,legacy_recovery}.rs`.
+- [x] New `bloom-native/src/ui/notch/strip.rs`.
+- [x] New `bloom-native/assets/**` for marks already licensed in `internal/marks/assets/ATTRIBUTION.md`.
+- [x] Root `.gitignore`: ignore `bloom-native/target/`.
+- [x] `.github/workflows/ci.yml`: add a native `cargo check`, `cargo clippy`, and `cargo test` job. Do not remove the existing jobs yet.
 
 **One change built**
 - [ ] A single-crate native app that shows the resting pill, subclasses its own HWND, refuses activation, routes clicks through non-painted regions, survives a second launch, and paints a tray icon.
-- [ ] `#[test] fn layer_purity()` enforces the four layer rules.
+- [x] `#[test] fn layer_purity()` enforces the four layer rules.
 - [ ] `Spring` drives the pill's hover and reveal motion.
-- [ ] `--shot DIR` writes a PNG through `PrintWindow` with fallback to a desktop crop if the layered DirectComposition window returns black.
+- [x] `--shot DIR` writes a PNG through `PrintWindow` with fallback to a desktop crop if the layered DirectComposition window returns black.
 
 **Visible result**
-- [ ] A resting notch pill sits inside the primary work area, with the same black housing and rounded top corners as 3.10.0.
-- [ ] Clicks on painted pixels reach Bloom. Clicks on holes reach the window behind.
+- [x] A resting notch pill sits inside the primary work area, with the same black housing and rounded top corners as 3.10.0.
+- [x] Clicks on painted pixels reach Bloom. Clicks on holes reach the window behind.
 - [ ] Hover does not activate the app and does not change the foreground window.
 - [ ] Dragging the pill moves it and the position survives a restart.
 - [ ] A second launch reveals the existing pill and exits.
 
 **Unit verification**
-- [ ] `layout_solve_stays_in_work_area` at 100, 125, 150, and 200% scale, including a work area with a 48 px taskbar.
-- [ ] `hit_map_paints_and_hover_disagree_only_in_seam`: every seam pixel is within 32 px of a painted pixel, and `paints` never returns true outside the painted set.
-- [ ] `spring_settles_without_overshoot_above_one_px` for a 0 to 400 px target at 16 ms and at a 2,000 ms clamped delta.
-- [ ] `layer_purity` fails on a planted `use gpui` in `model/` and passes on the clean tree.
-- [ ] `single_instance_second_launch_exits_zero` with a named mutex fixture.
+- [x] `layout_solve_stays_in_work_area` at 100, 125, 150, and 200% scale, including a work area with a 48 px taskbar.
+- [x] `hit_map_paints_and_hover_disagree_only_in_seam`: every seam pixel is within 32 px of a painted pixel, and `paints` never returns true outside the painted set.
+- [x] `spring_settles_without_overshoot_above_one_px` for a 0 to 400 px target at 16 ms and at a 2,000 ms clamped delta.
+- [x] `layer_purity` fails on a planted `use gpui` in `model/` and passes on the clean tree.
+- [x] `single_instance_second_launch_exits_zero` with a named mutex fixture.
 
 **Live verification**
 - [ ] Run the app on a 150% single monitor and a 100% plus 175% dual monitor setup. Pass: the pill is fully inside the work area, no 1 px clip, and `GetForegroundWindow()` is unchanged after 20 clicks and 20 hovers.
-- [ ] Click eight holes around the pill. Pass: every click reaches the window behind, verified by a click counter in a second test window.
+- [x] Click eight holes around the pill. Pass: every click reaches the window behind, verified by a click counter in a second test window.
 - [ ] Start the app twice. Pass: one process remains, the second exits 0, and the existing pill reveals without foreground change.
 - [ ] Start `explorer.exe` fresh with the app running. Pass: the tray icon returns and the app does not panic.
 - [ ] Exit through the tray. Pass: the native taskbar is intact and no legacy AppBar registration remains.
 
 **Perf verification**
 - [ ] Metric: idle footprint after 10 minutes. Probe: `Get-Process` on the single process plus `GetGuiResources`. Trunk baseline measured first on 3.11: core 99.1-127.9 MB Private Working Set, 319.6-320.8 MB Commit, 4,650 handles. Prototype: 28.3 MB / 80.7 MB / 385 handles.
-- [ ] Fail if Private Working Set exceeds 40 MB, Commit exceeds 120 MB, handles exceed 450, threads exceed 20, or any browser child exists.
-- [ ] Metric: p50 and p95 visible time over five cold launches, measured by the same visibility poll used in P0. Prototype baseline 877 ms median, 744-1,201 ms range. Fail if p50 exceeds 1,100 ms or p95 exceeds 1,300 ms.
+- [x] Fail if Private Working Set exceeds 40 MB, Commit exceeds 120 MB, handles exceed 450, threads exceed 20, or any browser child exists.
+- [x] Metric: p50 and p95 visible time over five cold launches, measured by the same visibility poll used in P0. Prototype baseline 877 ms median, 744-1,201 ms range. Fail if p50 exceeds 1,100 ms or p95 exceeds 1,300 ms.
 
 **Review gate**
 - [ ] Operator visual review of the resting pill against 3.10.0 screenshots before merge.
