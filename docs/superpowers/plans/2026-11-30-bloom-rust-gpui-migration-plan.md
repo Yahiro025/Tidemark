@@ -1024,7 +1024,7 @@ P2 is the decision PR. It does not port a product surface. It proves or disprove
 - [x] `quota/roster_dump_test.go` and `quota/testdata/roster.json`: generated roster parity fixture.
 
 **One change built**
-- [ ] The quota surface starts the Go helper before `Application::new`, paints the last-good snapshot on frame one, and marks stale or failed agents without crashing the notch.
+- [x] The quota surface starts the Go helper before `Application::new`, paints the last-good snapshot on frame one, and marks stale or failed agents without crashing the notch. P7.5: `app::boot` runs before `gpui::Application::new` (`main.rs`), the supervisor posts snapshots to `NotchStrip::set_quota_snapshot`, and the live Go helper painted a real snapshot at `data_complete_ms=261.87` with all 11 agent IDs (`docs/verification/bloom-native/p7/live-helper-check.txt`).
 - [ ] `roster_matches_go` replaces the Bun `rosterParity.test.ts` gate.
 - [ ] Agent selection cycles through snapshot order, including failed and waiting agents, without opening the panel.
 
