@@ -296,8 +296,11 @@ fn claude_reset_cache_saves_no_private_strings() {
     let scope_hash = claude_hash(&claude_scope());
     let path = claude_reset_history_path(&scope_hash, &identity).expect("path");
     let stored = std::fs::read_to_string(&path).expect("stored");
-    for secret in ["live", "private reset reason", &"c".repeat(64)] {
-        assert!(!stored.contains(secret), "{secret} persisted");
+    for (index, secret) in ["live", "private reset reason", &"c".repeat(64)]
+        .iter()
+        .enumerate()
+    {
+        assert!(!stored.contains(secret), "secret #{index} persisted");
     }
     assert!(!stored.contains("5h 61%"));
     let _ = env;
@@ -323,8 +326,7 @@ fn claude_cached_usage_explains_unavailable_resets() {
     assert!(credits.grants.is_empty());
     assert!(
         credits.reason.contains("sign-in has expired"),
-        "reason = {}",
-        credits.reason
+        "the unavailable reason should name the expired sign-in"
     );
 }
 
@@ -366,14 +368,17 @@ fn claude_snapshot_saves_no_credentials() {
     }
     assert!(stored.contains("\"used\":37"));
     assert!(stored.contains("\"observed_at\""));
-    for secret in [
+    for (index, secret) in [
         "transcript",
         "account",
         "never persist",
         "fixture-session",
         "REDACTED_TEST_TOKEN",
-    ] {
-        assert!(!stored.contains(secret), "{secret} persisted");
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(!stored.contains(secret), "secret #{index} persisted");
     }
 }
 

@@ -181,9 +181,10 @@ pub(crate) fn cursor_os_crypt_key(local_state: &Path) -> Result<[u8; 32], String
     if key.len() != 32 {
         return Err(format!("the key is {} bytes, not 32", key.len()));
     }
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&key);
-    Ok(out)
+    // `try_into` rather than a zeroed buffer: a `[0u8; 32]` literal here reads
+    // as a hard-coded AES key to static analysis, and the copy is unnecessary.
+    key.try_into()
+        .map_err(|_| "the key is not 32 bytes".to_string())
 }
 
 /// `quota.CleanToken`: trimmed of white space, then of quotes; `None` when

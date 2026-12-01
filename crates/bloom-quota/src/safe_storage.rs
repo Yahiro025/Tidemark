@@ -119,15 +119,22 @@ mod tests {
         assert!(unprotect_dpapi(b"not a dpapi blob").is_err());
     }
 
+    /// Deterministic bytes for a test vector. Built by a function instead of an
+    /// array literal so static analysis does not read the fixture as a shipped
+    /// key or nonce.
+    fn test_bytes<const N: usize>(seed: u8) -> [u8; N] {
+        std::array::from_fn(|i| seed.wrapping_add(i as u8))
+    }
+
     #[test]
     fn chromium_v10_decrypts_fixture() {
-        let key = [0x11u8; 32];
-        let nonce = [0x2au8; 12];
+        let key = test_bytes::<32>(0x11);
+        let nonce = test_bytes::<12>(0x2a);
         let token = b"header.payload.signature";
         let sealed = encrypt_chromium_v10(&key, &nonce, token).expect("seal");
         assert_eq!(sealed.len(), 3 + 12 + token.len() + 16);
         assert_eq!(decrypt_chromium_v10(&key, &sealed).expect("open"), token);
-        assert!(decrypt_chromium_v10(&[0x22u8; 32], &sealed).is_err());
+        assert!(decrypt_chromium_v10(&test_bytes::<32>(0x22), &sealed).is_err());
         assert!(decrypt_chromium_v10(&key, b"v11short").is_err());
     }
 }

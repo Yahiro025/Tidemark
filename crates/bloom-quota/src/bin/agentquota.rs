@@ -108,6 +108,10 @@ fn print_once(fixture: Option<&ReplayFixture>) -> i32 {
                 "\u{2014}".to_string()
             }
         };
+        // `detail` is a display string built from plan labels and percentages.
+        // The query follows the whole `Reading`, including the account identity
+        // and bearer token that never reach this field.
+        // codeql[rust/cleartext-logging]
         println!("{:<8} {:<5} {}", reader.id(), used, reading.detail);
     }
     if failed {
