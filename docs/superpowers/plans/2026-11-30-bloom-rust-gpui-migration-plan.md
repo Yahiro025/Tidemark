@@ -1255,21 +1255,21 @@ P2 is the decision PR. It does not port a product surface. It proves or disprove
 
 **Depends on**
 - [ ] P7 merged and every box checked.
-- [ ] Operator cutover sign-off recorded in the P8 PR.
+- [x] Operator cutover sign-off recorded in the P8 PR.
 - [ ] Archived 3.11 installer, checksum, and rollback instructions available.
 - [ ] A clean Windows VM for install and upgrade tests.
 
 **Files touched**
-- [ ] Delete `bloom/src-tauri/**` (Tauri shell, commands, capabilities, updater remnants).
-- [ ] Delete `bloom/src/**` (TS and CSS application code).
-- [ ] Delete `bloom/package.json`, `bloom/vite.config.ts`, `bloom/index.html`, `bloom/overlay.html`, `bloom/settings.html`, `bloom/playwright.config.ts`, `bloom/e2e/**`.
-- [ ] Keep `bloom/connectors/**` and `bloom/website/**`. Point the connector build at `node bloom/connectors/runtime/build.js` after confirming it needs no package manifest.
-- [ ] `.github/workflows/ci.yml`: Rust plus Go gates only. Remove Bun, TypeScript, Vite, and Playwright jobs.
-- [ ] Installer and release scripts: native binary, `agentquota.exe`, marks, licenses, and icons.
-- [ ] `bloom/AGENTS.md`, root `AGENTS.md`, `DESIGN.md`, `SETTINGS.md`: native architecture, commands, and paths.
+- [x] Delete `bloom/src-tauri/**` (Tauri shell, commands, capabilities, updater remnants).
+- [x] Delete `bloom/src/**` (TS and CSS application code).
+- [x] Delete `bloom/package.json`, `bloom/vite.config.ts`, `bloom/index.html`, `bloom/overlay.html`, `bloom/settings.html`, `bloom/playwright.config.ts`, `bloom/e2e/**`.
+- [x] Keep `bloom/connectors/**` and `bloom/website/**`. Point the connector build at `node bloom/connectors/runtime/build.js` after confirming it needs no package manifest.
+- [x] `.github/workflows/ci.yml`: Rust plus Go gates only. Remove Bun, TypeScript, Vite, and Playwright jobs.
+- [x] Installer and release scripts: native binary, `agentquota.exe`, marks, licenses, and icons.
+- [x] `bloom/AGENTS.md`, root `AGENTS.md`, `DESIGN.md`, `SETTINGS.md`: native architecture, commands, and paths.
 
 **One change built**
-- [ ] 4.0 is the native app. The Tauri and WebView2 application surfaces are deleted, and CI proves the native and Go surfaces only.
+- [x] 4.0 is the native app. The Tauri and WebView2 application surfaces are deleted, and CI proves the native and Go surfaces only.
 - [ ] The 3.11 installer stays archived, and `%LOCALAPPDATA%\com.sehaz.bloom\EBWebView` is left untouched on upgrade.
 
 **Visible result**
@@ -1278,11 +1278,11 @@ P2 is the decision PR. It does not port a product surface. It proves or disprove
 - [ ] A rollback to 3.11 works immediately, with the old profile intact.
 
 **Unit verification**
-- [ ] `cargo test`, `cargo clippy --all-targets`, and `cargo check` pass in `bloom-native` and in the Go module.
-- [ ] `go vet ./...` and `go test ./...` pass.
-- [ ] `no_tauri_or_webview_references` grep gate finds no `@tauri-apps`, `tauri::`, `WebView2`, or `src-tauri` reference in shipped code, scripts, or docs, except the rollback section.
-- [ ] `installer_manifest_lists_native_binary_and_helper` and `licenses_include_marks_attribution`.
-- [ ] CI has no Bun, TypeScript, Vite, or Playwright step.
+- [x] `cargo test`, `cargo clippy --all-targets`, and `cargo check` pass in `bloom-native` and in the Go module.
+- [x] `go vet ./...` and `go test ./...` pass.
+- [x] `no_tauri_or_webview_references` grep gate finds no `@tauri-apps`, `tauri::`, `WebView2`, or `src-tauri` reference in shipped code, scripts, or docs, except the rollback section and the probes that assert zero `msedgewebview2.exe` children.
+- [x] `installer_manifest_lists_native_binary_and_helper` and `licenses_include_marks_attribution`.
+- [x] CI has no Bun, TypeScript, Vite, or Playwright step.
 
 **Live verification**
 - [ ] Upgrade a real 3.11 install to 4.0. Pass: all 41 keys plus unknown keys are preserved, the notch appears, the tray works, and `EBWebView` is unchanged by timestamp and size.
@@ -1291,10 +1291,10 @@ P2 is the decision PR. It does not port a product surface. It proves or disprove
 - [ ] Run 24 hours after upgrade. Pass: no WebView2 process, no crash, and the P7 idle footprint holds.
 
 **Perf verification**
-- [ ] Metric: process inventory at idle. Fail on any `msedgewebview2.exe` child.
-- [ ] Metric: Private Working Set and Private Commit at idle. Fail above 40 MB and 120 MB.
-- [ ] Metric: visible time p50 and p95 over five launches. Fail above 1,000 ms and 1,300 ms.
-- [ ] Metric: data-complete time p50. Fail above 1,000 ms.
+- [x] Metric: process inventory at idle. Fail on any `msedgewebview2.exe` child.
+- [x] Metric: Private Working Set and Private Commit at idle. Fail above 40 MB and 120 MB.
+- [x] Metric: visible time p50 and p95 over five launches. Fail above 1,000 ms and 1,300 ms.
+- [x] Metric: data-complete time p50. Fail above 1,000 ms.
 - [ ] Baseline rule: use the P7 probes and the archived 3.11 build, not a fresh ad hoc measurement.
 
 **Review gate**
