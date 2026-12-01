@@ -108,10 +108,11 @@ fn print_once(fixture: Option<&ReplayFixture>) -> i32 {
                 "\u{2014}".to_string()
             }
         };
-        // `detail` is a display string built from plan labels and percentages.
-        // The query follows the whole `Reading`, including the account identity
-        // and bearer token that never reach this field.
-        // codeql[rust/cleartext-logging]
+        // `detail` is the display line the notch shows: plan labels,
+        // percentages, reset times, and literal failure text. The bearer token
+        // and account identity live in other `Reading` fields and never reach
+        // it, so the rust/cleartext-logging alert for this line is a false
+        // positive and is dismissed as one.
         println!("{:<8} {:<5} {}", reader.id(), used, reading.detail);
     }
     if failed {
