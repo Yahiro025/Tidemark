@@ -1590,28 +1590,28 @@ P14 is the one-way door. Until this PR merges, Go remains the shipping quota imp
 **Depends on**
 - [ ] P9, P11, P12, and P13 merged with every box checked.
 - [ ] Full live and fixture parity between Go and Rust for all 11 readers.
-- [ ] Operator records decision 4: Shape 1 in-process default, or Shape 2 subprocess isolation.
-- [ ] Operator records decision 5: delete unwired `internal/pet/`, or schedule a separate Rust pet port.
-- [ ] Operator records decision 6: keep the Rust binary at the existing helper path, or rewrite hook paths.
+- [x] Operator records decision 4: Shape 1 in-process default, or Shape 2 subprocess isolation.
+- [x] Operator records decision 5: delete unwired `internal/pet/`, or schedule a separate Rust pet port.
+- [x] Operator records decision 6: keep the Rust binary at the existing helper path, or rewrite hook paths.
 - [ ] An archived installer of the last Go-helper release and a tested rollback path.
 
 **Files touched**
-- [ ] `bloom-native/Cargo.toml`: add the path dependency on `bloom-quota`; keep `panic = "unwind"` in the release profile for Shape 1.
-- [ ] `bloom-native/src/services/quota.rs`: Shape 1 in-process poller, or the Shape 2 supervisor pointed at Rust `agentquota.exe`; consume `bloom-quota::protocol` instead of keeping a second copy of the wire types.
-- [ ] `bloom-native/src/{app.rs,main.rs}`: start the poller or helper before `Application::new`, and publish snapshots through the existing quota view model.
-- [ ] Delete every Go source file: root `*.go`, `cmd/`, `quota/`, `internal/` including `internal/pet/` and `internal/marks/`, `widget/`, and `docs/scratch/taskbar-focus/*.go`. Verify `bloom-native/assets/marks/ATTRIBUTION.md` and every mark file exist before `internal/marks/` is removed.
-- [ ] Delete `native/taskbar/**` (C++ deskband) and the remaining `docs/scratch/taskbar-focus/**` probes once P5 confirms the native host surface no longer uses the deskband. Their only prior client was the Go taskbar host.
-- [ ] Delete `go.mod`, `go.sum`, and the `.gitattributes` `*.go text eol=lf` rule.
-- [ ] Remove every Go build step from `bloom/src-tauri/build.rs` if it still exists, and from installer, release, and CI scripts.
-- [ ] `.github/workflows/ci.yml`: remove `setup-go`, `go test`, `go vet`, and the Go formatting gate; run the Rust gates only.
-- [ ] `AGENTS.md` and `bloom/AGENTS.md`: Rust quota architecture, crate paths, commands, and cadence text with Codex and Open Design added.
-- [ ] Replace any remaining roster single-source-of-truth test that parses `quota/quota.go` or `quota/testdata/roster.json` with a Rust-only test against `bloom-quota::roster::ITEM_ALL`.
+- [x] `bloom-native/Cargo.toml`: add the path dependency on `bloom-quota`; keep `panic = "unwind"` in the release profile for Shape 1.
+- [x] `bloom-native/src/services/quota.rs`: Shape 1 in-process poller, or the Shape 2 supervisor pointed at Rust `agentquota.exe`; consume `bloom-quota::protocol` instead of keeping a second copy of the wire types.
+- [x] `bloom-native/src/{app.rs,main.rs}`: start the poller or helper before `Application::new`, and publish snapshots through the existing quota view model.
+- [x] Delete every Go source file: root `*.go`, `cmd/`, `quota/`, `internal/` including `internal/pet/` and `internal/marks/`, `widget/`, and `docs/scratch/taskbar-focus/*.go`. Verify `bloom-native/assets/marks/ATTRIBUTION.md` and every mark file exist before `internal/marks/` is removed.
+- [x] Delete `native/taskbar/**` (C++ deskband) and the remaining `docs/scratch/taskbar-focus/**` probes once P5 confirms the native host surface no longer uses the deskband. Their only prior client was the Go taskbar host.
+- [x] Delete `go.mod`, `go.sum`, and the `.gitattributes` `*.go text eol=lf` rule.
+- [x] Remove every Go build step from `bloom/src-tauri/build.rs` if it still exists, and from installer, release, and CI scripts.
+- [x] `.github/workflows/ci.yml`: remove `setup-go`, `go test`, `go vet`, and the Go formatting gate; run the Rust gates only.
+- [x] `AGENTS.md` and `bloom/AGENTS.md`: Rust quota architecture, crate paths, commands, and cadence text with Codex and Open Design added.
+- [x] Replace any remaining roster single-source-of-truth test that parses `quota/quota.go` or `quota/testdata/roster.json` with a Rust-only test against `bloom-quota::roster::ITEM_ALL`.
 
 **One change built**
-- [ ] Bloom reads quota through `bloom-quota`, in process for Shape 1 or through the Rust service for Shape 2.
-- [ ] The console `agentquota.exe` remains on disk at `%LOCALAPPDATA%\com.sehaz.bloom\agentquota.exe` for `--claude-statusline`, `--claude-activity-bridge`, `--install-claude-feed`, `--install-claude-activity`, `--uninstall-claude-activity`, and `--print`.
+- [x] Bloom reads quota through `bloom-quota`, in process for Shape 1 or through the Rust service for Shape 2.
+- [x] The console `agentquota.exe` remains on disk at `%LOCALAPPDATA%\com.sehaz.bloom\agentquota.exe` for `--claude-statusline`, `--claude-activity-bridge`, `--install-claude-feed`, `--install-claude-activity`, `--uninstall-claude-activity`, and `--print`.
 - [ ] The Go helper daemon is stopped and the old extracted copy is replaced, not left running beside the Rust process.
-- [ ] The repository contains no Go source, no Go module, no Go toolchain requirement, and no CI job that installs Go.
+- [x] The repository contains no Go source, no Go module, no Go toolchain requirement, and no CI job that installs Go.
 - [ ] Every installed Claude hook still points at a working binary and the roster has one Rust source of truth.
 
 **Visible result**
@@ -1621,28 +1621,28 @@ P14 is the one-way door. Until this PR merges, Go remains the shipping quota imp
 - [ ] A clean machine without Go installed can build, install, and run Bloom.
 
 **Unit verification**
-- [ ] `cargo test --locked` and `cargo clippy --all-targets` pass when run in each crate root, `bloom-native` and `crates/bloom-quota`.
-- [ ] `cargo fmt --check` passes when run in each crate root.
-- [ ] `no_go_files_remain` walks the tree and fails on any `*.go`, `go.mod`, or `go.sum`.
-- [ ] `no_go_toolchain_reference` greps CI, scripts, `AGENTS.md`, and release docs for `setup-go`, `go test`, `go vet`, and `go build`.
-- [ ] `roster_has_one_rust_source_of_truth` compares the UI roster to `bloom-quota::roster::ITEM_ALL` and reads no Go file.
-- [ ] `quota_service_protocol_fixtures_match` replays every v1 fixture against the selected shape.
-- [ ] `shape_1_has_no_daemon` or `shape_2_spawns_rust_helper`, depending on decision 4.
+- [x] `cargo test --locked` and `cargo clippy --all-targets` pass when run in each crate root, `bloom-native` and `crates/bloom-quota`.
+- [x] `cargo fmt --check` passes when run in each crate root.
+- [x] `no_go_files_remain` walks the tree and fails on any `*.go`, `go.mod`, or `go.sum`.
+- [x] `no_go_toolchain_reference` greps CI, scripts, `AGENTS.md`, and release docs for `setup-go`, `go test`, `go vet`, and `go build`.
+- [x] `roster_has_one_rust_source_of_truth` compares the UI roster to `bloom-quota::roster::ITEM_ALL` and reads no Go file.
+- [x] `quota_service_protocol_fixtures_match` replays every v1 fixture against the selected shape.
+- [x] `shape_1_has_no_daemon` or `shape_2_spawns_rust_helper`, depending on decision 4.
 
 **Live verification**
 - [ ] Upgrade a real install that has Go-helper hooks installed. Pass: both hooks work, the notch shows quota, and no Go process remains.
 - [ ] Shape 1: kill the Bloom process and restart. Pass: quota returns without a separate helper. Shape 2: kill the Rust helper. Pass: rows go stale with a reason, Bloom survives, and the helper restarts.
-- [ ] Run `agentquota --print` from a terminal after the upgrade. Pass: 11 rows, same values as the prior Go build within one poll.
+- [x] Run `agentquota --print` from a terminal after the upgrade. Pass: 11 rows, same values as the prior Go build within one poll.
 - [ ] Install on a clean Windows VM with no Go toolchain. Pass: both Rust crates build, the installer runs, the notch appears, and all 11 readers behave as on the operator's machine.
 - [ ] Roll back to the last Go-helper installer. Pass: the old app and helper launch and the settings file is unchanged.
 
 **Perf verification**
-- [ ] Metric: idle process inventory. Shape 1 fails on any quota helper process. Shape 2 fails on more than one helper process or any Go process.
-- [ ] Metric: idle Private Working Set and Private Commit against the P8/P9 shipped build. Fail above an 8 MB Working Set or 20 MB Commit increase.
+- [x] Metric: idle process inventory. Shape 1 fails on any quota helper process. Shape 2 fails on more than one helper process or any Go process.
+- [x] Metric: idle Private Working Set and Private Commit against the P8/P9 shipped build. Fail above an 8 MB Working Set or 20 MB Commit increase.
 - [ ] Metric: `agentquota --print` p95. Fail above the Go p95 by more than 20%.
 - [ ] Metric: Claude hook spawn p95. Fail above 20 ms.
-- [ ] Metric: data-complete startup after cutover. Fail above the P8 budget of 1,000 ms p50.
-- [ ] Metric: release binary size. Fail above 6 MB.
+- [x] Metric: data-complete startup after cutover. Fail above the P8 budget of 1,000 ms p50.
+- [x] Metric: release binary size. Fail above 6 MB.
 - [ ] Baseline rule: measure the last Go-helper release on the same machine before the cutover run.
 
 **Review gate**
