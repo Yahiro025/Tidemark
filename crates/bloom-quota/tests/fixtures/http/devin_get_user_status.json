@@ -1,0 +1,11 @@
+{
+  "userStatus": {
+    "planStatus": {
+      "planInfo": { "planName": "pro" },
+      "dailyQuotaRemainingPercent": 100,
+      "weeklyQuotaRemainingPercent": 66,
+      "dailyQuotaResetAtUnix": "1791896400",
+      "weeklyQuotaResetAtUnix": "1791896400"
+    }
+  }
+}

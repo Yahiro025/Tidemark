@@ -1,0 +1,12 @@
+{
+  "displayMode": "qoder",
+  "qoderUsage": {
+    "userType": "personal_professional_trial",
+    "usageType": "credits",
+    "expiresAt": 1794682223610,
+    "isQuotaExceeded": false,
+    "totalUsagePercentage": 0.38,
+    "userQuota": { "percentage": 0.72, "total": 300, "used": 215, "remaining": 85, "unit": "credits" },
+    "addOnQuota": { "percentage": 0.04, "total": 300, "used": 12, "remaining": 288, "unit": "credits" }
+  }
+}
