@@ -287,7 +287,7 @@ pub fn format_rfc3339_nano(t: DateTime<Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use chrono::{NaiveDate, TimeZone};
 
     /// Vectors from `internal/core/stamp_test.go` and `quota`'s reset tests.
     #[test]
@@ -339,15 +339,28 @@ mod tests {
 
     #[test]
     fn missing_zone_is_local_and_z_is_utc() {
+        let wall = NaiveDate::from_ymd_opt(2026, 9, 28)
+            .unwrap()
+            .and_hms_opt(18, 44, 7)
+            .unwrap();
         let local = parse_stamp("2026-09-28T18:44:07").unwrap();
         assert_eq!(local.kind, StampKind::Unspecified);
         let utc = parse_stamp("2026-09-28T18:44:07Z").unwrap();
         assert_eq!(utc.kind, StampKind::Utc);
         let offset = parse_stamp("2026-09-28T18:44:07+02:00").unwrap();
         assert_eq!(offset.kind, StampKind::Local);
-        // The same wall clock reads as two instants; an explicit offset is not
-        // the same as Z.
-        assert_ne!(local.to_utc(), utc.to_utc());
+        // An unspecified stamp is the host's local wall clock. It only reads as
+        // the same instant as Z on a host whose zone is UTC, which is why CI is
+        // the case that catches a guess: assert the local reading, and assert
+        // the difference only where the host offset is nonzero.
+        let expected_local = Local
+            .from_local_datetime(&wall)
+            .earliest()
+            .map(|t| t.with_timezone(&Utc));
+        assert_eq!(local.to_utc(), expected_local);
+        if Local::now().offset().fix().local_minus_utc() != 0 {
+            assert_ne!(local.to_utc(), utc.to_utc());
+        }
         assert_eq!(offset.to_utc(), parse_time("2026-09-28T16:44:07Z"));
         assert_eq!(format_local(local.to_utc().unwrap(), "HH:mm"), "18:44");
     }
