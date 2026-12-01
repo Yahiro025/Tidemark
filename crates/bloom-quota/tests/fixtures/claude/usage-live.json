@@ -1,0 +1,41 @@
+{
+  "five_hour": {
+    "utilization": 43,
+    "resets_at": "2026-11-17T13:00:00Z"
+  },
+  "seven_day": {
+    "utilization": 30,
+    "resets_at": "2026-11-19T12:00:00Z"
+  },
+  "limits": [
+    {
+      "kind": "weekly_scoped",
+      "group": "weekly",
+      "percent": 57,
+      "resets_at": "2026-11-20T12:00:00Z",
+      "scope": {
+        "model": {
+          "id": null,
+          "display_name": "Fable"
+        }
+      }
+    }
+  ],
+  "cedar_ember": {
+    "eligible": true,
+    "grants": [
+      {
+        "resets_left": 1,
+        "usable_now": true,
+        "paused": false,
+        "type": "full",
+        "starts_at": "2026-11-01T00:00:00Z",
+        "ends_at": "2026-12-15T00:00:00Z",
+        "clears": [
+          "five_hour",
+          "seven_day"
+        ]
+      }
+    ]
+  }
+}

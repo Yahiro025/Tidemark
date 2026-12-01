@@ -1,0 +1,20 @@
+{
+  "session_id": "fixture-session",
+  "rate_limits": {
+    "five_hour": {
+      "used_percentage": 37,
+      "resets_at": 1794920400
+    },
+    "seven_day": {
+      "used_percentage": 18,
+      "resets_at": 1795089600
+    }
+  },
+  "cost": {
+    "total_api_duration_ms": 1000
+  },
+  "transcript": "never persist this",
+  "account": {
+    "secret": "never persist this either"
+  }
+}

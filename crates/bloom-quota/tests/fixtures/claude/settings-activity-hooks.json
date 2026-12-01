@@ -1,0 +1,37 @@
+{
+  "theme": "dark",
+  "hooks": {
+    "Notification": [
+      {
+        "matcher": "idle_prompt",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo other-notify"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo other-stop"
+          },
+          {
+            "type": "command",
+            "command": "\"C:/Old/agentquota.exe\" --claude-activity-bridge"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "type": "command",
+        "command": "echo keep-me"
+      }
+    ]
+  }
+}

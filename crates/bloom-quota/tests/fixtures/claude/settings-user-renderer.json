@@ -1,0 +1,18 @@
+{
+  "env": {
+    "keep": "value"
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "old hud",
+    "padding": 7,
+    "refreshInterval": 13,
+    "custom": {
+      "x": true
+    }
+  },
+  "other": [
+    1,
+    2
+  ]
+}
