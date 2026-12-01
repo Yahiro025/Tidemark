@@ -1,0 +1,33 @@
+{
+  "copilot_plan": "individual",
+  "quota_reset_date": "2026-11-01",
+  "quota_reset_date_utc": "2026-11-01T00:00:00.000Z",
+  "quota_snapshots": {
+    "chat": {
+      "unlimited": true,
+      "entitlement": 0,
+      "remaining": 0,
+      "overage_count": 0,
+      "overage_entitlement": 0,
+      "overage_permitted": false
+    },
+    "completions": {
+      "unlimited": true
+    },
+    "premium_interactions": {
+      "unlimited": false,
+      "percent_remaining": 86.7,
+      "remaining": 173,
+      "quota_remaining": 173.4,
+      "entitlement": 200,
+      "credits_used": 26,
+      "quota_reset_at": 0,
+      "timestamp_utc": "2026-10-16T09:39:34.347Z",
+      "overage_count": 0,
+      "overage_entitlement": 0,
+      "overage_permitted": false,
+      "has_quota": true,
+      "token_based_billing": true
+    }
+  }
+}

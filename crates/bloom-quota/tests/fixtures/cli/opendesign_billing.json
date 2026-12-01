@@ -1,0 +1,32 @@
+{
+  "billingMode": "shared",
+  "taskCheck": "ready",
+  "schemaVersion": 1,
+  "workspaceId": "m47v6ex3o1owgxmuncdn1n9g",
+  "workspaceMemberId": "yy1w1a2i2kxuza5fmdj1xl6u",
+  "generatedAt": "2026-11-15T06:17:13.128Z",
+  "codingPlan": {
+    "workspaceId": "m47v6ex3o1owgxmuncdn1n9g",
+    "generatedAt": "2026-11-15T06:17:13.098Z",
+    "eligible": true,
+    "tier": "go",
+    "windows": [
+      {
+        "durationSeconds": 18000,
+        "usedCredits": "12580",
+        "limitCredits": "50000",
+        "remainingCredits": "37420",
+        "windowStart": "2026-11-15T01:46:02.000Z",
+        "resetsAt": "2026-11-15T06:46:02.000Z"
+      },
+      {
+        "durationSeconds": 604800,
+        "usedCredits": "22897",
+        "limitCredits": "150000",
+        "remainingCredits": "127103",
+        "windowStart": "2026-11-14T10:46:02.000Z",
+        "resetsAt": "2026-11-21T10:46:02.000Z"
+      }
+    ]
+  }
+}
