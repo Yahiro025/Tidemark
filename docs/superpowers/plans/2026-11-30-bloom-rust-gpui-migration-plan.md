@@ -1344,62 +1344,62 @@ P2 is the decision PR. It does not port a product surface. It proves or disprove
 P10 builds the crate and the comparison harness. It ports no reader. The goal is a compiling, testable replacement for the shared plumbing, exercised through `--print` and `--quota-service` with stub readers, so P11, P12, and P13 can fill readers without reopening the foundation.
 
 **Depends on**
-- [ ] P8 merged and 4.0 shipped, or an explicit operator decision to start after P3.
-- [ ] Stable Rust 1.99.1 MSVC and the Go 1.27 toolchain both available for parity runs.
-- [ ] A Go `agentquota` build of the same commit, plus saved `--print` output and a `--quota-service` transcript.
-- [ ] The operator records Shape 2 for P10 to P13. Shape 1 versus Shape 2 at P14 stays open as decision 4.
-- [ ] The source citations in section 3.8.1 re-checked against the checked-out tree before coding.
+- [x] P8 merged and 4.0 shipped, or an explicit operator decision to start after P3.
+- [x] Stable Rust 1.99.1 MSVC and the Go 1.27 toolchain both available for parity runs.
+- [x] A Go `agentquota` build of the same commit, plus saved `--print` output and a `--quota-service` transcript.
+- [x] The operator records Shape 2 for P10 to P13. Shape 1 versus Shape 2 at P14 stays open as decision 4.
+- [x] The source citations in section 3.8.1 re-checked against the checked-out tree before coding.
 
 **Files touched**
-- [ ] New `crates/bloom-quota/Cargo.toml` and generated `Cargo.lock`: `reqwest` blocking, `serde`, `serde_json` with `preserve_order`, `regex`, `chrono`, `aes-gcm`, `base64`, `sha2`, `glob`, `windows`; dev dependencies `wiremock`, `tokio` with `macros` and `rt`, `tempfile`, and `serde_json`.
-- [ ] New `crates/bloom-quota/src/{lib,model,roster,schedule,protocol,core_io,num,time_parse,proc_win,safe_storage,backoff}.rs`.
-- [ ] New `crates/bloom-quota/src/readers/mod.rs` and stubs for all 11 readers, every ID registered in exact `ItemAll` order.
-- [ ] New `crates/bloom-quota/src/bin/agentquota.rs` with `--print`, `--quota-service`, and stubs for the Claude hook flags.
-- [ ] New `crates/bloom-quota/tests/fixtures/protocol/**` for every v1 request and event.
-- [ ] New `scripts/quota-parity.ps1`: `--print` comparison and `--quota-service` fixture replay.
-- [ ] `.github/workflows/ci.yml`: add a Rust quota `cargo test --manifest-path crates/bloom-quota/Cargo.toml`, `cargo clippy --manifest-path crates/bloom-quota/Cargo.toml`, and `cargo fmt --check --manifest-path crates/bloom-quota/Cargo.toml` job. Keep the Go job until P14.
+- [x] New `crates/bloom-quota/Cargo.toml` and generated `Cargo.lock`: `reqwest` blocking, `serde`, `serde_json` with `preserve_order`, `regex`, `chrono`, `aes-gcm`, `base64`, `sha2`, `glob`, `windows`; dev dependencies `wiremock`, `tokio` with `macros` and `rt`, `tempfile`, and `serde_json`.
+- [x] New `crates/bloom-quota/src/{lib,model,roster,schedule,protocol,core_io,num,time_parse,proc_win,safe_storage,backoff}.rs`.
+- [x] New `crates/bloom-quota/src/readers/mod.rs` and stubs for all 11 readers, every ID registered in exact `ItemAll` order.
+- [x] New `crates/bloom-quota/src/bin/agentquota.rs` with `--print`, `--quota-service`, and stubs for the Claude hook flags.
+- [x] New `crates/bloom-quota/tests/fixtures/protocol/**` for every v1 request and event.
+- [x] New `scripts/quota-parity.ps1`: `--print` comparison and `--quota-service` fixture replay.
+- [x] `.github/workflows/ci.yml`: add a Rust quota `cargo test --manifest-path crates/bloom-quota/Cargo.toml`, `cargo clippy --manifest-path crates/bloom-quota/Cargo.toml`, and `cargo fmt --check --manifest-path crates/bloom-quota/Cargo.toml` job. Keep the Go job until P14.
 
 **One change built**
-- [ ] `bloom-quota` compiles without `gpui`, D3D11, Tauri, or `bloom-native`, and produces the console `agentquota` binary.
-- [ ] `roster.rs` carries all 11 IDs in exact `ItemAll` order with display names and `Present()` checks.
-- [ ] `core_io` provides share-mode open and read, `FileRenameInfoEx` retry rename for up to 2 s, the ordered lossy JSON parser with depth 64, and the `%APPDATA%\agent-quota` support path.
-- [ ] `num` and `time_parse` reproduce `Custom()`, `DotnetDouble()`, `ParseTime()`, and the `RoundToEven` window label vectors against Go.
-- [ ] `proc_win` provides `Find`, `Hidden`, `Spawn`, `Home`, and `ProcRunner` with `CREATE_NO_WINDOW` and `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
-- [ ] `safe_storage` provides DPAPI unprotect with `CRYPTPROTECT_UI_FORBIDDEN` and Chromium v10 AES-256-GCM decrypt.
-- [ ] `schedule` provides `Book`, `Poller`, `Visibility`, `Stale`, the 30 s and 5 min cadences, and 429 backoff.
-- [ ] `protocol` provides v1 `hello`, `ready`, `snapshot`, `agents`, `refresh`, `shutdown`, `bye`, and `error`.
-- [ ] `agentquota --print` prints 11 rows and exits 1 when any reader is unavailable; `--quota-service` completes a scripted handshake.
-- [ ] Stub readers replay captured Go readings, so `--print` and protocol parity run before any reader is ported.
+- [x] `bloom-quota` compiles without `gpui`, D3D11, Tauri, or `bloom-native`, and produces the console `agentquota` binary.
+- [x] `roster.rs` carries all 11 IDs in exact `ItemAll` order with display names and `Present()` checks.
+- [x] `core_io` provides share-mode open and read, `FileRenameInfoEx` retry rename for up to 2 s, the ordered lossy JSON parser with depth 64, and the `%APPDATA%\agent-quota` support path.
+- [x] `num` and `time_parse` reproduce `Custom()`, `DotnetDouble()`, `ParseTime()`, and the `RoundToEven` window label vectors against Go.
+- [x] `proc_win` provides `Find`, `Hidden`, `Spawn`, `Home`, and `ProcRunner` with `CREATE_NO_WINDOW` and `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+- [x] `safe_storage` provides DPAPI unprotect with `CRYPTPROTECT_UI_FORBIDDEN` and Chromium v10 AES-256-GCM decrypt.
+- [x] `schedule` provides `Book`, `Poller`, `Visibility`, `Stale`, the 30 s and 5 min cadences, and 429 backoff.
+- [x] `protocol` provides v1 `hello`, `ready`, `snapshot`, `agents`, `refresh`, `shutdown`, `bye`, and `error`.
+- [x] `agentquota --print` prints 11 rows and exits 1 when any reader is unavailable; `--quota-service` completes a scripted handshake.
+- [x] Stub readers replay captured Go readings, so `--print` and protocol parity run before any reader is ported.
 
 **Visible result**
-- [ ] Run `cargo run --bin agentquota -- --print` from `crates/bloom-quota`. It prints 11 rows in the same shape as `go run . --print`.
-- [ ] A scripted `hello`, `agents`, `refresh`, `shutdown` session returns valid v1 JSONL and omits hidden agents.
-- [ ] Bloom and a hidden parent can spawn the console binary with no window flash.
-- [ ] The parity script prints a per-agent diff and fails on one changed field.
+- [x] Run `cargo run --bin agentquota -- --print` from `crates/bloom-quota`. It prints 11 rows in the same shape as `go run . --print`.
+- [x] A scripted `hello`, `agents`, `refresh`, `shutdown` session returns valid v1 JSONL and omits hidden agents.
+- [x] Bloom and a hidden parent can spawn the console binary with no window flash.
+- [x] The parity script prints a per-agent diff and fails on one changed field.
 
 **Unit verification**
-- [ ] `roster_matches_go_item_all` compares IDs and order against a fixture generated from the Go tree.
-- [ ] `custom_matches_go_vectors`: 15 significant digits, half away from zero, trailing-zero trim, and `-0` across the Go test vectors.
-- [ ] `parse_time_matches_go_vectors`: 42-character cap, missing zone treated as local, `Z` treated as UTC, offsets, and invalid stamps.
-- [ ] `parse_json_preserves_key_order_and_depth_64` plus duplicate-key and lossy UTF-8 vectors shared with Go.
-- [ ] `share_open_allows_rename_while_streaming` and `share_read_file_allows_rename_while_open`.
-- [ ] `atomic_rename_retry_survives_two_second_deny` with a held handle and no partial target.
-- [ ] `job_object_kills_tree_on_handle_close`, `create_no_window_is_set`, and a timeout kills the whole tree.
-- [ ] `dpapi_round_trip` and `chromium_v10_decrypts_fixture` with a generated key and blob.
-- [ ] `protocol_round_trip_v1` covers every request and event, including an empty snapshot with all agents hidden.
-- [ ] `parity_script_detects_one_field_drift` feeds a deliberately changed fixture and expects a nonzero exit.
+- [x] `roster_matches_go_item_all` compares IDs and order against a fixture generated from the Go tree.
+- [x] `custom_matches_go_vectors`: 15 significant digits, half away from zero, trailing-zero trim, and `-0` across the Go test vectors.
+- [x] `parse_time_matches_go_vectors`: 42-character cap, missing zone treated as local, `Z` treated as UTC, offsets, and invalid stamps.
+- [x] `parse_json_preserves_key_order_and_depth_64` plus duplicate-key and lossy UTF-8 vectors shared with Go.
+- [x] `share_open_allows_rename_while_streaming` and `share_read_file_allows_rename_while_open`.
+- [x] `atomic_rename_retry_survives_two_second_deny` with a held handle and no partial target.
+- [x] `job_object_kills_tree_on_handle_close`, `create_no_window_is_set`, and a timeout kills the whole tree.
+- [x] `dpapi_round_trip` and `chromium_v10_decrypts_fixture` with a generated key and blob.
+- [x] `protocol_round_trip_v1` covers every request and event, including an empty snapshot with all agents hidden.
+- [x] `parity_script_detects_one_field_drift` feeds a deliberately changed fixture and expects a nonzero exit.
 
 **Live verification**
-- [ ] Run Rust `--print` with stub readers replaying the saved Go `--print` snapshot. Pass: output and exit code are byte-for-byte identical to the saved Go output.
-- [ ] Run the scripted `--quota-service` session against both binaries. Pass: every JSON field matches, and a hidden-agent request removes exactly the requested IDs.
-- [ ] Spawn the Rust binary from a `CREATE_NO_WINDOW` parent. Pass: no console window, no flash, and stdout is still readable by the parent.
-- [ ] Hold a temporary settings file open from a second process and run the rename helper. Pass: the write completes within 2 s and the target is complete.
+- [x] Run Rust `--print` with stub readers replaying the saved Go `--print` snapshot. Pass: output and exit code are byte-for-byte identical to the saved Go output.
+- [x] Run the scripted `--quota-service` session against both binaries. Pass: every JSON field matches, and a hidden-agent request removes exactly the requested IDs.
+- [x] Spawn the Rust binary from a `CREATE_NO_WINDOW` parent. Pass: no console window, no flash, and stdout is still readable by the parent.
+- [x] Hold a temporary settings file open from a second process and run the rename helper. Pass: the write completes within 2 s and the target is complete.
 
 **Perf verification**
-- [ ] Metric: release binary size. Probe: `Get-Item` on `agentquota.exe`. Go baseline 7.86 MB. Target 3-5 MB. Fail above 6 MB.
-- [ ] Metric: `agentquota --print` wall time with stub readers. Probe: five runs, process start to exit. Fail if p50 exceeds the Go `--print` p50 by more than 20%.
-- [ ] Metric: `agentquota --quota-service` handshake to first snapshot with stub readers. Probe: timestamped JSONL. Fail if p95 exceeds 250 ms.
-- [ ] Baseline rule: measure the Go binary on the same machine and the same commit first, and record both tables in the P10 PR.
+- [x] Metric: release binary size. Probe: `Get-Item` on `agentquota.exe`. Go baseline 7.86 MB. Target 3-5 MB. Fail above 6 MB.
+- [x] Metric: `agentquota --print` wall time with stub readers. Probe: five runs, process start to exit. Fail if p50 exceeds the Go `--print` p50 by more than 20%.
+- [x] Metric: `agentquota --quota-service` handshake to first snapshot with stub readers. Probe: timestamped JSONL. Fail if p95 exceeds 250 ms.
+- [x] Baseline rule: measure the Go binary on the same machine and the same commit first, and record both tables in the P10 PR.
 
 **Review gate**
 - [ ] Operator reviews the dependency list and confirms no `gpui`, D3D11, Tauri, or `bloom-native` dependency.
