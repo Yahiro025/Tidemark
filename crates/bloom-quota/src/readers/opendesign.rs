@@ -355,10 +355,10 @@ mod tests {
       "billingMode": "shared",
       "taskCheck": "ready",
       "schemaVersion": 1,
-      "workspaceId": "m47v6ex3o1owgxmuncdn1n9g",
+      "workspaceId": "ws_example_0001",
       "generatedAt": "2026-11-15T06:17:13.128Z",
       "codingPlan": {
-        "workspaceId": "m47v6ex3o1owgxmuncdn1n9g",
+        "workspaceId": "ws_example_0001",
         "generatedAt": "2026-11-15T06:17:13.098Z",
         "eligible": true,
         "tier": "go",

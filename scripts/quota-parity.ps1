@@ -1,29 +1,24 @@
-# quota-parity.ps1 - Go vs Rust parity for the P10 quota foundation.
+# quota-parity.ps1 - Rust quota binary against the saved golden fixtures.
 #
-# FixtureMode (default):
-#   * Rust `--print --replay-fixture` must equal the saved Go `--print` bytes and
-#     exit code.
-#   * Rust `--quota-service --replay-fixture` must reproduce the saved Go ready,
-#     snapshot and bye lines byte for byte, filter a hidden subset exactly, and
-#     send `readings: []` when every agent is hidden.
+# The fixtures under `crates/bloom-quota/tests/fixtures/parity/` were captured
+# from the last Go helper before P14 deleted it. They are the parity contract
+# now: the Rust binary must reproduce those bytes, with no Go toolchain present.
+# P9 keeps the archived installer of that Go-helper release for rollback.
+#
+#   * `--print --replay-fixture` must equal `go-print.txt` bytes and exit code.
+#   * `--quota-service --replay-fixture` must reproduce the saved ready, snapshot
+#     and bye lines byte for byte, filter a hidden subset exactly, and send
+#     `readings: []` when every agent is hidden.
 #   * Both binaries run one deterministic all-hidden session; their full stdout
 #     must match byte for byte.
-#
-# LiveMode (-LiveMode):
-#   * Both binaries read every agent live. Agent ids, order, state and the
-#     percentage rounded to whole numbers must match; detail text is compared
-#     after digits are replaced, because counts and clock times move between
-#     two reads.
 #
 # Any single field drift exits 1.
 
 [CmdletBinding()]
 param(
-    [switch]$LiveMode,
     [string]$ReplayFixture = "",
     [string]$FixtureDir = "",
-    [string]$RustBin = "",
-    [string]$GoBin = ""
+    [string]$RustBin = ""
 )
 
 $ErrorActionPreference = 'Stop'
@@ -41,13 +36,6 @@ if (-not $RustBin) {
         $release = Join-Path $root 'crates/bloom-quota/target/release/agentquota.exe'
         $debug = Join-Path $root 'crates/bloom-quota/target/debug/agentquota.exe'
         if (Test-Path $release) { $RustBin = $release } else { $RustBin = $debug }
-    }
-}
-if (-not $GoBin) {
-    if ($env:BLOOM_GO_BIN) {
-        $GoBin = $env:BLOOM_GO_BIN
-    } else {
-        $GoBin = Join-Path $env:TEMP 'p10-go/agentquota.exe'
     }
 }
 
@@ -92,7 +80,7 @@ function Compare-Bytes([string]$leftPath, [string]$rightPath, [string]$label) {
     $from = [Math]::Max(0, $at - 60)
     $lSnip = if ($l.Length -gt $from) { $l.Substring($from, [Math]::Min(160, $l.Length - $from)) } else { '' }
     $rSnip = if ($r.Length -gt $from) { $r.Substring($from, [Math]::Min(160, $r.Length - $from)) } else { '' }
-    Fail "${label}: first difference at byte $at`n  rust: $lSnip`n  go:   $rSnip"
+    Fail "${label}: first difference at byte $at`n  rust:  $lSnip`n  golden: $rSnip"
 }
 
 function Run-ToFile([string]$exe, [string]$arguments, [string]$outPath, [string]$stdinPath = "") {
@@ -150,77 +138,53 @@ if (-not (Test-Path $RustBin)) {
     Fail "Rust binary not found: $RustBin (run cargo build in crates/bloom-quota)"
     exit 1
 }
-if ($LiveMode -and -not (Test-Path $GoBin)) {
-    Fail "Go binary not found: $GoBin (run: go build -o `"$GoBin`" .)"
-    exit 1
-}
 
 $temp = Join-Path $env:TEMP ('quota-parity-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $temp | Out-Null
 
 try {
-    if (-not $LiveMode) {
-        # 1. --print, byte for byte.
-        $rustPrint = Join-Path $temp 'rust-print.txt'
-        $rustCode = Run-ToFile $RustBin ('--print --replay-fixture "' + $ReplayFixture + '"') $rustPrint
-        $fixture = Get-Content -Raw -Encoding UTF8 $ReplayFixture | ConvertFrom-Json
-        $wantCode = if ($null -ne $fixture.printExitCode) { [int]$fixture.printExitCode } else { 0 }
-        Compare-PrintRows $rustPrint (Join-Path $FixtureDir 'go-print.txt') '--print replay'
-        Compare-Bytes $rustPrint (Join-Path $FixtureDir 'go-print.txt') '--print replay output'
-        Assert ($rustCode -eq $wantCode) "--print exit code $rustCode (want $wantCode)"
+    # 1. --print, byte for byte.
+    $rustPrint = Join-Path $temp 'rust-print.txt'
+    $rustCode = Run-ToFile $RustBin ('--print --replay-fixture "' + $ReplayFixture + '"') $rustPrint
+    $fixture = Get-Content -Raw -Encoding UTF8 $ReplayFixture | ConvertFrom-Json
+    $wantCode = if ($null -ne $fixture.printExitCode) { [int]$fixture.printExitCode } else { 0 }
+    Compare-PrintRows $rustPrint (Join-Path $FixtureDir 'go-print.txt') '--print replay'
+    Compare-Bytes $rustPrint (Join-Path $FixtureDir 'go-print.txt') '--print replay output'
+    Assert ($rustCode -eq $wantCode) "--print exit code $rustCode (want $wantCode)"
 
-        # 2. --quota-service replay against the saved Go transcript lines.
-        $rustService = Join-Path $temp 'rust-service.jsonl'
-        $serviceCode = Run-ToFile $RustBin ('--quota-service --replay-fixture "' + $ReplayFixture + '"') $rustService (Join-Path $FixtureDir 'service-session.jsonl')
-        Assert ($serviceCode -eq 0) "--quota-service exit code $serviceCode"
+    # 2. --quota-service replay against the saved golden transcript lines.
+    $rustService = Join-Path $temp 'rust-service.jsonl'
+    $serviceCode = Run-ToFile $RustBin ('--quota-service --replay-fixture "' + $ReplayFixture + '"') $rustService (Join-Path $FixtureDir 'service-session.jsonl')
+    Assert ($serviceCode -eq 0) "--quota-service exit code $serviceCode"
 
-        $lines = [System.IO.File]::ReadAllLines($rustService, [System.Text.Encoding]::UTF8)
-        Assert ($lines.Count -eq 5) "--quota-service wrote 5 lines (got $($lines.Count))"
-        if ($lines.Count -ge 5) {
-            $readyPath = Join-Path $temp 'rust-ready.jsonl'
-            $snapshotPath = Join-Path $temp 'rust-snapshot.jsonl'
-            $byePath = Join-Path $temp 'rust-bye.jsonl'
-            Write-Lf $readyPath ($lines[0] + [string][char]10)
-            Write-Lf $snapshotPath ($lines[2] + [string][char]10)
-            Write-Lf $byePath ($lines[4] + [string][char]10)
-            Compare-Bytes $readyPath (Join-Path $FixtureDir 'go-ready.jsonl') 'ready line'
-            Compare-Bytes $snapshotPath (Join-Path $FixtureDir 'go-snapshot.jsonl') 'settled snapshot'
-            Compare-Bytes $byePath (Join-Path $FixtureDir 'go-bye.jsonl') 'bye line'
+    $lines = [System.IO.File]::ReadAllLines($rustService, [System.Text.Encoding]::UTF8)
+    Assert ($lines.Count -eq 5) "--quota-service wrote 5 lines (got $($lines.Count))"
+    if ($lines.Count -ge 5) {
+        $readyPath = Join-Path $temp 'rust-ready.jsonl'
+        $snapshotPath = Join-Path $temp 'rust-snapshot.jsonl'
+        $byePath = Join-Path $temp 'rust-bye.jsonl'
+        Write-Lf $readyPath ($lines[0] + [string][char]10)
+        Write-Lf $snapshotPath ($lines[2] + [string][char]10)
+        Write-Lf $byePath ($lines[4] + [string][char]10)
+        Compare-Bytes $readyPath (Join-Path $FixtureDir 'go-ready.jsonl') 'ready line'
+        Compare-Bytes $snapshotPath (Join-Path $FixtureDir 'go-snapshot.jsonl') 'settled snapshot'
+        Compare-Bytes $byePath (Join-Path $FixtureDir 'go-bye.jsonl') 'bye line'
 
-            $empty = $lines[1] | ConvertFrom-Json
-            Assert ($empty.op -eq 'snapshot' -and $empty.readings.Count -eq 0) 'all-hidden hello sends an empty snapshot array'
-            Assert ($lines[1] -match '"readings":\[\]') 'empty snapshot is encoded as readings: []'
+        $empty = $lines[1] | ConvertFrom-Json
+        Assert ($empty.op -eq 'snapshot' -and $empty.readings.Count -eq 0) 'all-hidden hello sends an empty snapshot array'
+        Assert ($lines[1] -match '"readings":\[\]') 'empty snapshot is encoded as readings: []'
 
-            $subset = $lines[3] | ConvertFrom-Json
-            $expected = @('kiro', 'codex', 'copilot', 'devin', 'antigravity', 'grokbot', 'commandcode', 'qoder', 'opencode')
-            $ids = @($subset.readings | ForEach-Object { $_.id })
-            Assert (($ids -join ',') -eq ($expected -join ',')) 'hidden subset removes exactly claude and opendesign, in order'
-        }
-
-        # 3. One deterministic all-hidden session, against the saved Go output.
-        $session = Join-Path $FixtureDir 'hidden-session.jsonl'
-        $rustHidden = Join-Path $temp 'rust-hidden.jsonl'
-        $null = Run-ToFile $RustBin '--quota-service' $rustHidden $session
-        Compare-Bytes $rustHidden (Join-Path $FixtureDir 'go-hidden.jsonl') 'deterministic all-hidden session'
-    } else {
-        # LiveMode: two live reads, compared per field with volatile parts normalized.
-        $rustPrint = Join-Path $temp 'rust-live.txt'
-        $goPrint = Join-Path $temp 'go-live.txt'
-        $null = Run-ToFile $RustBin '--print' $rustPrint
-        $null = Run-ToFile $GoBin '--print' $goPrint
-        $rustRows = @(Read-PrintRows $rustPrint)
-        $goRows = @(Read-PrintRows $goPrint)
-        Assert ($rustRows.Count -eq $goRows.Count) "live row count $($rustRows.Count) vs $($goRows.Count)"
-        $count = [Math]::Min($rustRows.Count, $goRows.Count)
-        for ($i = 0; $i -lt $count; $i++) {
-            $r = $rustRows[$i]
-            $g = $goRows[$i]
-            $label = "row $i ($($g.id))"
-            Assert ($r.id -eq $g.id) "$label id"
-            Assert ($r.percent -eq $g.percent) "$label percent $($r.percent) vs $($g.percent)"
-            Assert ((Normalize-Detail $r.detail) -eq (Normalize-Detail $g.detail)) "$label normalized detail"
-        }
+        $subset = $lines[3] | ConvertFrom-Json
+        $expected = @('kiro', 'codex', 'copilot', 'devin', 'antigravity', 'grokbot', 'commandcode', 'qoder', 'opencode')
+        $ids = @($subset.readings | ForEach-Object { $_.id })
+        Assert (($ids -join ',') -eq ($expected -join ',')) 'hidden subset removes exactly claude and opendesign, in order'
     }
+
+    # 3. One deterministic all-hidden session, against the saved golden output.
+    $session = Join-Path $FixtureDir 'hidden-session.jsonl'
+    $rustHidden = Join-Path $temp 'rust-hidden.jsonl'
+    $null = Run-ToFile $RustBin '--quota-service' $rustHidden $session
+    Compare-Bytes $rustHidden (Join-Path $FixtureDir 'go-hidden.jsonl') 'deterministic all-hidden session'
 } finally {
     Remove-Item -Recurse -Force $temp -ErrorAction SilentlyContinue
 }

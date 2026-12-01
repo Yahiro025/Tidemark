@@ -8,11 +8,17 @@
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::System::Threading::{
+    CreateEventW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
+};
 
 use crate::claude_reset_cache::claude_reset_history;
 use crate::claude_snapshot::{
@@ -311,5 +317,210 @@ pub fn watch_claude_config(poller: Arc<Poller>, stop: Receiver<()>) {
             Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => watch.tick(Utc::now()),
         }
+    }
+}
+
+/// The status-line bridge's wake event. `agentquota.exe` signals it after
+/// writing a snapshot; Bloom waits on it so a status-line update refreshes
+/// Claude immediately instead of on the five-minute cadence.
+pub const CLAUDE_SNAPSHOT_EVENT: &str = "Local\\BloomClaudeSnapshotUpdated";
+
+/// How long one event wait runs before the watcher re-checks its stop channel.
+pub const CLAUDE_SNAPSHOT_WAIT: Duration = Duration::from_millis(250);
+
+fn wide(name: &str) -> Vec<u16> {
+    name.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// A private event name for a test, so parallel runs never share one wait.
+pub fn claude_snapshot_event_name_for(scope: &str) -> String {
+    format!("{CLAUDE_SNAPSHOT_EVENT}-{scope}")
+}
+
+/// An event handle owned by its creator; the watcher opens or creates the same
+/// auto-reset event by name.
+pub struct ClaudeSnapshotEvent(HANDLE);
+
+impl ClaudeSnapshotEvent {
+    /// Creates the event, or opens the existing one. `None` only when the name
+    /// cannot be created, which leaves the config watch as the only source.
+    pub fn create(name: &str) -> Option<Self> {
+        let event_wide = wide(name);
+        unsafe { CreateEventW(None, false, false, PCWSTR(event_wide.as_ptr())) }
+            .ok()
+            .map(ClaudeSnapshotEvent)
+    }
+
+    pub fn signal(&self) -> bool {
+        unsafe { SetEvent(self.0).is_ok() }
+    }
+}
+
+impl Drop for ClaudeSnapshotEvent {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Signals the named event. A Bloom that is not running means no event exists,
+/// so this is a failed `OpenEventW` and returns in well under a millisecond.
+pub fn signal_claude_snapshot_event_named(name: &str) -> bool {
+    let event_wide = wide(name);
+    unsafe {
+        let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(event_wide.as_ptr())) else {
+            return false;
+        };
+        let signalled = SetEvent(event).is_ok();
+        let _ = CloseHandle(event);
+        signalled
+    }
+}
+
+/// Signals the shipping wake event. Never fails the caller.
+pub fn signal_claude_snapshot_event() -> bool {
+    signal_claude_snapshot_event_named(CLAUDE_SNAPSHOT_EVENT)
+}
+
+/// Wait on the shipping event and refresh only Claude.
+pub fn watch_claude_snapshot_event(poller: Arc<Poller>, stop: Receiver<()>) {
+    watch_claude_snapshot_event_named(CLAUDE_SNAPSHOT_EVENT, poller, stop);
+}
+
+/// Wait on `event_name` and refresh only Claude. A status-line update carries
+/// nothing for the other ten agents, so none of them may be re-read.
+pub fn watch_claude_snapshot_event_named(
+    event_name: &str,
+    poller: Arc<Poller>,
+    stop: Receiver<()>,
+) {
+    let Some(event) = ClaudeSnapshotEvent::create(event_name) else {
+        return;
+    };
+    loop {
+        match stop.try_recv() {
+            Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+        let waited =
+            unsafe { WaitForSingleObject(event.0, CLAUDE_SNAPSHOT_WAIT.as_millis() as u32) };
+        if waited == WAIT_OBJECT_0 {
+            poller.refresh_one(CLAUDE);
+        } else if waited != WAIT_TIMEOUT {
+            // A broken handle must not spin; keep the config watch alive.
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// Both Claude wake sources with one stop switch. Dropping the value joins
+/// both threads, so a shutdown never leaves a watcher behind.
+#[derive(Default)]
+pub struct ClaudeWatchers {
+    stops: Vec<Sender<()>>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl ClaudeWatchers {
+    pub fn stop(&mut self) {
+        self.stops.clear();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for ClaudeWatchers {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Starts the config watch and the status-line wake watch. Neither thread
+/// starts a provider read: the config watch observes a verified cache, and the
+/// event watch refreshes Claude alone.
+pub fn start_claude_watchers(poller: Arc<Poller>) -> ClaudeWatchers {
+    let mut watchers = ClaudeWatchers::default();
+
+    let (stop, stopped) = std::sync::mpsc::channel();
+    watchers.stops.push(stop);
+    let for_config = Arc::clone(&poller);
+    if let Ok(thread) = std::thread::Builder::new()
+        .name("claude-config-watch".to_string())
+        .spawn(move || watch_claude_config(for_config, stopped))
+    {
+        watchers.threads.push(thread);
+    }
+
+    let (stop, stopped) = std::sync::mpsc::channel();
+    watchers.stops.push(stop);
+    let for_event = Arc::clone(&poller);
+    if let Ok(thread) = std::thread::Builder::new()
+        .name("claude-snapshot-watch".to_string())
+        .spawn(move || watch_claude_snapshot_event(for_event, stopped))
+    {
+        watchers.threads.push(thread);
+    }
+
+    watchers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Reading;
+    use crate::schedule::Poller;
+
+    #[test]
+    fn snapshot_event_wakes_only_claude_refresh() {
+        let name = claude_snapshot_event_name_for(&format!("wake-{}", std::process::id()));
+        let event = ClaudeSnapshotEvent::create(&name).expect("test event");
+        let (reads, read_log) = std::sync::mpsc::channel();
+        let poller = Poller::new(
+            move |id| {
+                let _ = reads.send(id.to_string());
+                Reading::new(5.0, "ok")
+            },
+            |_| true,
+            || {},
+        );
+
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let watcher = std::thread::spawn({
+            let poller = Arc::clone(&poller);
+            move || watch_claude_snapshot_event_named(&name, poller, stopped)
+        });
+
+        // The watcher opens this same event; a signal that lands before its
+        // first wait still wakes it, because the event stays signalled. Retry
+        // only until the watcher thread has reached its wait.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let first = loop {
+            assert!(event.signal(), "the test event must stay signalable");
+            if let Ok(id) = read_log.recv_timeout(Duration::from_millis(100)) {
+                break id;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the watcher never refreshed Claude"
+            );
+        };
+        assert_eq!(first, "claude", "only Claude may be re-read");
+        assert!(
+            read_log.recv_timeout(Duration::from_millis(300)).is_err(),
+            "a snapshot wake must touch no other reader"
+        );
+
+        drop(stop);
+        watcher.join().expect("the watcher stops on its channel");
+    }
+
+    #[test]
+    fn signalling_without_a_listener_is_a_fast_no_op() {
+        let name = claude_snapshot_event_name_for(&format!("absent-{}", std::process::id()));
+        let started = std::time::Instant::now();
+        assert!(!signal_claude_snapshot_event_named(&name));
+        assert!(started.elapsed() < Duration::from_millis(50));
     }
 }

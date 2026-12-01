@@ -16,6 +16,9 @@ path = "src/main.rs"
 
 [dependencies]
 gpui = "=0.2.2"
+# Shape 1: the quota poller, readers and v1 protocol run in this process. The
+# path dependency keeps one roster and one wire model for both crates.
+bloom-quota = { path = "../crates/bloom-quota" }
 # Win32_Security carries the SECURITY_ATTRIBUTES parameter type of
 # CreateMutexW/CreateEventW; Win32_Storage_Xps is where windows 0.62 declares
 # PrintWindow (it moved out of Win32::Graphics::Gdi).

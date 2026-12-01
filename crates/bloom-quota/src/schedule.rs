@@ -5,7 +5,9 @@
 //! one read per agent is in flight. The cadence is 30 seconds for Copilot,
 //! Devin and Grok Bot and five minutes for the rate-limited and heavy readers.
 
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
@@ -380,7 +382,11 @@ pub fn run_detached(poller: Arc<Poller>, ids: Vec<String>) {
         let poller = Arc::clone(&poller);
         std::thread::spawn(move || {
             let read = &poller.read;
-            let reading = read(&id);
+            // A panicking reader is one failed row, not a dead poller: the
+            // thread boundary is the containment point, and `finished` always
+            // clears the busy flag so the agent cannot wedge.
+            let reading = catch_unwind(AssertUnwindSafe(|| read(&id)))
+                .unwrap_or_else(|payload| Reading::fail(panic_detail(payload.as_ref())));
             if !reading.ok() {
                 crate::logf!("quota {id}: {}", reading.detail);
             }
@@ -395,6 +401,16 @@ pub fn run_detached(poller: Arc<Poller>, ids: Vec<String>) {
             }
         });
     }
+}
+
+/// The message a panicking reader left behind, so its failed row explains itself.
+fn panic_detail(payload: &(dyn Any + Send)) -> String {
+    let text = payload
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "reader panicked".to_string());
+    format!("quota reader panicked: {text}")
 }
 
 /// The parent's hidden set, shared with the poller's `is_on`.
@@ -529,5 +545,54 @@ mod tests {
         assert!(visible.on("kiro"));
         visible.set_hidden(&[]);
         assert!(visible.on("claude"));
+    }
+
+    #[test]
+    fn poller_catches_reader_panic_and_clears_busy() {
+        let visible = Visibility::new();
+        let (changed, notified) = std::sync::mpsc::channel();
+        let poller = Poller::new(
+            |id| {
+                if id == "copilot" || id == "kiro" {
+                    panic!("reader bomb");
+                }
+                Reading::new(1.0, "ok")
+            },
+            visibility_on(&visible),
+            move || {
+                let _ = changed.send(());
+            },
+        );
+        let wait = || {
+            notified
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("a panicking reader must still notify a change")
+        };
+
+        // No earlier good reading: the row explains the panic and is Failed.
+        poller.refresh_one("copilot");
+        wait();
+        assert!(!poller.busy("copilot"));
+        let (state, reading, err, present) = poller.display("copilot");
+        assert!(present);
+        assert_eq!(state, State::Failed);
+        assert!(reading.used.is_none());
+        assert!(err.contains("reader bomb"), "{err}");
+
+        // A good reading comes first: the panic goes Stale and keeps the number.
+        poller.seed("kiro", Reading::new(42.0, "good"), at(0));
+        poller.refresh_one("kiro");
+        wait();
+        assert!(!poller.busy("kiro"));
+        let (state, reading, err, _) = poller.display("kiro");
+        assert_eq!(state, State::Stale);
+        assert_eq!(reading.used, Some(42.0));
+        assert!(err.contains("reader bomb"), "{err}");
+
+        // The panic does not poison the poller: another agent still reads.
+        poller.refresh_one("devin");
+        wait();
+        assert!(!poller.busy("devin"));
+        assert_eq!(poller.display("devin").0, State::Ok);
     }
 }

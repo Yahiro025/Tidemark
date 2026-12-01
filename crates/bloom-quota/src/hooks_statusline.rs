@@ -41,7 +41,11 @@ pub fn run_statusline() -> i32 {
     let (done, wait) = std::sync::mpsc::channel();
     let captured = input.clone();
     let capture = std::thread::Builder::new().spawn(move || {
-        let _ = capture_claude_snapshot(&captured, Utc::now());
+        if capture_claude_snapshot(&captured, Utc::now()) {
+            // Wake a running Bloom now; with no Bloom the open fails in under a
+            // millisecond and the status line is unaffected.
+            let _ = crate::claude_watch::signal_claude_snapshot_event();
+        }
         let _ = done.send(());
     });
     let command = original_claude_statusline(&claude_home(), core_io::support_dir());

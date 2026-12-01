@@ -67,6 +67,13 @@ function Get-WebView2Count {
         Where-Object { $_.Name -ieq 'msedgewebview2.exe' }).Count
 }
 
+function Get-QuotaHelperCount {
+    param([int]$ProcessId)
+    # Shape 1 polls in process, so a child agentquota.exe is a regression.
+    @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$ProcessId" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ieq 'agentquota.exe' }).Count
+}
+
 function Get-Mark {
     param([string]$Text, [string]$Name)
     $match = [regex]::Match($Text, "(?m)^$Name=([0-9.]+)\s*$")
@@ -105,10 +112,12 @@ for ($run = 1; $run -le $Runs; $run++) {
 
         $footprint = $null
         $webview = 0
+        $quotaHelpers = 0
         $alive = $false
         if (-not $process.HasExited) {
             $footprint = Get-ProcessFootprint -ProcessId $process.Id
             $webview = Get-WebView2Count -ProcessId $process.Id
+            $quotaHelpers = Get-QuotaHelperCount -ProcessId $process.Id
             $alive = $true
         }
 
@@ -133,6 +142,7 @@ for ($run = 1; $run -le $Runs; $run++) {
             Handles         = if ($footprint) { $footprint.Handles } else { $null }
             Threads         = if ($footprint) { $footprint.Threads } else { $null }
             WebView2        = $webview
+            QuotaHelpers    = $quotaHelpers
             AliveAtSample   = $alive
         }
         $rows.Add($row)
@@ -160,7 +170,7 @@ Write-Output ("exe={0}" -f $Exe)
 Write-Output ("fixture={0}" -f $Fixture)
 Write-Output ''
 $rows | Format-Table Run, MainStartMs, AppNewMs, WindowOpenMs, FirstRenderMs, DataCompleteMs,
-    PrivateWsMb, PrivateCommitMb, Handles, Threads, WebView2, AliveAtSample -AutoSize | Out-String -Width 200 | Write-Output
+    PrivateWsMb, PrivateCommitMb, Handles, Threads, WebView2, QuotaHelpers, AliveAtSample -AutoSize | Out-String -Width 200 | Write-Output
 
 $firstRender = @($rows | Where-Object { $null -ne $_.FirstRenderMs } | ForEach-Object { $_.FirstRenderMs })
 $dataComplete = @($rows | Where-Object { $null -ne $_.DataCompleteMs } | ForEach-Object { $_.DataCompleteMs })
@@ -201,6 +211,12 @@ if (@($webviews | Where-Object { $_ -ne 0 }).Count -gt 0) {
     $failures.Add("msedgewebview2.exe children present")
 }
 Write-Output ("webview2_children max={0} (gate ==0)" -f (($webviews | Measure-Object -Maximum).Maximum))
+
+$helpers = ($rows | ForEach-Object { $_.QuotaHelpers })
+if (@($helpers | Where-Object { $_ -ne 0 }).Count -gt 0) {
+    $failures.Add("agentquota.exe child quota helper present")
+}
+Write-Output ("quota_helper_children max={0} (gate ==0)" -f (($helpers | Measure-Object -Maximum).Maximum))
 
 $stray = @(Get-Process bloom-native -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe })
 Write-Output ("stray_processes={0} (gate ==0)" -f $stray.Count)

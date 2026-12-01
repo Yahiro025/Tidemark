@@ -225,7 +225,7 @@ mod tests {
 
     fn payload(rolling: f64, weekly: f64, monthly: f64, now: DateTime<Utc>) -> String {
         format!(
-            r#"{{"data":{{"workspace":{{"name":"Bennett Workspace"}},"go":{{"rolling":{{"percent":{rolling},"limited":false,"resetsAt":{}}},"weekly":{{"percent":{weekly},"limited":false,"resetsAt":{}}},"monthly":{{"percent":{monthly},"limited":false,"resetsAt":{}}}}}}}}}"#,
+            r#"{{"data":{{"workspace":{{"name":"Example Workspace"}},"go":{{"rolling":{{"percent":{rolling},"limited":false,"resetsAt":{}}},"weekly":{{"percent":{weekly},"limited":false,"resetsAt":{}}},"monthly":{{"percent":{monthly},"limited":false,"resetsAt":{}}}}}}}}}"#,
             (now + chrono::Duration::hours(2)).timestamp_millis(),
             (now + chrono::Duration::days(3)).timestamp_millis(),
             (now + chrono::Duration::days(20)).timestamp_millis(),
@@ -237,10 +237,10 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2026, 11, 19, 12, 0, 0).unwrap();
         let reading = parse_usage(&payload(42.5, 61.0, 30.0, now), now);
         assert_eq!(reading.used, Some(61.0));
-        assert_eq!(reading.plan, "Bennett Workspace");
+        assert_eq!(reading.plan, "Example Workspace");
         assert!(reading
             .detail
-            .starts_with("Bennett Workspace · 5h 43% · week 61% · month 30%"));
+            .starts_with("Example Workspace · 5h 43% · week 61% · month 30%"));
         assert_eq!(reading.windows.len(), 3);
         assert_eq!(reading.details[1].label, "Week");
         assert_eq!(reading.details[1].value, "61% used");

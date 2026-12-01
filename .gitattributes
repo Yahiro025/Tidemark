@@ -1,4 +1,2 @@
-# Keep Go source files LF on Windows checkouts so gofmt -l matches CI and Unix.
-*.go text eol=lf
 # Parity fixtures are compared byte for byte: no EOL conversion on checkout.
 crates/bloom-quota/tests/fixtures/** -text

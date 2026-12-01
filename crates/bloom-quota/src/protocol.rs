@@ -14,7 +14,10 @@ use std::sync::{Arc, Mutex, Weak};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
-use crate::model::{Detail, Group, ResetCreditGrant, ResetCredits, State, Window};
+use crate::model::{
+    Detail, Group, ResetCreditGrant, ResetCreditKind, ResetCreditStatus, ResetCredits, State,
+    Window,
+};
 use crate::roster::{self, display_name, CLAUDE, ITEM_ALL};
 use crate::schedule::{Poller, Visibility};
 use crate::time_parse::format_rfc3339_nano;
@@ -77,6 +80,217 @@ pub fn decode_request(line: &[u8]) -> Result<ServiceRequest, String> {
         }
     }
     Ok(request)
+}
+
+/// One child line as a parent sees it. The parity tests decode a captured Go
+/// snapshot with it, so the fixture is checked against the same types the
+/// service emits, not a second hand-written schema.
+pub fn decode_event(line: &str) -> Option<ServiceEvent> {
+    let wire: WireEvent = serde_json::from_str(line.trim()).ok()?;
+    if wire.op.is_empty() {
+        return None;
+    }
+    Some(ServiceEvent {
+        v: wire.v,
+        op: wire.op,
+        message: wire.message.unwrap_or_default(),
+        agents: wire.agents.unwrap_or_default(),
+        readings: wire
+            .readings
+            .unwrap_or_default()
+            .into_iter()
+            .map(ServiceAgent::from)
+            .collect(),
+    })
+}
+
+/// The wire's RFC3339Nano text for one instant, for a parent converting a
+/// snapshot into its own model without depending on `chrono` itself.
+pub fn time_text(at: DateTime<Utc>) -> String {
+    format_rfc3339_nano(at)
+}
+
+#[derive(Deserialize)]
+struct WireEvent {
+    #[serde(default)]
+    v: i32,
+    #[serde(default)]
+    op: String,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    agents: Option<Vec<String>>,
+    #[serde(default)]
+    readings: Option<Vec<WireAgent>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct WireAgent {
+    id: String,
+    state: String,
+    busy: bool,
+    used: Option<f64>,
+    detail: String,
+    err: String,
+    help: String,
+    plan: String,
+    summary: String,
+    reset_label: String,
+    #[serde(rename = "reset5h")]
+    reset_5h: Option<DateTime<Utc>>,
+    observed_at: Option<DateTime<Utc>>,
+    last_good_at: Option<DateTime<Utc>>,
+    windows: Vec<WireWindow>,
+    groups: Vec<WireGroup>,
+    details: Vec<WireDetail>,
+    reset_credits: Option<WireResetCredits>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct WireWindow {
+    label: String,
+    used: f64,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct WireGroup {
+    name: String,
+    windows: Vec<WireWindow>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct WireDetail {
+    label: String,
+    value: String,
+    reset_at: Option<DateTime<Utc>>,
+    reset_text: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct WireResetCredits {
+    status: String,
+    reason: String,
+    observed_at: Option<DateTime<Utc>>,
+    grants: Vec<WireGrant>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct WireGrant {
+    kind: String,
+    count: i64,
+    expires_at: Option<DateTime<Utc>>,
+}
+
+fn state_of(name: &str) -> State {
+    match name {
+        "ok" => State::Ok,
+        "stale" => State::Stale,
+        "failed" => State::Failed,
+        _ => State::Waiting,
+    }
+}
+
+fn reset_status_of(name: &str) -> ResetCreditStatus {
+    match name {
+        "available" => ResetCreditStatus::Available,
+        "stale" => ResetCreditStatus::Stale,
+        "unsupported" => ResetCreditStatus::Unsupported,
+        _ => ResetCreditStatus::Unavailable,
+    }
+}
+
+fn reset_kind_of(name: &str) -> ResetCreditKind {
+    match name {
+        "session" => ResetCreditKind::Session,
+        "weekly" => ResetCreditKind::Weekly,
+        "fable" => ResetCreditKind::Fable,
+        "full" => ResetCreditKind::Full,
+        _ => ResetCreditKind::Unknown,
+    }
+}
+
+impl From<WireWindow> for Window {
+    fn from(wire: WireWindow) -> Self {
+        Window {
+            label: wire.label,
+            used: wire.used,
+        }
+    }
+}
+
+impl From<WireGroup> for Group {
+    fn from(wire: WireGroup) -> Self {
+        Group {
+            name: wire.name,
+            windows: wire.windows.into_iter().map(Window::from).collect(),
+        }
+    }
+}
+
+impl From<WireDetail> for Detail {
+    fn from(wire: WireDetail) -> Self {
+        Detail {
+            label: wire.label,
+            value: wire.value,
+            reset_at: wire.reset_at,
+            reset_text: wire.reset_text,
+        }
+    }
+}
+
+impl From<WireGrant> for ResetCreditGrant {
+    fn from(wire: WireGrant) -> Self {
+        ResetCreditGrant {
+            kind: reset_kind_of(&wire.kind),
+            count: wire.count,
+            expires_at: wire.expires_at,
+        }
+    }
+}
+
+impl From<WireResetCredits> for ResetCredits {
+    fn from(wire: WireResetCredits) -> Self {
+        ResetCredits {
+            status: reset_status_of(&wire.status),
+            reason: wire.reason,
+            observed_at: wire.observed_at,
+            grants: wire
+                .grants
+                .into_iter()
+                .map(ResetCreditGrant::from)
+                .collect(),
+        }
+    }
+}
+
+impl From<WireAgent> for ServiceAgent {
+    fn from(wire: WireAgent) -> Self {
+        ServiceAgent {
+            id: wire.id,
+            state: state_of(&wire.state),
+            busy: wire.busy,
+            used: wire.used,
+            detail: wire.detail,
+            err: wire.err,
+            help: wire.help,
+            plan: wire.plan,
+            summary: wire.summary,
+            reset_label: wire.reset_label,
+            reset5h: wire.reset_5h,
+            observed_at: wire.observed_at,
+            last_good_at: wire.last_good_at,
+            windows: wire.windows.into_iter().map(Window::from).collect(),
+            groups: wire.groups.into_iter().map(Group::from).collect(),
+            details: wire.details.into_iter().map(Detail::from).collect(),
+            reset_credits: wire.reset_credits.map(ResetCredits::from),
+        }
+    }
 }
 
 /// One agent inside a snapshot event.
@@ -852,5 +1066,60 @@ mod tests {
         let mut out = String::new();
         write_json_string("a\"b\\c/d&e'f+g<h>i`j\n\t\u{1}é", &mut out);
         assert_eq!(out, r#""a\"b\\c/d\u0026e'f+g\u003ch\u003ei`j\n\t\u0001é""#);
+    }
+
+    #[test]
+    fn decodes_the_captured_go_snapshot() {
+        let line = include_str!("../tests/fixtures/parity/go-snapshot.jsonl");
+        let event = decode_event(line).expect("the Go snapshot decodes");
+        assert_eq!(event.op, "snapshot");
+        assert_eq!(event.readings.len(), ITEM_ALL.len());
+        let ids: Vec<&str> = event
+            .readings
+            .iter()
+            .map(|agent| agent.id.as_str())
+            .collect();
+        assert_eq!(ids, ITEM_ALL);
+
+        let claude = event
+            .readings
+            .iter()
+            .find(|agent| agent.id == CLAUDE)
+            .expect("claude");
+        assert_eq!(claude.state, State::Ok);
+        assert_eq!(claude.used, Some(22.0));
+        assert_eq!(claude.plan, "Pro");
+        assert_eq!(claude.windows.len(), 2);
+        let credits = claude.reset_credits.as_ref().expect("reset credits");
+        assert_eq!(credits.status, ResetCreditStatus::Unavailable);
+        assert!(credits.reason.contains("Sign in"));
+
+        let codex = event
+            .readings
+            .iter()
+            .find(|agent| agent.id == roster::CODEX)
+            .expect("codex");
+        assert_eq!(
+            codex.reset5h,
+            Some(Utc.with_ymd_and_hms(2026, 12, 1, 9, 44, 33).unwrap())
+        );
+        assert_eq!(codex.details.len(), 3);
+        let credits = codex.reset_credits.as_ref().expect("banked resets");
+        assert_eq!(credits.status, ResetCreditStatus::Available);
+        assert_eq!(credits.grants.len(), 1);
+        assert_eq!(credits.grants[0].kind, ResetCreditKind::Unknown);
+        assert_eq!(credits.grants[0].count, 2);
+
+        let kiro = event
+            .readings
+            .iter()
+            .find(|agent| agent.id == roster::KIRO)
+            .expect("kiro");
+        assert_eq!(kiro.state, State::Failed);
+        assert!(kiro.help.contains("Kiro"));
+
+        // A blank or non-JSON line is noise, not an event.
+        assert!(decode_event("  ").is_none());
+        assert!(decode_event("not json").is_none());
     }
 }

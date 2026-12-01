@@ -30,7 +30,7 @@ use crate::platform::settings_file::{self, SettingsWatcher};
 use crate::platform::single_instance;
 use crate::platform::window::{self, AdoptOptions, AdoptedWindow, ZOrderStack};
 use crate::platform::{brightness, clock, hooks, power, shot, smtc, sysinfo, tray};
-use crate::services::quota::{self, QuotaEvent, QuotaWorker};
+use crate::services::quota::{self, QuotaWorker};
 use crate::ui::hud::{
     arm_hud_paint, take_hud_paint_ms, HudAction, HudKind, HudLifecycle, HudView, HudZOrderDecision,
 };
@@ -93,9 +93,9 @@ static NOTCH_WINDOW: OnceLock<WindowHandle<NotchStrip>> = OnceLock::new();
 static PENDING_RESIZE: AtomicBool = AtomicBool::new(false);
 /// The live settings every window and every hook reads.
 static SHARED_SETTINGS: OnceLock<SharedSettings> = OnceLock::new();
-/// The helper's command pipe, so a tab switch can ask for one fresh agent
+/// The poller's command pipe, so a tab switch can ask for one fresh agent
 /// without borrowing the whole runtime.
-static QUOTA_COMMANDS: OnceLock<flume::Sender<quota::ServiceCommand>> = OnceLock::new();
+static QUOTA_COMMANDS: OnceLock<flume::Sender<quota::QuotaCommand>> = OnceLock::new();
 
 thread_local! {
     /// AccessKit adapter for the Settings HWND. It is not `Send`, so it lives
@@ -103,7 +103,7 @@ thread_local! {
     static SETTINGS_A11Y: RefCell<Option<SettingsA11yHost>> = const { RefCell::new(None) };
     static HUD_RUNTIME: RefCell<HudRuntime> = RefCell::new(HudRuntime::default());
     /// Everything that must outlive `run`. `run` returns as soon as the windows
-    /// are wired, so a local owner would be dropped there and take the helper,
+    /// are wired, so a local owner would be dropped there and take the poller,
     /// the watcher, the drop target, and the hook with it.
     static RUNTIME: RefCell<Option<Runtime>> = const { RefCell::new(None) };
     /// The notch HWND. HWND is not `Send`, so it cannot live in a `OnceLock`.
@@ -120,15 +120,15 @@ struct HudRuntime {
     handle: Option<WindowHandle<HudView>>,
 }
 
-/// Long-lived services. Dropping this is the whole shutdown: the helper is
-/// asked to close and killed, the watcher thread is joined, the drop target is
+/// Long-lived services. Dropping this is the whole shutdown: the quota poller
+/// and its watchers stop, the watcher thread is joined, the drop target is
 /// revoked, and the keyboard hook is removed.
 struct Runtime {
     /// The notch's entity and z-order handles. Held, not read: dropping them
     /// while the process runs would leave the strip's owner unrooted.
     _bloom: Option<Bloom>,
     quota: Option<QuotaWorker>,
-    quota_events: Option<flume::Receiver<QuotaEvent>>,
+    quota_events: Option<flume::Receiver<QuotaSnapshot>>,
     settings_watch: Option<SettingsWatcher>,
     settings_events: flume::Receiver<Settings>,
     ole_events: Option<flume::Receiver<OleDropEvent>>,
@@ -144,8 +144,6 @@ struct Runtime {
     /// polls the system at most once a second.
     track: Option<smtc::NowPlaying>,
     media_poll_ms: u64,
-    /// Printed once per helper death instead of once per event.
-    degraded_logged: bool,
 }
 
 /// True when the tray asked for a restart. `main` re-execs after the loop exits.
@@ -175,21 +173,18 @@ pub struct RunOptions {
     pub bench_tabs: bool,
     /// P6: deterministic quota snapshot for captures and the data-complete mark.
     pub quota_fixture: Option<PathBuf>,
-    /// P7.5: explicit `agentquota.exe` for the live helper.
-    pub quota_helper: Option<PathBuf>,
-    /// P7.5: never spawn the live helper, independent of the fixture.
+    /// P7.5: never start live quota polling, independent of the fixture.
     pub no_quota_helper: bool,
-    /// P7.5: wait for the first real helper snapshot and print it.
+    /// P7.5: wait for the first real poller snapshot and print it.
     pub bench_live_quota: bool,
 }
 
 /// Work that has to happen before GPUI exists.
 ///
-/// The Go helper starts here, not inside `run`: `Application::new` is the
-/// 700 ms-plus half of startup, and the helper's first snapshot should already
+/// The in-process poller starts here, not inside `run`: `Application::new` is
+/// the 700 ms-plus half of startup, and the first reader threads should already
 /// be in flight while the window is created.
 pub struct Boot {
-    pub helper: Option<PathBuf>,
     pub cache: PathBuf,
     pub quota: Option<QuotaWorker>,
 }
@@ -197,66 +192,25 @@ pub struct Boot {
 impl Default for Boot {
     fn default() -> Self {
         Self {
-            helper: None,
             cache: PathBuf::new(),
             quota: None,
         }
     }
 }
 
-/// Resolves the helper and starts it. Must be called before `Application::new`.
+/// Starts Shape 1's in-process poller. Must be called before `Application::new`.
 pub fn boot(options: &RunOptions) -> Boot {
     let cache = quota_cache_path(options.settings_path.as_deref());
     if options.quota_fixture.is_some() || options.no_quota_helper {
-        return Boot {
-            helper: None,
-            cache,
-            quota: None,
-        };
+        return Boot { cache, quota: None };
     }
-    let Some(helper) = resolve_helper(options.quota_helper.as_deref()) else {
-        eprintln!("quota helper not found; the notch shows the cached snapshot only");
-        return Boot {
-            helper: None,
-            cache,
-            quota: None,
-        };
-    };
-    println!("quota_helper={}", helper.display());
-    let quota = QuotaWorker::spawn(helper.clone(), cache.clone());
+    let quota = QuotaWorker::spawn(cache.clone());
     let _ = QUOTA_COMMANDS.set(quota.commands());
+    println!("quota_mode=in-process");
     Boot {
-        helper: Some(helper),
         cache,
         quota: Some(quota),
     }
-}
-
-/// Explicit flag, then a sibling `agentquota.exe`, then the installed Bloom
-/// helper. A name that does not exist is skipped with a reason rather than
-/// spawned and left failing in a restart loop.
-pub fn resolve_helper(explicit: Option<&Path>) -> Option<PathBuf> {
-    if let Some(path) = explicit {
-        if path.is_file() {
-            return Some(path.to_path_buf());
-        }
-        eprintln!("--quota-helper {} does not exist", path.display());
-    }
-    if let Some(dir) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
-    {
-        let sibling = dir.join("agentquota.exe");
-        if sibling.is_file() {
-            return Some(sibling);
-        }
-    }
-    std::env::var_os("LOCALAPPDATA").and_then(|local| {
-        let installed = PathBuf::from(local)
-            .join("com.sehaz.bloom")
-            .join("agentquota.exe");
-        installed.is_file().then_some(installed)
-    })
 }
 
 /// The last-good snapshot beside the settings file. Keeping it next to
@@ -281,7 +235,7 @@ pub fn shutdown() {
     RUNTIME.with(|slot| {
         let runtime = slot.borrow_mut().take();
         if let Some(mut runtime) = runtime {
-            // Dropping the worker sends `shutdown` and kills a wedged helper.
+            // Dropping the worker stops the poller and both Claude watchers.
             if let Some(mut quota) = runtime.quota.take() {
                 quota.shutdown();
             }
@@ -344,8 +298,8 @@ pub fn run(cx: &mut App, options: RunOptions, boot: Boot) -> anyhow::Result<()> 
         .and_then(panel_tab_for)
         .unwrap_or_default();
     PANEL_TAB.store(tab_code(restored_tab), Ordering::SeqCst);
-    // Frame one paints the last-good snapshot; the live helper replaces it as
-    // soon as its first `snapshot` line lands.
+    // Frame one paints the last-good snapshot; the live poller replaces it as
+    // soon as its first reading settles.
     let initial_snapshot = load_snapshot_for(options.quota_fixture.as_deref(), &boot.cache);
     let utc_offset = clock::local_utc_offset_secs();
 
@@ -499,7 +453,6 @@ pub fn run(cx: &mut App, options: RunOptions, boot: Boot) -> anyhow::Result<()> 
             bars: SmallVec::new(),
             track: None,
             media_poll_ms: 0,
-            degraded_logged: false,
         });
     });
 
@@ -1334,7 +1287,7 @@ fn record_last_panel(tab: NotchPanelTab) {
 fn refresh_tab(tab: NotchPanelTab, cx: &mut App) {
     if tab == NotchPanelTab::Quotas {
         if let Some(commands) = QUOTA_COMMANDS.get() {
-            let _ = commands.send(quota::ServiceCommand::refresh(None));
+            let _ = commands.send(quota::QuotaCommand::Refresh(None));
         }
     }
     refresh_panes(cx);
@@ -1396,7 +1349,7 @@ fn remember_shelf_path(id: Option<u64>, path: &str) {
 }
 
 /// Drains every service channel and repaints what changed. Runs on the UI thread
-/// from the parked action loop, so the drawer's lazy tick and the helper's
+/// from the parked action loop, so the drawer's lazy tick and the poller's
 /// snapshot land in the same frame.
 fn pump_live(cx: &mut App) {
     if PENDING_RESIZE.swap(false, Ordering::SeqCst) {
@@ -1441,27 +1394,10 @@ fn pump_quota(cx: &mut App) {
         return;
     };
     let utc_offset = clock::local_utc_offset_secs();
-    while let Ok(event) = receiver.try_recv() {
-        match event {
-            QuotaEvent::Snapshot(snapshot) => {
-                strip.update(cx, |strip, cx| {
-                    strip.set_quota_snapshot(snapshot, utc_offset, cx)
-                });
-            }
-            QuotaEvent::Degraded(reason) => {
-                // One line per death: a helper that keeps failing would
-                // otherwise flood stderr with the same restart reason.
-                let first = RUNTIME.with(|slot| {
-                    slot.borrow_mut()
-                        .as_mut()
-                        .map(|rt| std::mem::replace(&mut rt.degraded_logged, true))
-                        .unwrap_or(false)
-                });
-                if !first {
-                    eprintln!("quota: {reason}");
-                }
-            }
-        }
+    while let Ok(snapshot) = receiver.try_recv() {
+        strip.update(cx, |strip, cx| {
+            strip.set_quota_snapshot(snapshot, utc_offset, cx)
+        });
     }
 }
 
@@ -2066,8 +2002,8 @@ async fn run_live_quota_probe(cx: &mut gpui::AsyncApp, strip: Option<Entity<Notc
                 })
             })
             .unwrap_or((0, 0, Vec::new()));
-        // A roster alone is the helper's `hello` snapshot; a reading is proof a
-        // real agent answered through the live session.
+        // A roster alone is the waiting snapshot; a reading is proof a real
+        // agent answered through the in-process poller.
         if snapshot.1 > 0 {
             break;
         }
@@ -2077,11 +2013,17 @@ async fn run_live_quota_probe(cx: &mut gpui::AsyncApp, strip: Option<Entity<Notc
         waited += 100;
     }
 
+    println!("quota_mode=in-process");
     println!("live_quota_wait_ms={waited}");
     println!("live_quota_ms={:.2}", crate::elapsed_ms());
     println!("live_quota_agents={}", snapshot.0);
     println!("live_quota_readings={}", snapshot.1);
     println!("live_quota_ids={}", snapshot.2.join(","));
+    let helpers = crate::platform::sysinfo::child_process_names()
+        .iter()
+        .filter(|name| name.eq_ignore_ascii_case("agentquota.exe"))
+        .count();
+    println!("child_quota_helpers={helpers}");
     let _ = cx.update(|cx| cx.quit());
 }
 

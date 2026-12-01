@@ -1,6 +1,6 @@
-//! P10 integration checks: the roster matches Go, the release crate has no UI
-//! dependencies, the binary reproduces the captured Go output, and the parity
-//! script fails on one changed field.
+//! P10 integration checks: the roster has one explicit source of truth, the
+//! release crate has no UI dependencies, the binary reproduces the captured Go
+//! output, and the parity script fails on one changed field.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,17 +18,23 @@ fn binary() -> &'static str {
 }
 
 #[test]
-fn roster_matches_go_item_all() {
-    let path = manifest_dir().join("../../quota/testdata/roster.json");
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let value: serde_json::Value = serde_json::from_str(&text).expect("roster.json");
-    let agents: Vec<&str> = value["agents"]
-        .as_array()
-        .expect("agents array")
-        .iter()
-        .map(|agent| agent.as_str().expect("agent id"))
-        .collect();
-    assert_eq!(agents, bloom_quota::ITEM_ALL.to_vec());
+fn roster_is_the_explicit_eleven() {
+    // The Rust roster is the source of truth now. This literal is deliberately
+    // spelled out: deleting the Go tree in P14b must not change this check.
+    const EXPECTED: [&str; 11] = [
+        "claude",
+        "kiro",
+        "codex",
+        "opendesign",
+        "copilot",
+        "devin",
+        "antigravity",
+        "grokbot",
+        "commandcode",
+        "qoder",
+        "opencode",
+    ];
+    assert_eq!(bloom_quota::ITEM_ALL, EXPECTED);
 }
 
 #[test]

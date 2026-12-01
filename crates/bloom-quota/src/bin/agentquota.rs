@@ -120,6 +120,7 @@ fn print_once(fixture: Option<&ReplayFixture>) -> i32 {
 /// The headless session: snapshots on stdout, requests on stdin, a 30-second
 /// tick, and no window.
 fn run_service(fixture: Option<ReplayFixture>) -> i32 {
+    let live = fixture.is_none();
     let visible = Visibility::new();
     let poller = match fixture {
         Some(fixture) => {
@@ -157,6 +158,12 @@ fn run_service(fixture: Option<ReplayFixture>) -> i32 {
     };
     let service = Service::with_visibility(Arc::clone(&poller), visible);
 
+    // A live session follows both Claude wake sources: the config cache is
+    // watched by stat and a status-line write signals the named event. Replay
+    // reads are frozen, so a watcher would only add host noise there.
+    let watchers =
+        live.then(|| bloom_quota::claude_watch::start_claude_watchers(Arc::clone(&poller)));
+
     let (stop, stopped) = std::sync::mpsc::channel::<()>();
     let ticker = {
         let poller = Arc::clone(&poller);
@@ -170,6 +177,9 @@ fn run_service(fixture: Option<ReplayFixture>) -> i32 {
     let result = service.serve(std::io::stdin(), std::io::stdout());
     drop(stop);
     let _ = ticker.join();
+    if let Some(mut watchers) = watchers {
+        watchers.stop();
+    }
     match result {
         Ok(()) => 0,
         Err(error) => {

@@ -1,7 +1,7 @@
 {
   "location": {"region": "eu"},
   "data": {
-    "workspace": {"id": "ws_1", "name": "Bennett Workspace", "usageURL": "https://opencode.ai/usage"},
+    "workspace": {"id": "ws_1", "name": "Example Workspace", "usageURL": "https://opencode.ai/usage"},
     "go": {
       "rolling": {"percent": 42.5, "limited": false, "resetsAt": 1795096800000},
       "weekly": {"percent": 61, "limited": false, "resetsAt": 1795348800000},

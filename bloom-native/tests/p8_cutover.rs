@@ -1,5 +1,5 @@
-//! P8 cutover gates: the repository ships the native app and the Go helper, and
-//! nothing that needs Tauri, a bundler, or a WebView2 runtime.
+//! P8 cutover gates: the repository ships the native app and the Rust quota
+//! crate, and nothing that needs Tauri, a bundler, or a WebView2 runtime.
 //!
 //! These are text gates, not build gates. They fail on the day someone
 //! reintroduces a dead reference, a Bun step, or an installer manifest that
@@ -119,14 +119,12 @@ fn ci_has_no_bun_vite_playwright() {
         );
     }
     for required in [
+        "crates/bloom-quota",
         "bloom-native",
         "cargo fmt",
         "cargo check --locked",
         "cargo clippy --locked --all-targets",
         "cargo test --locked",
-        "go-version-file: go.mod",
-        "go test",
-        "go vet",
     ] {
         assert!(
             lower.contains(required),
@@ -143,7 +141,7 @@ fn installer_manifest_lists_native_binary_and_helper() {
         "bloom-native.exe",
         "bloom.exe",
         "agentquota.exe",
-        "cmd/quota-service",
+        "crates\\bloom-quota",
         "EBWebView",
         "settings.json",
     ] {
@@ -152,6 +150,10 @@ fn installer_manifest_lists_native_binary_and_helper() {
             "package-release.ps1 must mention {required:?}"
         );
     }
+    assert!(
+        !script.contains("./cmd/quota-service"),
+        "package-release.ps1 must stage the Rust quota binary, not the deleted Go tree"
+    );
 }
 
 #[test]

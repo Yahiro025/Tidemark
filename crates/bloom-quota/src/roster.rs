@@ -1,9 +1,9 @@
-//! The eleven notch agents, in `quota.ItemAll` order.
+//! The eleven notch agents, in poller order.
 //!
 //! The order is the wire order and the `--print` row order. It must stay
-//! identical to `quota/quota.go`'s `ItemAll` and to Bloom's
-//! `QUOTA_AGENT_IDS`; `roster_matches_go_item_all` compares this array with the
-//! Go tree's `quota/testdata/roster.json`.
+//! identical to Bloom's `QUOTA_AGENT_IDS`; `roster_is_the_explicit_eleven` here
+//! and `roster_has_one_rust_source_of_truth_integration` in Bloom compare the
+//! two arrays, so no fixture is read at test time.
 
 use std::time::Duration;
 
@@ -98,7 +98,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn item_all_is_the_go_order() {
+    fn item_all_is_the_explicit_order() {
         assert_eq!(
             ITEM_ALL,
             [

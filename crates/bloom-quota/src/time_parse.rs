@@ -262,6 +262,11 @@ pub fn parse_rfc3339(s: &str) -> Option<DateTime<Utc>> {
     parse_time(s)
 }
 
+/// The process clock, for a caller that has no `chrono` dependency of its own.
+pub fn utc_now() -> DateTime<Utc> {
+    Utc::now()
+}
+
 /// Format an instant the way Go's `time.Time` JSON marshaller does:
 /// RFC3339Nano with the fraction trimmed.
 pub fn format_rfc3339_nano(t: DateTime<Utc>) -> String {

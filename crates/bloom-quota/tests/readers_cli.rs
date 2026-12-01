@@ -231,7 +231,7 @@ fn opencode_fake_cli_matrix() {
     let exact = write_script(dir.path(), "exact.cmd", &[type_line(&fixture)]);
     let reading = opencode::read_with(&exact, opencode_now());
     assert_eq!(reading.used, Some(61.0));
-    assert_eq!(reading.plan, "Bennett Workspace");
+    assert_eq!(reading.plan, "Example Workspace");
 
     let stderr_only = write_script(
         dir.path(),
@@ -454,7 +454,7 @@ fn opencode_slices_braces_around_json_noise() {
     );
     let reading = opencode::read_with(&script, opencode_now());
     assert!(reading.ok(), "{}", reading.detail);
-    assert_eq!(reading.plan, "Bennett Workspace");
+    assert_eq!(reading.plan, "Example Workspace");
     assert_eq!(reading.used, Some(61.0));
 }
 
@@ -468,7 +468,7 @@ fn opencode_picks_busiest_window() {
     assert!(
         reading
             .detail
-            .starts_with("Bennett Workspace · 5h 43% · week 61% · month 30%"),
+            .starts_with("Example Workspace · 5h 43% · week 61% · month 30%"),
         "{}",
         reading.detail
     );

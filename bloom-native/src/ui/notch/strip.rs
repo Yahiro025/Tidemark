@@ -309,7 +309,7 @@ impl NotchStrip {
     }
 
     /// Agents whose reader answered: anything but the pre-read `waiting` mark.
-    /// A live helper has at least one of these; a cached fixture may too, so the
+    /// A live poller has at least one of these; a cached fixture may too, so the
     /// proof prints both numbers rather than trusting this one alone.
     pub fn ready_agent_count(&self) -> usize {
         self.panel_state
@@ -323,7 +323,7 @@ impl NotchStrip {
         self.utc_offset_secs
     }
 
-    /// A helper snapshot lands in the mounted panel and in the pill's mark at
+    /// One poller snapshot lands in the mounted panel and in the pill's mark at
     /// the same time, so the two surfaces can never disagree.
     pub fn set_quota_snapshot(
         &mut self,
@@ -671,7 +671,7 @@ impl Render for NotchStrip {
         if !FIRST_RENDER.swap(true, Ordering::SeqCst) {
             crate::mark("first_render_ms");
         }
-        // Frame one and a failed helper both paint `--`; the mark means a real
+        // Frame one and a failed read both paint `--`; the mark means a real
         // reading reached the notch, not that the window opened.
         mark_data_complete(self.quota.as_ref());
 

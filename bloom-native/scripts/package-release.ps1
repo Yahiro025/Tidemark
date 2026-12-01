@@ -6,10 +6,15 @@
     Produces `dist\bloom-<version>-win64\` containing:
 
       bloom.exe                 native Rust/GPUI app (bloom-native target)
-      agentquota.exe            Go quota helper, `./cmd/quota-service` (kept until P14)
+      agentquota.exe            Rust quota CLI and Claude hook binary
+                                (`crates/bloom-quota` target)
       assets\marks\             agent marks plus ATTRIBUTION.md and licenses
       LICENSE
       PRESERVE-ON-UPGRADE.txt   the two user-data paths an upgrade must not touch
+
+    The installer replaces `%LOCALAPPDATA%\com.sehaz.bloom\agentquota.exe` in
+    place, so the Claude hook paths already written by `--install-claude-feed`
+    and `--install-claude-activity` keep working with no settings rewrite.
 
     UPGRADE / ROLLBACK CONTRACT (3.11 stays installable):
       An installer or upgrade MUST preserve these paths exactly as found:
@@ -85,18 +90,20 @@ if (-not (Test-Path $appExe)) {
     throw "missing $appExe; run without -SkipBuild or build the crate first"
 }
 
-# `agentquota.exe` remains the Go helper until the Rust quota crate replaces it
-# in P14, so the release keeps the Go build beside the native app.
-Write-Output '=== go build quota helper ==='
-$helperExe = Join-Path $staging 'agentquota.exe'
-Push-Location $repoRoot
-try {
-    & go build -trimpath -o $helperExe ./cmd/quota-service
-    if ($LASTEXITCODE -ne 0) { throw "go build ./cmd/quota-service failed ($LASTEXITCODE)" }
+# `agentquota.exe` is the Rust quota crate's release build. Nothing about the
+# hook side changes: the file name, the install path, and every flag are the
+# same ones the Claude status-line and activity hooks already call.
+Write-Output '=== cargo build --release (bloom-quota) ==='
+$quotaRoot = Join-Path $repoRoot 'crates\bloom-quota'
+$helperExe = Join-Path $quotaRoot 'target\release\agentquota.exe'
+if (-not $SkipBuild) {
+    & cargo build --manifest-path (Join-Path $quotaRoot 'Cargo.toml') --release --locked
+    if ($LASTEXITCODE -ne 0) { throw "cargo build --release for crates/bloom-quota failed ($LASTEXITCODE)" }
 }
-finally {
-    Pop-Location
+if (-not (Test-Path $helperExe)) {
+    throw "missing $helperExe; run without -SkipBuild or build crates/bloom-quota first"
 }
+Copy-Item $helperExe (Join-Path $staging 'agentquota.exe') -Force
 
 Copy-Item $appExe (Join-Path $staging 'bloom.exe') -Force
 

@@ -1,11 +1,10 @@
 //! Pure quota model: per-agent snapshot types, arc geometry, and reset text.
 //!
 //! Everything here is a port of `bloom/src/quota/quotaView.ts` and the v1
-//! `--quota-service` schema in `quota/service_protocol.go`. Nothing here may
-//! touch GPUI, Win32, or I/O; the layer purity test enforces that, and the
-//! roster fixture is embedded so `roster_matches_go` needs no filesystem.
+//! `--quota-service` schema. Nothing here may touch GPUI, Win32, or I/O; the
+//! layer purity test enforces that.
 //!
-//! Times arrive as RFC3339Nano UTC strings. The Go helper always normalizes
+//! Times arrive as RFC3339Nano UTC strings. The wire format always normalizes
 //! them to UTC, so instants are reduced to whole Unix seconds here and every
 //! display string is built from that one number. No clock is read in this
 //! layer; callers pass `now`.
@@ -14,9 +13,9 @@ use serde::{Deserialize, Serialize};
 
 use super::theme;
 
-/// The eleven quota agents in `quota.ItemAll` order. `roster_matches_go`
-/// compares this array against the generated Go fixture, so a roster change
-/// must land in `quota/quota.go`, the fixture, and here together.
+/// The eleven quota agents in poller order. `services::quota` compares this
+/// array against `bloom_quota::roster::ITEM_ALL`, so the roster has one Rust
+/// source of truth and no Go fixture.
 pub const QUOTA_AGENT_IDS: [&str; 11] = [
     "claude",
     "kiro",
@@ -951,7 +950,6 @@ mod tests {
 
     const ALL_11: &str = include_str!("../../tests/fixtures/quota/all_11.json");
     const STALE_AND_FAILED: &str = include_str!("../../tests/fixtures/quota/stale_and_failed.json");
-    const GO_ROSTER: &str = include_str!("../../../quota/testdata/roster.json");
 
     fn instant(text: &str) -> QuotaInstant {
         QuotaInstant::parse(text).expect("fixture instant parses")
@@ -1134,17 +1132,6 @@ mod tests {
         let card = QuotaHoverCardView::from_agent(&snapshot.readings[0], now);
         assert_eq!(card.footer, QUOTA_FOOTER);
         assert!(!card.footer.contains("failed"));
-    }
-
-    #[test]
-    fn roster_matches_go() {
-        #[derive(Deserialize)]
-        struct Fixture {
-            agents: Vec<String>,
-        }
-        let fixture: Fixture = serde_json::from_str(GO_ROSTER).expect("roster fixture parses");
-        assert_eq!(fixture.agents, QUOTA_AGENT_IDS);
-        assert_eq!(fixture.agents.len(), QUOTA_AGENT_IDS.len());
     }
 
     #[test]
