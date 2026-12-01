@@ -28,7 +28,7 @@ You can expect an initial response within a few days. When a fix is ready, a rel
 
 ## Scope
 
-Bloom runs as a desktop app with system-level access (window management, media controls, autostart). Reports about privilege escalation, arbitrary code execution, unsafe IPC between the webview and the Rust core, and supply-chain issues are especially appreciated.
+Bloom runs as a desktop app with system-level access (window management, media controls, autostart). Reports about privilege escalation, arbitrary code execution, unsafe IPC between the `agentquota.exe` helper and the Rust core, and supply-chain issues are especially appreciated.
 
 ## Safe harbor
 

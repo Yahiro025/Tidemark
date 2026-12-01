@@ -13,78 +13,6 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    runs-on: windows-latest
-    timeout-minutes: 40
-    defaults:
-      run:
-        working-directory: bloom
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.4.0
-
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: go.sum
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Build frontend
-        run: bun run build
-
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: stable
-          components: clippy
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          workspaces: bloom/src-tauri
-
-      - name: Check Rust
-        run: cargo check --locked
-        working-directory: bloom/src-tauri
-
-      - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-        working-directory: bloom/src-tauri
-
-      - name: Test frontend and connectors
-        run: bun test src scripts connectors/runtime connectors/proof connectors/youtube
-
-      - name: Install Playwright Chromium
-        run: bunx playwright install chromium
-
-      - name: Test quota layout bounds (E2E)
-        run: bun run e2e -- e2e/quota-space.spec.ts
-
-      - name: Test Rust
-        run: cargo test --locked
-        working-directory: bloom/src-tauri
-
-      - name: Check Go formatting
-        working-directory: .
-        run: |
-          $root = @(Get-ChildItem -File -Filter *.go).FullName
-          $bad = gofmt -l $root cmd quota internal widget
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($bad) {
-            Write-Error ("Go files need formatting (run gofmt -w):`n" + ($bad -join "`n"))
-            exit 1
-          }
-
-      - name: Test and vet Go
-        working-directory: .
-        run: |
-          go test -timeout 120s . ./cmd/quota-service ./quota ./internal/core ./internal/proc ./internal/raster ./internal/text ./internal/marks ./internal/win ./widget
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go vet . ./cmd/quota-service ./quota ./internal/core ./internal/proc ./internal/raster ./internal/text ./internal/marks ./internal/win ./widget
-
   native:
     runs-on: windows-latest
     timeout-minutes: 30
@@ -114,3 +42,30 @@ jobs:
 
       - name: Test Rust
         run: cargo test --locked
+
+  go:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Check Go formatting
+        run: |
+          $root = @(Get-ChildItem -File -Filter *.go).FullName
+          $bad = gofmt -l $root cmd quota internal widget
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($bad) {
+            Write-Error ("Go files need formatting (run gofmt -w):`n" + ($bad -join "`n"))
+            exit 1
+          }
+
+      - name: Test and vet Go
+        run: |
+          go test -timeout 120s . ./cmd/quota-service ./quota ./internal/core ./internal/proc ./internal/raster ./internal/text ./internal/marks ./internal/win ./widget
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go vet . ./cmd/quota-service ./quota ./internal/core ./internal/proc ./internal/raster ./internal/text ./internal/marks ./internal/win ./widget

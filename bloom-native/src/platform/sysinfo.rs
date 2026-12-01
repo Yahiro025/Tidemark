@@ -7,10 +7,10 @@
 //! - [`is_foreground_fullscreen`], the probe that hides the notch during a
 //!   fullscreen video.
 //! - [`plan_affinity`] and [`set_presentation_privacy`], the Presentation
-//!   Privacy WDA planner ported from `bloom/src-tauri/src/display_affinity.rs`.
+//!   Privacy WDA planner ported from 3.11's display-affinity module.
 //!   Every affinity this process changed is restored, including on exit.
 //! - The pet bridge files under `%APPDATA%\agent-quota\pet-bridge`, whose JSON
-//!   keys must keep matching `bloom/src-tauri/src/pet_bridge.rs`.
+//!   keys must keep matching the 3.11 pet bridge.
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;

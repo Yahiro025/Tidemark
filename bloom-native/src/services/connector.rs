@@ -1,8 +1,8 @@
 //! The existing Bloom v1 connector protocol: parsed payloads plus the queue
 //! state machine that turns them into transport commands.
 //!
-//! No connector changes. The shapes mirror `bloom/src-tauri/src/media_queue.rs`
-//! and `bloom/connectors/runtime/*.js`, including the additive fields a newer
+//! No connector changes. The shapes mirror 3.11's media queue and
+//! `bloom/connectors/runtime/*.js`, including the additive fields a newer
 //! helper may publish: every unknown key is carried through `extras` so an
 //! older build never drops data it did not understand.
 

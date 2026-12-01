@@ -1,38 +1,40 @@
 # AGENTS.md
 
-Windows-only Tauri v2 app: Rust backend + React 19/TypeScript frontend. Adds a notch/island UI while preserving the native Windows taskbar. Bun is the package manager. CI runs on `windows-latest` from the repository-root `.github/workflows`; commands below run from `bloom/`.
+Windows-only native app: Rust + GPUI (`bloom-native/`). One process paints the notch, the panels, the HUD, and the Settings window, and keeps the native Windows taskbar. There is no webview, no Vite, no Bun, and no Tauri. The Go quota helper `agentquota.exe` (`./cmd/quota-service`) stays until the Rust quota crate lands in P14. CI runs on `windows-latest` from the repository-root `.github/workflows`.
 
 ## Commands
 
-Run from `bloom/` unless noted. Bun 1.4.0, Rust stable.
+Run from `bloom-native/` unless noted. Rust stable; the crate pins `gpui = 0.2.2`.
 
-- `bun install` — deps (CI uses `bun install --frozen-lockfile`; never create a root `package-lock.json`)
-- `bun run tauri dev` — full dev loop. Vite is on strict port 1420; do not start `bun run dev` separately
-- `bun run build` — `tsc && vite build`; this is the frontend typecheck. `strict` + `noUnusedLocals`/`noUnusedParameters` fail the build. There is no root lint script. `bun test src scripts connectors` runs the frontend and connector unit tests; plain `bun test` also matches the Playwright `e2e/*.spec.ts` files, so keep it scoped (use `bun run e2e` for those)
-- `cargo check --locked` and `cargo clippy --locked --all-targets` in `src-tauri` — CI's Rust gates
-- `cargo test --locked` in `src-tauri` — pure-function unit tests. Runs locally and in CI on Windows
-- `bun run bump <x.y.z>` — bumps `package.json`, `tauri.conf.json`, `Cargo.toml`, `Cargo.lock` together
-- `bun run release <x.y.z>` — bump + commit + tag + push, must be on `main`. The release workflow fails unless all four version files match the tag. Before/after releasing, follow `RELEASE_CHECKLIST.md` (updater manifest verification, N‑1 install smoke test)
-- `website/` is a separate static site: use `npm install` / `npm run dev` there. Root scripts and CI do not build it
+- `cargo fmt --all -- --check` — formatting gate
+- `cargo check --locked` and `cargo clippy --locked --all-targets -- -D warnings` — CI's Rust gates
+- `cargo test --locked` — unit tests plus the `p7_hardening` and `p8_cutover` integration gates
+- `cargo build --release --locked` — the release binary is `target/release/bloom-native.exe`
+- `powershell -ExecutionPolicy Bypass -File scripts/probe-startup.ps1 -Runs 5` — cold startup, footprint, and process-inventory gate
+- `powershell -ExecutionPolicy Bypass -File scripts/soak-run.ps1` — idle soak evidence
+- `powershell -ExecutionPolicy Bypass -File scripts/package-release.ps1` — release staging folder: `bloom.exe`, `agentquota.exe`, marks, LICENSE, and the upgrade contract note
+- `node ../bloom/scripts/bump-version.mjs <x.y.z>` — bumps `Cargo.toml` and `Cargo.lock` together. `node ../bloom/scripts/release.mjs <x.y.z>` also commits, tags, and pushes, and must run on `main`. Before or after a release, follow `../bloom/RELEASE_CHECKLIST.md`
+- `../bloom/website/` is a separate static site: use `npm install` / `npm run dev` there. Root CI does not build it
+- `../bloom/connectors/` stays on Node: `node ../bloom/connectors/runtime/build.js` builds the connector runtime and needs no package manifest
 
 ## Architecture
 
-- Three webview windows, each a separate Vite/HTML entry: `main` = notch (`index.html` → `src/main.tsx` → `src/App.tsx`), `overlay` (`overlay.html` → `src/Overlay.tsx`), `settings` (`settings.html` → `src/Settings.tsx`). Adding or renaming a window means editing `src-tauri/tauri.conf.json`, `vite.config.ts` inputs, the HTML file, and `src-tauri/capabilities/default.json`
-- Rust entrypoint is `src-tauri/src/main.rs`; `lib.rs` exposes pure media contracts to tests. Every `#[tauri::command]` must be registered in the `generate_handler!` list in `main.rs`
-- `commands.rs` = IPC surface; `services.rs` = long-lived Win32 hooks/workers (window hooks, audio visualizer, notch positioning); `utils.rs` = settings cache and file IO; `state.rs`/`types.rs` = shared statics/types
-- Backend→frontend events use `app.emit`: `settings-changed`, `settings-external-changed`, `media-update`, `volume-change`, `brightness-change`, `notch-overlap`, `windows-changed`, `update-available`, `auto-update-status`, `host-surface-changed`. Listen via `@tauri-apps/api/event`
-- Host surface union, strict priority: MyFinder (`Dock.exe`) > native taskbar > standalone. `src-tauri/src/taskbar.rs` polls the primary bar every 2 s, anchors the main window to its free slot, and emits `host-surface-changed`; `get_host_surface` returns the last payload. The slot travels in the window's own logical pixels, so the frontend (`src/hooks/useHostSurface.ts`, `src/taskbar.ts`, `src/taskbar.css`) paints inside the anchored frame. With MyFinder active, nothing is moved or emitted for the taskbar. Start/Search are read through DWM's cloak state: Windows 11 keeps those CoreWindows nominally visible when closed
+- `src/main.rs` parses flags, claims the single-instance mutex, runs legacy taskbar recovery, boots the Go helper, then hands the process to GPUI. `src/app.rs` owns the action loop: it pumps quota events, settings reloads, OLE drops, HUD triggers, and audio, and parks instead of polling when there is nothing to do
+- `src/model/` is pure state: settings, quota snapshot and roster, notch and panel state, layout, theme, motion, timer. `src/ui/` paints notch, panels, HUD, and Settings. `src/platform/` holds Win32: window adoption, tray, hooks, DWM, power, brightness, SMTC, OLE drop, audio loopback, single instance, settings file watcher. `src/services/` holds the quota helper protocol, media bridge, lyrics, and connector runtime
+- Panels are `src/ui/notch/panels/*`; Settings tabs are `src/ui/settings/tabs/*`. The Settings window is the only focusable window; the notch never activates. `accesskit_windows` publishes the Settings tree, and the active tab label is tracked so an external settings reload does not reset it
+- The single-instance mutex is `BloomSingleInstance` with reveal event `BloomSingleInstanceReveal`, so 4.0 blocks a duplicate launch and a second launch reveals the running notch. Setting `BLOOM_SINGLE_INSTANCE_NAME` renames both for that process; the probe, soak, and capture scripts use it so they never touch a live desktop instance
+- Host surface union, strict priority: MyFinder (`Dock.exe`) > native taskbar > standalone. `src/model/host.rs` resolves the anchor and `src/platform/window.rs` adopts and repositions the window; Start/Search are read through DWM's cloak state, because Windows 11 keeps those CoreWindows nominally visible when closed
 
 ## Settings
 
-- Stored in `%APPDATA%/bloom/settings.json` as a flat object of `bloom-`-prefixed keys; all values are strings (`"true"`/`"false"` for booleans). `SETTINGS.md` documents every key
-- UI write path: set `localStorage`, then `invoke("save_setting")` → backend caches it and emits `settings-changed`. External file edits are watched and emitted as `settings-external-changed`
-- `src/hooks/useSettingsSync.ts` is the single sync hook for both events and normalizes string booleans/numbers
-- The CSP in `tauri.conf.json` allow-lists network origins; add new origins there. New Tauri plugins also need permissions in `capabilities/default.json`
+- Stored in `%APPDATA%\com.sehaz.bloom\settings.json` as a flat object of `bloom-`-prefixed keys; all values are strings (`"true"`/`"false"` for booleans). `src/model/settings.rs` lists the 41 typed keys and keeps unknown keys verbatim, so a round trip never drops a key a newer build wrote. `SETTINGS.md` documents every key
+- 4.0 watches the same file 3.11 wrote, so an upgrade keeps every value. Edits go through the Settings window and are written on Save via `settings_file::save_atomic`; external edits are detected by `SettingsWatcher` and applied to the notch, the open Settings window, and the accessibility tree
+- `--settings-path PATH` points a run at a scratch file, and every probe script uses it, so no automated run writes the operator's live settings
 
 ## Gotchas
 
-- The notch build leaves the native taskbar visible. Legacy taskbar recovery remains for earlier builds. Any new exit/restart path must restore the taskbar and unregister AppBars, like the tray menu in `main.rs` does. A marker file restores it after a crash
-- The `windows` crate is pinned to 0.62 with an explicit feature list in `Cargo.toml`; add features there when using new Win32 APIs
-- `tauri-plugin-updater` is disabled in this fork: `tauri.conf.json` has no updater endpoint and no plugin is registered, so `check_for_updates` and `install_update` return a typed error and startup makes no network request
-- Commits follow conventional commits (`feat:`, `fix:`); release notes are generated from them and commits touching only `website/*`, `.github/*`, or `*.md` are filtered out
+- The notch leaves the native Windows taskbar visible. Any new exit or restart path must restore the taskbar and unregister AppBars; a marker file restores it after a crash. A tray Restart releases the `BloomSingleInstance` mutex before spawning the replacement, or the new process exits as a duplicate
+- The `windows` crate is pinned to 0.62 with an explicit feature list in `Cargo.toml`, and `accesskit_windows` 0.35 is the newest release that builds on that stack. Add features explicitly; do not bump one without the other
+- The release `panic = "unwind"` is deliberate: the panel render path wraps painting in `catch_unwind`, so one bad view cannot abort the app
+- 3.11 rollback depends on two paths that 4.0 never reads or deletes: `%LOCALAPPDATA%\com.sehaz.bloom\EBWebView` (the old WebView2 profile) and `%APPDATA%\com.sehaz.bloom\settings.json`. Installers, upgrades, and uninstall scripts MUST preserve both. `package-release.ps1` refuses to stage inside either folder and ships `PRESERVE-ON-UPGRADE.txt`
+- Commits follow conventional commits (`feat:`, `fix:`); commits touching only `website/*`, `.github/*`, or `*.md` are filtered out of release notes

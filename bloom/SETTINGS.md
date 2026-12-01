@@ -1,6 +1,6 @@
 # Bloom Settings Reference
 
-All settings are stored in `settings.json` in the app config directory (`%APPDATA%/bloom/`). The file is a flat JSON object with `bloom-` prefixed keys. Bloom watches this file for external changes and applies them in real-time.
+All settings are stored in `settings.json` in the app config directory (`%APPDATA%\com.sehaz.bloom\`). The file is a flat JSON object with `bloom-` prefixed keys. Bloom 4.0 watches this file for external changes and applies them in real-time. 3.11 used the same path, so an upgrade keeps every value.
 
 ## Quick Start
 
@@ -139,56 +139,49 @@ Example:
 | `bloom-first-run`   | sentinel | Set to `"done"` after first launch. Triggers splash screen if absent.                 |
 | `bloom-app-version` | string   | Last known app version. If it differs from current, splash screen is shown on update. |
 
-## Event System
+## Change Propagation
 
-Bloom uses two Tauri events for settings synchronization:
+Bloom 4.0 has no IPC channel: settings live in one process, so there are no events to subscribe to.
 
-### `settings-changed`
+### Settings window
 
-- **Emitted by:** `save_setting` command (frontend or backend)
-- **Payload:** `{ "key": "bloom-...", "value": ... }`
-- **Purpose:** Broadcasts changes made through the Bloom UI to all windows
-- **Key format:** Bloom-prefixed keys as-is (e.g. `"bloom-dock-mode"`)
+- The window writes `%APPDATA%\com.sehaz.bloom\settings.json` atomically on Save and applies the same object to the notch at once
+- Unknown keys survive the round trip, so editing one value never drops a key a newer build wrote
 
-### `settings-external-changed`
+### External edits
 
-- **Emitted by:** File watcher (detects external edits to `settings.json`)
-- **Payload:** `{ "key": "bloom-...", "value": ... }` or `{ "key": "bloom-...", "value": null }` for removed keys
-- **Purpose:** Broadcasts changes made by external editors (VS Code, notepad, scripts)
-- **Key format:** Bloom-prefixed keys as-is
-- **Behavior:** Also syncs values to `localStorage` for instant frontend reads
+- `SettingsWatcher` polls the file once a second (`ReadDirectoryChangesW` reports the change, the watcher debounces and re-reads)
+- A change is parsed, diffed against the running settings, and applied to the notch, the open Settings window, and the accessibility tree without a restart
 
 ### Flow
 
 ```
 External editor saves settings.json
     ↓
-File watcher detects change (ReadDirectoryChangesW)
+SettingsWatcher notices the write
     ↓
-Diffs against SETTINGS_CACHE
+File is parsed; unknown keys are kept
     ↓
-Emits settings-external-changed for each changed/removed key
+Action loop applies the new settings to the notch and the open Settings window
     ↓
-useSettingsSync hook updates React state + localStorage
+Accessibility tree is rebuilt for the tab the user is on
     ↓
-useSettingsSync hook updates React state
-    ↓
-UI re-renders with new values
+UI repaints with new values
 ```
 
 ## Example: Changing Dock Mode via Script
 
 ```powershell
 # PowerShell: switch dock to smart mode
-$json = Get-Content "$env:APPDATA\bloom\settings.json" | ConvertFrom-Json
+$json = Get-Content "$env:APPDATA\com.sehaz.bloom\settings.json" | ConvertFrom-Json
 $json.'bloom-dock-mode' = 'smart'
-$json | ConvertTo-Json | Set-Content "$env:APPDATA\bloom\settings.json"
+$json | ConvertTo-Json | Set-Content "$env:APPDATA\com.sehaz.bloom\settings.json"
 ```
 
 ```python
 # Python: disable dock
 import json, os
-path = os.path.join(os.environ['APPDATA'], 'bloom', 'settings.json')
+path = os.path.join(os.environ['APPDATA'], 'com.sehaz.bloom', 'settings.json')
 with open(path) as f: settings = json.load(f)
 settings['bloom-dock-enabled'] = 'false'
 with open(path, 'w') as f: json.dump(settings, f)
@@ -196,9 +189,8 @@ with open(path, 'w') as f: json.dump(settings, f)
 
 ## Notes
 
-- All boolean values are strings (`"true"` / `"false"`) for consistency with `localStorage`.
-- The `useSettingsSync` hook auto-converts `"true"` / `"false"` strings to booleans.
+- All boolean values are strings (`"true"` / `"false"`) for consistency with the file 3.11 wrote.
 - `auto-hide` mode values in `bloom-dock-mode` and `bloom-notch-mode` are legacy aliases for `smart` — they are mapped automatically.
-- Changing `bloom-scale` triggers AppBar re-registration to adjust reserved screen space.
-- Settings → General → Reset to Defaults removes every `bloom-` key from `settings.json` and `localStorage` (except the `bloom-first-run` / `bloom-app-version` lifecycle sentinels), then restarts Bloom. Pinned apps (`pinned_apps.json`) and uploaded icons (`custom_icons/`) are preserved.
-- Theme changes (`bloom-theme-*`) are applied by reading all theme values from `localStorage` and calling `applyTheme()` — the theme system depends on all five theme keys being in sync.
+- Changing `bloom-scale` resizes and re-anchors the notch immediately.
+- Settings → General → Reset to Defaults is the 3.11 control: it removes every `bloom-` key from `settings.json` (except the `bloom-first-run` / `bloom-app-version` lifecycle sentinels) and restarts Bloom, keeping pinned apps (`pinned_apps.json`) and uploaded icons (`custom_icons/`). In 4.0 the control is visible but its reset hook is not wired yet, so it does nothing until that cleanup lands.
+- Theme changes (`bloom-theme-*`) are read from `settings.json` and applied to the notch on the next frame; all five theme keys are expected to be in sync.

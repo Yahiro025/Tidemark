@@ -36,6 +36,11 @@ $Fixture = (Resolve-Path $Fixture).Path
 $tempRoot = Join-Path $env:TEMP 'bloom-p7'
 New-Item -ItemType Directory -Force $tempRoot | Out-Null
 
+# A probe must never claim or signal the desktop `BloomSingleInstance` mutex,
+# so every launch below uses a private name built from this shell's PID.
+$previousInstanceName = $env:BLOOM_SINGLE_INSTANCE_NAME
+$env:BLOOM_SINGLE_INSTANCE_NAME = 'BloomProbe-' + $PID
+
 function Get-Percentile {
     param([double[]]$Values, [double]$Percent)
     $sorted = @($Values | Sort-Object)
@@ -72,6 +77,7 @@ function Get-Mark {
 $rows = New-Object System.Collections.Generic.List[object]
 $failures = New-Object System.Collections.Generic.List[string]
 
+try {
 for ($run = 1; $run -le $Runs; $run++) {
     $settings = Join-Path $tempRoot "settings-probe-$run.json"
     Remove-Item $settings -Force -ErrorAction SilentlyContinue
@@ -136,6 +142,16 @@ for ($run = 1; $run -le $Runs; $run++) {
             $process.Kill()
             $null = $process.WaitForExit(5000)
         }
+    }
+}
+}
+finally {
+    # Put the caller's environment back, whatever the run did.
+    if ($null -ne $previousInstanceName) {
+        $env:BLOOM_SINGLE_INSTANCE_NAME = $previousInstanceName
+    }
+    else {
+        Remove-Item Env:BLOOM_SINGLE_INSTANCE_NAME -ErrorAction SilentlyContinue
     }
 }
 

@@ -5,9 +5,9 @@ silently. Run this checklist for every release, every time.
 
 ## 1. Before tagging (on `main`)
 
-- [ ] CI green on `main` (Build, CodeQL) and `bun run build` passes locally.
-- [ ] In `src-tauri`: `cargo check --locked`, `cargo clippy --locked --all-targets`, `cargo test --locked`.
-- [ ] Run `bun run tauri dev` and exercise what the release touches. Always cover:
+- [ ] CI green on `main` (native Rust + Go, CodeQL).
+- [ ] In `bloom-native`: `cargo fmt --all -- --check`, `cargo check --locked`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`.
+- [ ] Run the release build (`cargo run --release --locked`) and exercise what the release touches. Always cover:
   - [ ] notch modes (fixed / smart / peek) and hover expansion
   - [ ] dock modes, pinned apps, Start menu
   - [ ] volume/brightness overlays and per-app mixer
@@ -19,7 +19,9 @@ silently. Run this checklist for every release, every time.
 
 ## 2. Tag and publish
 
-- [ ] `bun run release x.y.z` (must be on `main`).
+- [ ] `node bloom/scripts/release.mjs x.y.z` (must be on `main`; bumps `bloom-native/Cargo.toml` and `Cargo.lock`).
+- [ ] Package the staging folder with `bloom-native/scripts/package-release.ps1`: it must contain `bloom.exe`, `agentquota.exe`, `assets/marks/ATTRIBUTION.md`, and `LICENSE`.
+- [ ] The installer must preserve `%LOCALAPPDATA%\com.sehaz.bloom\EBWebView` and `%APPDATA%\com.sehaz.bloom\settings.json` so a rollback to the archived 3.11 build still starts with the same settings.
 - [ ] Watch the Release workflow to completion; do not walk away from a red run.
 
 ## 3. After the workflow

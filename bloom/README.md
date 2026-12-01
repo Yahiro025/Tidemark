@@ -118,43 +118,34 @@ Or build from source:
 
 ```bash
 git clone https://github.com/SehajveerSingh2005/bloom.git
-cd bloom
-bun install
-bun run tauri dev
+cd bloom-native
+cargo build --release
 ```
 
-You'll need [Rust](https://rustup.rs/) and [Bun](https://bun.sh/). That's it.
+You'll need [Rust](https://rustup.rs/) and the [Go toolchain](https://go.dev/dl/) for the quota helper. That's it.
 
 ---
 
 ## Development
 
-One command runs the real desktop app with live reload:
+The app is one native process: Rust and GPUI paint the notch, the panels, and Settings. There is no webview and no browser preview.
 
 ```bash
-bun run dev:app   # or: npm run dev:app
+cd bloom-native
+cargo run --release
 ```
 
-It starts Vite (HMR) and `tauri dev`, which builds the Rust side in debug mode and
-launches the actual notch window — not a browser preview. Because Bloom is
-single-instance, the command first closes an installed Bloom gracefully; if that
-cannot be done safely it asks you to quit Bloom from its tray icon and retry.
+That launches the real notch window. Because Bloom is single-instance, it claims the `BloomSingleInstance` mutex, so quit a running Bloom before starting a second one; a second launch reveals the existing notch and exits. To run beside an installed Bloom, set `BLOOM_SINGLE_INSTANCE_NAME` to a private name for that shell.
 
 What updates while it runs:
 
-- **React components and CSS** — hot-swapped in the running window, state kept
-  where React Refresh can preserve it. No rebuild, no restart.
-- **Other frontend modules** — the webview reloads itself; window state resets.
-- **Rust (`src-tauri`)** — cargo rebuilds incrementally and relaunches the app
-  automatically. Native state resets; the quota helper is respawned.
+- **Rust** — rebuild and relaunch with `cargo run`. Native state resets; the quota helper is respawned.
+- **`--shot` / `--shot-all <DIR>`** — capture the pill, HUD, and Settings as PNGs without a desk run.
+- **`--settings-path PATH`** — run against a scratch settings file, so development never writes the installed settings.
 
-Stop with `Ctrl+C` in the dev terminal (or the tray's Quit). Both restore the
-Windows taskbar, which Bloom hides while it runs.
+Stop with `Ctrl+C` in the terminal (or the tray's Quit). The native taskbar stays visible.
 
-Development never packages or installs anything. Release builds stay separate:
-`bun run build` for the frontend, `bun run tauri build` / `bun run release` for
-installers. The dev instance also skips autostart registration so your login
-entry keeps pointing at the installed build.
+Development never packages or installs anything. A release staging folder comes from `bloom-native/scripts/package-release.ps1`; cutting the version, tag, and push comes from `node bloom/scripts/release.mjs <x.y.z>` on `main`.
 
 ---
 

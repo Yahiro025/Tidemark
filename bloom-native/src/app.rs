@@ -62,6 +62,11 @@ static NOTCH_SCALE: std::sync::atomic::AtomicU32 =
 /// existing one instead of stacking another.
 static SETTINGS_WINDOW: Mutex<Option<u64>> = Mutex::new(None);
 
+/// Label of the tab the Settings window is currently showing. The external
+/// settings reload rebuilds the AccessKit tree, and that tree has to keep
+/// describing the tab the user is on instead of snapping back to General.
+static SETTINGS_ACTIVE_TAB: Mutex<&'static str> = Mutex::new("General");
+
 /// The latest persisted settings. Every open window reads this, and every
 /// typed edit writes it back, so a close and reopen never resurrects the
 /// values the process booted with.
@@ -786,6 +791,9 @@ fn open_settings(
         .lock()
         .map(|settings| settings.clone())
         .unwrap_or_default();
+    // A freshly opened window starts on General, so the tracked label must not
+    // carry over from the last session.
+    set_active_tab(SettingsTab::General.label());
     let callbacks = settings_callbacks(target.clone());
     let hooks = settings_hooks(target, shared, path);
     let options = settings_window_options(cx);
@@ -800,8 +808,7 @@ fn open_settings(
 
     // The adapter goes on the already-visible HWND, which is the path
     // `accesskit_windows` supports for a window GPUI created with `show: true`.
-    let snapshot =
-        SettingsA11ySnapshot::from_settings(&a11y_settings, SettingsTab::General.label());
+    let snapshot = SettingsA11ySnapshot::from_settings(&a11y_settings, active_tab());
     let installed =
         handle.update(
             cx,
@@ -827,6 +834,22 @@ fn drop_settings_a11y() {
     });
 }
 
+/// Records the tab a user landed on, so a later external reload can keep the
+/// AccessKit tree on that tab.
+fn set_active_tab(label: &'static str) {
+    if let Ok(mut slot) = SETTINGS_ACTIVE_TAB.lock() {
+        *slot = label;
+    }
+}
+
+/// The tab label the Settings window last reported.
+fn active_tab() -> &'static str {
+    SETTINGS_ACTIVE_TAB
+        .lock()
+        .map(|slot| *slot)
+        .unwrap_or(SettingsTab::General.label())
+}
+
 fn update_settings_a11y(settings: &Settings, active_tab: &'static str) {
     let snapshot = SettingsA11ySnapshot::from_settings(settings, active_tab);
     SETTINGS_A11Y.with(|slot| {
@@ -845,6 +868,8 @@ fn close_settings(cx: &mut App) {
     if let Ok(mut slot) = SETTINGS_WINDOW.lock() {
         *slot = None;
     }
+    // The next open starts on General again.
+    set_active_tab(SettingsTab::General.label());
     drop_settings_a11y();
 }
 
@@ -914,6 +939,7 @@ fn settings_hooks(
             update_settings_a11y(settings, tab.label());
         })),
         on_tab_change: Some(Box::new(|settings, tab, _window, _cx| {
+            set_active_tab(tab.label());
             update_settings_a11y(settings, tab.label());
         })),
     }
@@ -1462,7 +1488,9 @@ fn pump_settings(cx: &mut App) {
                 view.set_settings(settings.clone(), cx)
             });
         }
-        update_settings_a11y(&settings, SettingsTab::General.label());
+        // Keep the active tab: an external reload must not yank a reader back
+        // to General in the accessibility tree.
+        update_settings_a11y(&settings, active_tab());
         sync_panel_audio(
             PANEL_EXPANDED.load(Ordering::SeqCst)
                 && tab_from_code(PANEL_TAB.load(Ordering::SeqCst)) == NotchPanelTab::Music,
@@ -2248,4 +2276,24 @@ async fn run_tabs_bench(
     }
 
     let _ = cx.update(|cx| cx.quit());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_reload_keeps_the_active_settings_tab_label() {
+        // `pump_settings` refreshes the AccessKit tree on every external
+        // settings edit. It must describe the tab the user is on, not General.
+        set_active_tab(SettingsTab::Overlays.label());
+        assert_eq!(active_tab(), "Overlays");
+
+        set_active_tab(SettingsTab::About.label());
+        assert_eq!(active_tab(), "About");
+
+        // Reopening Settings starts on General again.
+        set_active_tab(SettingsTab::General.label());
+        assert_eq!(active_tab(), SettingsTab::General.label());
+    }
 }

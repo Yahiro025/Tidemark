@@ -1,8 +1,9 @@
 //! Second-launch guard: a named mutex plus an auto-reset reveal event.
 //!
-//! The names are Bloom-specific and deliberately do NOT reuse the shipping
-//! `BloomSingleInstance` mutex, so running the native spike never reveals or
-//! blocks the installed `bloom.exe`.
+//! 4.0 owns the shipped `BloomSingleInstance` name, so a second launch of the
+//! native app reveals the running notch and a duplicate never starts. Probes
+//! and test scripts set `BLOOM_SINGLE_INSTANCE_NAME` to a private name, so a
+//! scripted run never reveals or blocks the operator's live `bloom.exe`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -16,8 +17,29 @@ use windows::Win32::System::Threading::{
     INFINITE,
 };
 
-pub const DEFAULT_MUTEX: &str = "BloomNativeSingleInstance";
-pub const DEFAULT_EVENT: &str = "BloomNativeReveal";
+pub const DEFAULT_MUTEX: &str = "BloomSingleInstance";
+pub const DEFAULT_EVENT: &str = "BloomSingleInstanceReveal";
+
+/// Overrides the mutex (and `<name>Reveal` event) for one process tree.
+///
+/// The probe and soak scripts set it, so they neither collide with a live
+/// desktop Bloom nor signal it.
+pub const OVERRIDE_ENV: &str = "BLOOM_SINGLE_INSTANCE_NAME";
+
+/// The mutex and reveal-event names this process should use.
+pub fn default_names() -> (String, String) {
+    let override_name = std::env::var(OVERRIDE_ENV)
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty());
+    match override_name {
+        Some(name) => {
+            let event = format!("{name}Reveal");
+            (name, event)
+        }
+        None => (DEFAULT_MUTEX.to_string(), DEFAULT_EVENT.to_string()),
+    }
+}
 
 /// Holds the mutex and reveal event for the life of the process.
 #[derive(Debug)]
@@ -44,9 +66,10 @@ fn wide(name: &str) -> Vec<u16> {
     name.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Claims the default Bloom native names.
+/// Claims the names this process should own.
 pub fn claim_default() -> anyhow::Result<Claim> {
-    claim_named(DEFAULT_MUTEX, DEFAULT_EVENT)
+    let (mutex_name, event_name) = default_names();
+    claim_named(&mutex_name, &event_name)
 }
 
 /// Claims a named pair. Parameterized so tests never touch the live names.
@@ -88,9 +111,10 @@ pub fn reveal_running(event_name: &str) -> bool {
     }
 }
 
-/// Reveals the default instance.
+/// Reveals the instance this process would claim.
 pub fn reveal_default() -> bool {
-    reveal_running(DEFAULT_EVENT)
+    let (_, event_name) = default_names();
+    reveal_running(&event_name)
 }
 
 impl InstanceGuard {
@@ -190,5 +214,56 @@ mod tests {
         assert!(!reveal_running(&format!(
             "BloomNativeTestReveal-absent-{tag}"
         )));
+    }
+
+    #[test]
+    fn default_mutex_is_the_shipping_4_0_name() {
+        assert_eq!(DEFAULT_MUTEX, "BloomSingleInstance");
+        assert_eq!(DEFAULT_EVENT, "BloomSingleInstanceReveal");
+    }
+
+    #[test]
+    fn override_env_gives_a_probe_its_own_mutex() {
+        // The env var is process-wide, so this test serializes against itself
+        // and restores the previous value on every exit path.
+        use std::sync::Mutex;
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _serial = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let previous = std::env::var_os(OVERRIDE_ENV);
+
+        let tag = std::process::id();
+        let probe = format!("BloomProbe-{tag}");
+        std::env::set_var(OVERRIDE_ENV, &probe);
+        assert_eq!(
+            default_names(),
+            (probe.clone(), format!("{probe}Reveal")),
+            "the override carries the reveal event"
+        );
+
+        let first = claim_default().expect("probe claim");
+        assert!(
+            matches!(first, Claim::Primary(_)),
+            "the probe owns its private mutex"
+        );
+        let second = claim_default().expect("probe second claim");
+        assert!(
+            matches!(second, Claim::AlreadyRunning),
+            "a second probe with the same name is the duplicate"
+        );
+        drop(second);
+
+        // A different private name is free while the first one is held, which
+        // is the isolation that keeps automated runs off the desktop instance.
+        let other = format!("BloomProbe-{tag}-other");
+        std::env::set_var(OVERRIDE_ENV, &other);
+        let isolated = claim_default().expect("isolated claim");
+        assert!(matches!(isolated, Claim::Primary(_)));
+        drop(isolated);
+        drop(first);
+
+        match previous {
+            Some(value) => std::env::set_var(OVERRIDE_ENV, value),
+            None => std::env::remove_var(OVERRIDE_ENV),
+        }
     }
 }

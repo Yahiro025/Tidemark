@@ -1,6 +1,6 @@
 # Contributing to Bloom
 
-Thanks for wanting to help. Bloom is a Windows desktop companion built with Tauri — a Rust core and a React/TypeScript UI.
+Thanks for wanting to help. Bloom is a Windows desktop companion written in Rust with GPUI — one native process, no webview.
 
 ## Before you start
 
@@ -16,23 +16,24 @@ Thanks for wanting to help. Bloom is a Windows desktop companion built with Taur
 Requirements:
 
 - Windows 10 or 11
-- [Bun](https://bun.sh) 1.4+
 - Rust stable
-- Visual Studio C++ build tools (required by Tauri)
+- [Go](https://go.dev/dl/) for the `agentquota.exe` quota helper
+- Visual Studio C++ build tools (required by the MSVC Rust target)
 
 ```bash
-bun install
-bun run tauri dev
+cd bloom-native
+cargo run --release
 ```
 
-Useful commands:
+Useful commands, run from `bloom-native/`:
 
-| Command               | What it does                          |
-| --------------------- | ------------------------------------- |
-| `bun run build`       | Typecheck and build the frontend      |
-| `bun run tauri build` | Build the full app                    |
-| `bun run bump <ver>`  | Bump the version in all manifests     |
-| `bun run format`      | Formats the frontend and backend code |
+| Command                                              | What it does                                     |
+| ---------------------------------------------------- | ------------------------------------------------ |
+| `cargo check --locked`                               | Fast compile check                               |
+| `cargo clippy --locked --all-targets -- -D warnings` | Lint gate CI enforces                            |
+| `cargo test --locked`                                | Unit tests plus the integration gates            |
+| `cargo build --release --locked`                     | Release binary                                   |
+| `node ../bloom/scripts/bump-version.mjs <ver>`       | Bump `Cargo.toml` and `Cargo.lock` together      |
 
 ## Making changes
 
@@ -44,7 +45,7 @@ Useful commands:
 ## Pull requests
 
 - Every feature or behavior-change PR must link the approved issue it implements (`Closes #123`). If there is no issue yet, open one and discuss the approach first.
-- CI must pass (frontend build, `cargo check`, clippy, CodeQL).
+- CI must pass (Rust `cargo check`, clippy, tests, and the Go gates, plus CodeQL).
 - Fill in the PR template: what changed, which issue it closes, and how you tested it.
 - Keep the diff readable. Unrelated cleanups belong in a separate PR.
 

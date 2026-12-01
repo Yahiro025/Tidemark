@@ -90,6 +90,9 @@ $samples = New-Object System.Collections.Generic.List[object]
 $clock = [System.Diagnostics.Stopwatch]::StartNew()
 $process = $null
 $diedEarly = $false
+# Private mutex name: the soak must never claim or reveal the desktop instance.
+$previousInstanceName = $env:BLOOM_SINGLE_INSTANCE_NAME
+$env:BLOOM_SINGLE_INSTANCE_NAME = 'BloomProbe-' + $PID
 
 try {
     $process = Start-Process -FilePath $Exe -ArgumentList $arguments -PassThru
@@ -158,6 +161,12 @@ finally {
     if ($process -and -not $process.HasExited) {
         Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
         $null = $process.WaitForExit(5000)
+    }
+    if ($null -ne $previousInstanceName) {
+        $env:BLOOM_SINGLE_INSTANCE_NAME = $previousInstanceName
+    }
+    else {
+        Remove-Item Env:BLOOM_SINGLE_INSTANCE_NAME -ErrorAction SilentlyContinue
     }
 }
 

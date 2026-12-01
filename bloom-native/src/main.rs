@@ -207,9 +207,13 @@ fn main() {
         std::process::exit(1);
     }
     if app::restart_requested() {
+        // Release `BloomSingleInstance` before spawning the replacement, or it
+        // would see the mutex held and exit as a duplicate launch.
+        drop(claim);
         if let Ok(exe) = std::env::current_exe() {
             let _ = std::process::Command::new(exe).spawn();
         }
+        return;
     }
 
     // Keep the guard alive to this point so the mutex covers the whole run.

@@ -8,7 +8,7 @@ Spec: `docs/specs/2026-10-13-agent-quota-widget-design.md`. Donor: sibling `../H
 Install Go first, then use these exact deps.
 
 - Run `winget install GoLang.Go`, then reopen the shell so PATH picks it up. Verified with Go 1.27.
-- `go.mod` keeps `regexp2`, `typesetting`, `x/sys`, and `x/image`. `internal/text` uses `typesetting` for standalone widget rendering; Bloom embeds the headless `cmd/quota-service` binary, which is built without GUI or font dependencies.
+- `go.mod` keeps `regexp2`, `typesetting`, `x/sys`, and `x/image`. `internal/text` uses `typesetting` for standalone widget rendering; Bloom 4.0 starts the headless `cmd/quota-service` binary as `agentquota.exe`, which is built without GUI or font dependencies.
 
 ## Copy code into this layout
 
@@ -54,12 +54,12 @@ These are the mistakes a new session makes without help.
 | --- | --- |
 | Claude reset history stays scoped to the exact credential and is visibly historical. | `TestClaudeResetHistorySurvivesUnavailableLiveUsageWithoutCrossingAccounts`, `TestClaudeResetHistorySurvivesProcessRestart`, `QuotaHoverCard` historical-reset test |
 | Cached Claude usage retains and displays the reason reset grants are unavailable. | `TestClaudeCachedUsageExplainsUnavailableResets`, `QuotaHoverCard` unavailable-resets test |
-| Rebuild Bloom after Go changes; its embedded helper replaces any separately installed copy. | `bloom/src-tauri/build.rs`, `place_helper_writes_and_replaces_the_private_copy` |
+| Rebuild the Go quota helper after Go changes; Bloom 4.0 starts `agentquota.exe --quota-service` from the app folder or `%LOCALAPPDATA%\com.sehaz.bloom`. | `bloom-native/src/app.rs` `resolve_helper`, `bloom-native/src/services/quota.rs` |
 | Run CI for pushes and pull requests regardless of branch name. | `.github/workflows/ci.yml` push and pull_request triggers |
-| Apply click-through and topmost z-order to the visible root frame, even when given a child handle. | `frame_hwnd_resolves_the_root_frame` in `bloom/src-tauri/src/utils.rs` |
+| Apply click-through and topmost z-order to the adopted notch window, even when given a child handle. | `bloom-native/src/platform/window.rs` |
 | App quota view tests inject `app.present` (`quota.Present` only in `runWindow`) instead of probing host OS installs. | `TestBuildViewPropagatesCompleteDetailsAndStaleObservation` (`details_test.go`), `TestAgentSelectionPreservesPinState` (`pin_selection_test.go`) |
-| Keep `quota/quota.go` `ItemAll` and `bloom/src/quota/marks/index.tsx` `QUOTA_AGENT_IDS` identical in IDs and order. | `bloom/src/quota/marks/rosterParity.test.ts` (`bun test` in CI) |
-| Keep Go files LF-terminated, `gofmt`-clean, and Bloom quota layout inside display bounds. | `.gitattributes` (`*.go text eol=lf`), `Check Go formatting` and `Test quota layout bounds (E2E)` in `.github/workflows/ci.yml` |
+| Keep `quota/quota.go` `ItemAll` and `bloom-native/src/model/quota.rs` `QUOTA_AGENT_IDS` identical in IDs and order. | `roster_matches_go` compares against `quota/testdata/roster.json` (`cargo test` in CI) |
+| Keep Go files LF-terminated, `gofmt`-clean, and Bloom layout inside display bounds. | `.gitattributes` (`*.go text eol=lf`), `Check Go formatting` in `.github/workflows/ci.yml`, `layout_solve_stays_in_work_area` in `bloom-native/src/model/layout.rs` |
 
 ## Learned User Preferences
 
@@ -71,7 +71,7 @@ These are the mistakes a new session makes without help.
 
 ## Learned Workspace Facts
 
-- The Bloom the user runs is `%LOCALAPPDATA%\bloom\bloom.exe`. It keeps the native Windows taskbar visible. Closing still goes through `restore_taskbar_and_exit` so Bloom's AppBars are unregistered and any legacy taskbar recovery is restored cleanly.
+- Bloom 4.0 is the native app from `bloom-native/`, packaged as `bloom.exe`; the 3.11 install the user still runs is `%LOCALAPPDATA%\bloom\bloom.exe`. Both keep the native Windows taskbar visible. 4.0 repairs a taskbar left hidden by 3.11 through `bloom-native/src/platform/legacy_recovery.rs`, which is a no-op unless `%APPDATA%\com.sehaz.bloom\legacy-appbar.json` exists.
 - Bloom's quota helper stays `--quota-service` at `%LOCALAPPDATA%\com.sehaz.bloom\agentquota.exe`. Leave that process running.
-- The notch quota panel is `bloom/src/quota/QuotaPanel.tsx` and `bloom/src/quota/QuotaSpace.css`. `widget/detail.go` paints the same flat detail layout.
+- The notch quota panel is `bloom-native/src/ui/notch/panels/quotas.rs` with `bloom-native/src/model/quota.rs`. `widget/detail.go` paints the same flat detail layout.
 - Grok Bot (`grokbot`) is an eighth quota agent. Its weekly usage is separate from the other quotas and comes from Cursor's `GetSandUsageStatus`. The sign-in is read-only from `%APPDATA%\Grok Bot\sand-secrets.json` and is never refreshed.

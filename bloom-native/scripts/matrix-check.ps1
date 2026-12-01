@@ -57,6 +57,9 @@ if ($Capture) {
     Write-Output ''
     Write-Output '=== --shot-all capture ==='
     $process = $null
+    # Keep the capture off the desktop instance's mutex.
+    $previousInstanceName = $env:BLOOM_SINGLE_INSTANCE_NAME
+    $env:BLOOM_SINGLE_INSTANCE_NAME = 'BloomProbe-' + $PID
     try {
         $arguments = @('--shot-all', (Resolve-Path $OutDir).Path, '--settings-path', $settings, '--quota-fixture', $Fixture)
         $process = Start-Process -FilePath $Exe -ArgumentList $arguments -PassThru
@@ -74,6 +77,12 @@ if ($Capture) {
         if ($process -and -not $process.HasExited) {
             $process.Kill()
             $null = $process.WaitForExit(5000)
+        }
+        if ($null -ne $previousInstanceName) {
+            $env:BLOOM_SINGLE_INSTANCE_NAME = $previousInstanceName
+        }
+        else {
+            Remove-Item Env:BLOOM_SINGLE_INSTANCE_NAME -ErrorAction SilentlyContinue
         }
     }
 

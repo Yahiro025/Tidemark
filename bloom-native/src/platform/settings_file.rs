@@ -1,7 +1,7 @@
 //! The settings file: its path, its load rules, its atomic write, and its
 //! external-change watcher.
 //!
-//! Load rules mirror `bloom/src-tauri/src/utils.rs:862`:
+//! Load rules mirror 3.11's settings loader:
 //! - a missing file means defaults and is not written back;
 //! - a corrupt or truncated file means defaults plus a reported error, and the
 //!   bytes stay on disk untouched so the next save cannot destroy preferences

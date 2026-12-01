@@ -4,19 +4,15 @@ import { fileURLToPath } from "node:url";
 
 const version = process.argv[2];
 if (!/^\d+\.\d+\.\d+$/.test(version ?? "")) {
-	console.error("Usage: bun run release <major.minor.patch>");
+	console.error("Usage: node bloom/scripts/release.mjs <major.minor.patch>");
 	process.exit(1);
 }
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+// Repository root: the native crate lives beside `bloom/`, not inside it.
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const run = (command) => execSync(command, { cwd: root, stdio: "inherit" });
 const tag = `v${version}`;
-const versionFiles = [
-	"package.json",
-	"src-tauri/tauri.conf.json",
-	"src-tauri/Cargo.toml",
-	"src-tauri/Cargo.lock"
-];
+const versionFiles = ["bloom-native/Cargo.toml", "bloom-native/Cargo.lock"];
 
 const branch = execSync("git rev-parse --abbrev-ref HEAD", { cwd: root }).toString().trim();
 if (branch !== "main") {
@@ -29,9 +25,9 @@ if (execSync(`git tag --list ${tag}`, { cwd: root }).toString().trim()) {
 	process.exit(1);
 }
 
-run(`bun scripts/bump-version.mjs ${version}`);
+run(`node bloom/scripts/bump-version.mjs ${version}`);
 
-const changed = execSync(`git diff --relative --name-only -- ${versionFiles.join(" ")}`, { cwd: root })
+const changed = execSync(`git diff --name-only -- ${versionFiles.join(" ")}`, { cwd: root })
 	.toString()
 	.split(/\r?\n/)
 	.filter(Boolean);
@@ -46,4 +42,4 @@ run(`git tag ${tag}`);
 run("git push");
 run(`git push origin ${tag}`);
 
-console.log(`${tag} pushed. The release workflow will build and publish it.`);
+console.log(`${tag} pushed. Build the release with bloom-native/scripts/package-release.ps1.`);

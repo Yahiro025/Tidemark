@@ -4,40 +4,32 @@ import { fileURLToPath } from "node:url";
 
 const version = process.argv[2];
 if (!/^\d+\.\d+\.\d+$/.test(version ?? "")) {
-	console.error("Usage: bun run bump <major.minor.patch>");
+	console.error("Usage: node bloom/scripts/bump-version.mjs <major.minor.patch>");
 	process.exit(1);
 }
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-
-function updateJson(relativePath) {
-	const path = resolve(root, relativePath);
-	const json = JSON.parse(readFileSync(path, "utf8"));
-	json.version = version;
-	writeFileSync(path, JSON.stringify(json, null, 2) + "\n");
-}
+// Repository root: the native crate lives beside `bloom/`, not inside it.
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 function updateCargoToml() {
-	const path = resolve(root, "src-tauri/Cargo.toml");
+	const path = resolve(root, "bloom-native/Cargo.toml");
 	const content = readFileSync(path, "utf8");
 	writeFileSync(path, content.replace(/^version = "[^"]*"/m, `version = "${version}"`));
 }
 
 function updateCargoLock() {
-	const path = resolve(root, "src-tauri/Cargo.lock");
+	const path = resolve(root, "bloom-native/Cargo.lock");
 	const content = readFileSync(path, "utf8");
 	writeFileSync(
 		path,
 		content.replace(
-			/(\[\[package\]\]\r?\nname = "bloom"\r?\nversion = ")[^"]*(")/,
+			/(\[\[package\]\]\r?\nname = "bloom-native"\r?\nversion = ")[^"]*(")/,
 			`$1${version}$2`
 		)
 	);
 }
 
-updateJson("package.json");
-updateJson("src-tauri/tauri.conf.json");
 updateCargoToml();
 updateCargoLock();
 
-console.log(`Bumped package.json, tauri.conf.json, Cargo.toml and Cargo.lock to ${version}`);
+console.log(`Bumped bloom-native/Cargo.toml and Cargo.lock to ${version}`);
