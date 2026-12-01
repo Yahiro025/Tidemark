@@ -1,0 +1,11 @@
+claude   22%   Pro · 5h 0% · week 22% · resets 4 Dec 12:00
+kiro     —     kiro-cli isn’t installed or isn’t on PATH.
+codex    34%   5h 4% · week 34% · as of 1 Dec 14:01 · resets 17:44
+opendesign 56%   5h 5% · week 56% · as of 1 Dec 14:01 · resets 15:46
+copilot  0%    Individual · premium 0% · resets 1 Jan
+devin    —     Devin isn't signed in.
+antigravity 89%   Gemini Models weekly 89% · Gemini Models 5h 27% · Claude and GPT models weekly 0% · Claude and GPT models 5h 0% · resets 5 Dec 20:22
+grokbot  63%   Premium · 63% of week · resets 1 Dec
+commandcode 99%   Go · 5h 0% · week 0% · month 99% · resets 3 Dec 01:48
+qoder    100%  Standard · 100% of plan · ends 31 Dec
+opencode 52%   Personal · 5h 1% · week 16% · month 52% · resets 19 Dec 22:28

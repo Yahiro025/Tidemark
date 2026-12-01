@@ -1,0 +1,65 @@
+[
+  {
+    "name": "hello hides one agent before any read",
+    "request": "{\"v\":1,\"op\":\"hello\",\"hidden\":[\"claude\"]}",
+    "done": false,
+    "events": [
+      { "op": "ready", "agents": 11 },
+      { "op": "snapshot", "readings": 10 }
+    ]
+  },
+  {
+    "name": "agents replaces the hidden set",
+    "request": "{\"v\":1,\"op\":\"agents\",\"hidden\":[\"claude\",\"opendesign\"]}",
+    "done": false,
+    "events": [{ "op": "snapshot", "readings": 9 }]
+  },
+  {
+    "name": "agents with an empty set shows every agent",
+    "request": "{\"v\":1,\"op\":\"agents\",\"hidden\":[]}",
+    "done": false,
+    "events": [{ "op": "snapshot", "readings": 11 }]
+  },
+  {
+    "name": "refresh all starts work without a reply",
+    "request": "{\"v\":1,\"op\":\"refresh\",\"id\":\"all\"}",
+    "done": false,
+    "events": []
+  },
+  {
+    "name": "refresh one starts work without a reply",
+    "request": "{\"v\":1,\"op\":\"refresh\",\"id\":\"claude\"}",
+    "done": false,
+    "events": []
+  },
+  {
+    "name": "unknown version answers an error",
+    "request": "{\"v\":2,\"op\":\"hello\"}",
+    "done": false,
+    "events": [{ "op": "error" }]
+  },
+  {
+    "name": "unknown op answers an error",
+    "request": "{\"v\":1,\"op\":\"poke\"}",
+    "done": false,
+    "events": [{ "op": "error" }]
+  },
+  {
+    "name": "refresh without an id answers an error",
+    "request": "{\"v\":1,\"op\":\"refresh\"}",
+    "done": false,
+    "events": [{ "op": "error" }]
+  },
+  {
+    "name": "refresh of an unknown agent answers an error",
+    "request": "{\"v\":1,\"op\":\"refresh\",\"id\":\"nope\"}",
+    "done": false,
+    "events": [{ "op": "error" }]
+  },
+  {
+    "name": "shutdown answers bye and ends the session",
+    "request": "{\"v\":1,\"op\":\"shutdown\"}",
+    "done": true,
+    "events": [{ "op": "bye" }]
+  }
+]
