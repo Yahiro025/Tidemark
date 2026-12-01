@@ -24,3 +24,5 @@ agent-quota.exe
 # Rust workspace build output
 bloom-native/target/
 crates/bloom-quota/target/
+# Release staging folder written by bloom-native/scripts/package-release.ps1
+dist/
