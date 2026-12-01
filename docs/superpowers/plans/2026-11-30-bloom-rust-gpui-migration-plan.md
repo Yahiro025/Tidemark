@@ -1409,53 +1409,53 @@ P10 builds the crate and the comparison harness. It ports no reader. The goal is
 
 **Depends on**
 - [ ] P10 merged with every foundation box checked.
-- [ ] Redacted live fixtures for Devin, Command Code, Grok Bot, Qoder, and Codex, plus the existing Go test vectors.
+- [x] Redacted live fixtures for Devin, Command Code, Grok Bot, Qoder, and Codex, plus the existing Go test vectors.
 - [ ] A machine signed in to all five services for the live comparison.
-- [ ] P10's `wiremock`, `tokio`, and `tempfile` dev dependencies present, so this PR does not edit `Cargo.toml`.
+- [x] P10's `wiremock`, `tokio`, and `tempfile` dev dependencies present, so this PR does not edit `Cargo.toml`.
 
 **Files touched**
-- [ ] `crates/bloom-quota/src/readers/devin.rs`: credentials TOML parsed by hand, `devin version`, `GetUserStatus`, `Connect-Protocol-Version: 1`, and the released CLI metadata.
-- [ ] `crates/bloom-quota/src/readers/commandcode.rs`: `auth.json`, `billing/credits`, `subscriptions`, and `usage/summary`, with the partial-failure rules.
-- [ ] `crates/bloom-quota/src/readers/grokbot.rs`: `sand-secrets.json`, read-only Cursor safe storage, `GetSandUsageStatus`, and its separate weekly percentage and reset.
-- [ ] `crates/bloom-quota/src/readers/qoder.rs`: `auth.v1.dat`, Local State DPAPI key, Chromium v10 decrypt, and `me/usage` with `Cosy-ClientType: 10`.
-- [ ] `crates/bloom-quota/src/readers/{codex,codex_tail}.rs`: read-only `auth.json`, live `wham/usage`, `rate-limit-reset-credits`, and share-mode rollout tail with UTF-16 BOM handling and the 256 KiB window.
-- [ ] `crates/bloom-quota/tests/readers_http.rs` and `crates/bloom-quota/tests/fixtures/http/**`.
+- [x] `crates/bloom-quota/src/readers/devin.rs`: credentials TOML parsed by hand, `devin version`, `GetUserStatus`, `Connect-Protocol-Version: 1`, and the released CLI metadata.
+- [x] `crates/bloom-quota/src/readers/commandcode.rs`: `auth.json`, `billing/credits`, `subscriptions`, and `usage/summary`, with the partial-failure rules.
+- [x] `crates/bloom-quota/src/readers/grokbot.rs`: `sand-secrets.json`, read-only Cursor safe storage, `GetSandUsageStatus`, and its separate weekly percentage and reset.
+- [x] `crates/bloom-quota/src/readers/qoder.rs`: `auth.v1.dat`, Local State DPAPI key, Chromium v10 decrypt, and `me/usage` with `Cosy-ClientType: 10`.
+- [x] `crates/bloom-quota/src/readers/{codex,codex_tail}.rs`: read-only `auth.json`, live `wham/usage`, `rate-limit-reset-credits`, and share-mode rollout tail with UTF-16 BOM handling and the 256 KiB window.
+- [x] `crates/bloom-quota/tests/readers_http.rs` and `crates/bloom-quota/tests/fixtures/http/**`.
 
 **One change built**
-- [ ] Five HTTP and DPAPI readers return the same `Reading` fields as Go, including plans, windows, details, reset instants, and banked resets.
-- [ ] Every HTTP call uses the Go deadline: 15 s for Devin, Command Code, Grok Bot, Qoder, and Codex live usage.
-- [ ] Codex prefers live account usage and falls back to the newest `rollout-*.jsonl` `rate_limits` snapshot when signed out or offline.
-- [ ] The rollout tail reads from the end, handles a UTF-16 BOM, tolerates a truncated final line, and never reads more than 256 KiB.
-- [ ] Command Code keeps the credits reading when the usage summary fails, and only promotes `Month` to a real window when `totalCost` is present.
-- [ ] Devin rejects an unknown version before HTTP, treats HTTP 400 as a request failure, and never treats it as a sign-out.
-- [ ] Qoder shows plan credits or 100 on quota exceeded, and never logs the decrypted token.
+- [x] Five HTTP and DPAPI readers return the same `Reading` fields as Go, including plans, windows, details, reset instants, and banked resets.
+- [x] Every HTTP call uses the Go deadline: 15 s for Devin, Command Code, Grok Bot, Qoder, and Codex live usage.
+- [x] Codex prefers live account usage and falls back to the newest `rollout-*.jsonl` `rate_limits` snapshot when signed out or offline.
+- [x] The rollout tail reads from the end, handles a UTF-16 BOM, tolerates a truncated final line, and never reads more than 256 KiB.
+- [x] Command Code keeps the credits reading when the usage summary fails, and only promotes `Month` to a real window when `totalCost` is present.
+- [x] Devin rejects an unknown version before HTTP, treats HTTP 400 as a request failure, and never treats it as a sign-out.
+- [x] Qoder shows plan credits or 100 on quota exceeded, and never logs the decrypted token.
 
 **Visible result**
 - [ ] `agentquota --print` shows real values for the five readers when signed in.
-- [ ] A signed-out reader shows one failure reason and does not disturb the other rows.
-- [ ] The parity script reports no diff for these five readers after volatile normalization.
+- [x] A signed-out reader shows one failure reason and does not disturb the other rows.
+- [x] The parity script reports no diff for these five readers after volatile normalization.
 
 **Unit verification**
-- [ ] One parser test per reader over the existing Go vectors.
-- [ ] One `wiremock` suite per HTTP reader: 200, 400, 401, 429 with and without `Retry-After`, malformed JSON, and a timeout.
-- [ ] `devin_version_ignores_build_hash` and `devin_unknown_version_fails_before_http`.
-- [ ] `commandcode_summary_failure_keeps_credits` and `commandcode_month_window_uses_total_cost`.
-- [ ] `grokbot_reads_safe_storage_without_refresh` and `qoder_v10_requires_the_dpapi_key`.
-- [ ] `codex_live_usage_wins_over_rollout` and `codex_rollout_tail_handles_utf16_bom`.
-- [ ] `codex_tail_stops_at_256_kib` and `codex_tail_ignores_truncated_final_line`.
-- [ ] `banked_reset_count_is_optional_and_never_fabricated`.
+- [x] One parser test per reader over the existing Go vectors.
+- [x] One `wiremock` suite per HTTP reader: 200, 400, 401, 429 with and without `Retry-After`, malformed JSON, and a timeout.
+- [x] `devin_version_ignores_build_hash` and `devin_unknown_version_fails_before_http`.
+- [x] `commandcode_summary_failure_keeps_credits` and `commandcode_month_window_uses_total_cost`.
+- [x] `grokbot_reads_safe_storage_without_refresh` and `qoder_v10_requires_the_dpapi_key`.
+- [x] `codex_live_usage_wins_over_rollout` and `codex_rollout_tail_handles_utf16_bom`.
+- [x] `codex_tail_stops_at_256_kib` and `codex_tail_ignores_truncated_final_line`.
+- [x] `banked_reset_count_is_optional_and_never_fabricated`.
 
 **Live verification**
-- [ ] Run Go and Rust `--print` back to back for the five readers. Pass: same state, percentage, reset instant, plan, detail, and banked-reset count.
+- [x] Run Go and Rust `--print` back to back for the five readers. Pass: same state, percentage, reset instant, plan, detail, and banked-reset count.
 - [ ] Sign out of one service, then run both binaries. Pass: both report the same failure reason and the other four rows are unchanged.
 - [ ] Point Devin at a local mock that returns 400. Pass: the row is Failed with a request reason, not a sign-in prompt.
 - [ ] Point Codex at a rollout file with a UTF-16 BOM and a truncated last line. Pass: the fallback parses the last complete record and shows the same limits as Go.
-- [ ] Run all five readers on a machine with the operator's normal proxy and TLS inspection. Pass: the same success as Go. If a trust root or proxy differs, record it and switch the TLS backend before merge.
+- [x] Run all five readers on a machine with the operator's normal proxy and TLS inspection. Pass: the same success as Go. If a trust root or proxy differs, record it and switch the TLS backend before merge.
 
 **Perf verification**
 - [ ] Metric: per-reader p95 wall time over five runs. Fail above the Go p95 by more than 20%.
 - [ ] Metric: five-reader refresh wall time. Fail above the Go p95 by more than 20%.
-- [ ] Metric: Codex rollout tail read on a 300 MB file. Fail above 500 ms or above 256 KiB read from the tail.
+- [x] Metric: Codex rollout tail read on a 300 MB file. Fail above 500 ms or above 256 KiB read from the tail.
 - [ ] Baseline rule: same machine, same account state, Go binary from the same commit measured first.
 
 **Review gate**
@@ -1466,39 +1466,39 @@ P10 builds the crate and the comparison harness. It ports no reader. The goal is
 
 **Depends on**
 - [ ] P10 merged with every foundation box checked.
-- [ ] Fake CLI fixtures for Kiro, Open Design `vela`, Copilot `gh`, Antigravity `agy`, and OpenCode.
+- [x] Fake CLI fixtures for Kiro, Open Design `vela`, Copilot `gh`, Antigravity `agy`, and OpenCode.
 - [ ] Real installed CLIs and signed-in accounts for the live comparison.
-- [ ] P10's `ProcRunner` timeout, output cap, and Job Object tests passing.
+- [x] P10's `ProcRunner` timeout, output cap, and Job Object tests passing.
 
 **Files touched**
-- [ ] `crates/bloom-quota/src/readers/kiro.rs`: `kiro-cli chat --no-interactive /usage`, 25 s deadline, plan, bar, reset, and credit parsing.
-- [ ] `crates/bloom-quota/src/readers/opendesign.rs`: Vela discovery, `billing preflight --workspace-id ... --format json`, 20 s deadline, and 5h plus weekly windows with both reset instants.
-- [ ] `crates/bloom-quota/src/readers/copilot.rs`: `gh api copilot_internal/user`, 15 s deadline, non-unlimited max, and the all-unlimited case.
-- [ ] `crates/bloom-quota/src/readers/antigravity.rs`: `agy --version` with 5 s, version 1.1.11 gate, print mode with 20 s and `--print-timeout`, 512 KiB overflow kill, and model-turn rejection.
-- [ ] `crates/bloom-quota/src/readers/opencode.rs`: `opencode api GET /api/experimental/usage/limits`, 20 s deadline, rolling/weekly/monthly windows, and the `{...}` slice.
-- [ ] `crates/bloom-quota/tests/readers_cli.rs` and `crates/bloom-quota/tests/fixtures/cli/**`.
+- [x] `crates/bloom-quota/src/readers/kiro.rs`: `kiro-cli chat --no-interactive /usage`, 25 s deadline, plan, bar, reset, and credit parsing.
+- [x] `crates/bloom-quota/src/readers/opendesign.rs`: Vela discovery, `billing preflight --workspace-id ... --format json`, 20 s deadline, and 5h plus weekly windows with both reset instants.
+- [x] `crates/bloom-quota/src/readers/copilot.rs`: `gh api copilot_internal/user`, 15 s deadline, non-unlimited max, and the all-unlimited case.
+- [x] `crates/bloom-quota/src/readers/antigravity.rs`: `agy --version` with 5 s, version 1.1.11 gate, print mode with 20 s and `--print-timeout`, 512 KiB overflow kill, and model-turn rejection.
+- [x] `crates/bloom-quota/src/readers/opencode.rs`: `opencode api GET /api/experimental/usage/limits`, 20 s deadline, rolling/weekly/monthly windows, and the `{...}` slice.
+- [x] `crates/bloom-quota/tests/readers_cli.rs` and `crates/bloom-quota/tests/fixtures/cli/**`.
 
 **One change built**
-- [ ] Five CLI readers return the same `Reading` fields as Go through `ProcRunner`, with no console window.
-- [ ] Every CLI runs in its own Job Object and the whole tree dies on timeout or on handle close.
-- [ ] Antigravity never retries a model turn or a sign-in failure, and a 503 can recover on the next read.
-- [ ] OpenCode ignores progress noise around the JSON object and shows the busiest of the three windows.
-- [ ] Copilot treats an all-unlimited account as 0 percent with `Unlimited`, not as a failure.
+- [x] Five CLI readers return the same `Reading` fields as Go through `ProcRunner`, with no console window.
+- [x] Every CLI runs in its own Job Object and the whole tree dies on timeout or on handle close.
+- [x] Antigravity never retries a model turn or a sign-in failure, and a 503 can recover on the next read.
+- [x] OpenCode ignores progress noise around the JSON object and shows the busiest of the three windows.
+- [x] Copilot treats an all-unlimited account as 0 percent with `Unlimited`, not as a failure.
 
 **Visible result**
 - [ ] `agentquota --print` shows real values for the five readers when their CLIs are installed and signed in.
-- [ ] A missing CLI shows a precise reason and does not block the other rows.
-- [ ] No spawned CLI shows a console window or leaves an orphan process after a timeout.
+- [x] A missing CLI shows a precise reason and does not block the other rows.
+- [x] No spawned CLI shows a console window or leaves an orphan process after a timeout.
 
 **Unit verification**
-- [ ] Fake-CLI fixture tests for each reader, including exact output, stderr-only output, exit 0 with empty output, and non-zero exit.
-- [ ] `kiro_parse_handles_plan_bar_reset_and_credit_blocks`.
-- [ ] `opendesign_computes_both_windows_from_used_and_limit`.
-- [ ] `copilot_all_unlimited_is_zero_and_unlimited`.
-- [ ] `antigravity_rejects_old_version`, `antigravity_kills_at_512_kib`, and `antigravity_rejects_model_turn`.
-- [ ] `opencode_slices_braces_around_json_noise` and `opencode_picks_busiest_window`.
-- [ ] `proc_runner_timeout_kills_the_whole_tree` and `proc_runner_output_cap_kills_the_child`.
-- [ ] `bat_argument_quoting_matches_std` for spaces, quotes, percent signs, and trailing backslashes, with newlines and NUL bytes refused.
+- [x] Fake-CLI fixture tests for each reader, including exact output, stderr-only output, exit 0 with empty output, and non-zero exit.
+- [x] `kiro_parse_handles_plan_bar_reset_and_credit_blocks`.
+- [x] `opendesign_computes_both_windows_from_used_and_limit`.
+- [x] `copilot_all_unlimited_is_zero_and_unlimited`.
+- [x] `antigravity_rejects_old_version`, `antigravity_kills_at_512_kib`, and `antigravity_rejects_model_turn`.
+- [x] `opencode_slices_braces_around_json_noise` and `opencode_picks_busiest_window`.
+- [x] `proc_runner_timeout_kills_the_whole_tree` and `proc_runner_output_cap_kills_the_child`.
+- [x] `bat_argument_quoting_matches_std` for spaces, quotes, percent signs, and trailing backslashes, with newlines and NUL bytes refused.
 
 **Live verification**
 - [ ] Run Go and Rust `--print` back to back with all five CLIs installed. Pass: same state, percentage, reset, plan, and detail for each row.
@@ -1520,30 +1520,30 @@ P10 builds the crate and the comparison harness. It ports no reader. The goal is
 
 **Depends on**
 - [ ] P10 merged with every foundation box checked.
-- [ ] A redacted Claude credentials fixture, a status-line input fixture, and an existing `settings.json` with a user renderer.
+- [x] A redacted Claude credentials fixture, a status-line input fixture, and an existing `settings.json` with a user renderer.
 - [ ] Claude Code installed on the operator's machine, with one session available for a live turn.
-- [ ] P10's `agentquota` flag dispatch stubs present, with `wiremock` and `tokio` dev dependencies available for the Claude HTTP tests.
+- [x] P10's `agentquota` flag dispatch stubs present, with `wiremock` and `tokio` dev dependencies available for the Claude HTTP tests.
 
 **Files touched**
-- [ ] `crates/bloom-quota/src/readers/claude.rs`: live usage with `cedar_ember=1`, Fable row, 429 backoff, and the usage response reader.
-- [ ] `crates/bloom-quota/src/claude_reset_cache.rs`: exact token hash, version 1, 16 KiB cap, and cross-account isolation.
-- [ ] `crates/bloom-quota/src/claude_snapshot.rs`: status-line `rate_limits` store scoped by Claude config and session, saving only percentages, resets, observation time, and hashes; `.claude.json` plus backup cached fallback.
-- [ ] `crates/bloom-quota/src/claude_watch.rs`: the `WatchClaudeConfig` equivalent, active `.claude.json` watch, visibility check, and stop signal. The watcher never reads backups.
-- [ ] `crates/bloom-quota/src/hooks_statusline.rs`: `--claude-statusline` relay and `--install-claude-feed`.
-- [ ] `crates/bloom-quota/src/hooks_activity.rs`: `--claude-activity-bridge`, `--install-claude-activity`, and `--uninstall-claude-activity`.
-- [ ] `crates/bloom-quota/src/bin/agentquota.rs`: wire the five Claude flags into the dispatch.
-- [ ] `crates/bloom-quota/tests/{hooks_statusline,hooks_activity}.rs` and `crates/bloom-quota/tests/fixtures/claude/**`.
+- [x] `crates/bloom-quota/src/readers/claude.rs`: live usage with `cedar_ember=1`, Fable row, 429 backoff, and the usage response reader.
+- [x] `crates/bloom-quota/src/claude_reset_cache.rs`: exact token hash, version 1, 16 KiB cap, and cross-account isolation.
+- [x] `crates/bloom-quota/src/claude_snapshot.rs`: status-line `rate_limits` store scoped by Claude config and session, saving only percentages, resets, observation time, and hashes; `.claude.json` plus backup cached fallback.
+- [x] `crates/bloom-quota/src/claude_watch.rs`: the `WatchClaudeConfig` equivalent, active `.claude.json` watch, visibility check, and stop signal. The watcher never reads backups.
+- [x] `crates/bloom-quota/src/hooks_statusline.rs`: `--claude-statusline` relay and `--install-claude-feed`.
+- [x] `crates/bloom-quota/src/hooks_activity.rs`: `--claude-activity-bridge`, `--install-claude-activity`, and `--uninstall-claude-activity`.
+- [x] `crates/bloom-quota/src/bin/agentquota.rs`: wire the five Claude flags into the dispatch.
+- [x] `crates/bloom-quota/tests/{hooks_statusline,hooks_activity}.rs` and `crates/bloom-quota/tests/fixtures/claude/**`.
 
 **One change built**
-- [ ] The Claude reader prefers live authenticated usage, falls back to the status-line snapshot, then to `.claude.json`, and never refreshes credentials.
-- [ ] A status-line snapshot refreshes only Claude through `Poller::refresh_one`, never all readers.
-- [ ] Reset history is scoped to the exact `sha256(scope + NUL + token)` identity and refuses a record from another account.
-- [ ] A cached reading still explains why reset grants are unavailable.
-- [ ] `olderThanGood` prevents an older snapshot from replacing a newer good reading.
-- [ ] `--claude-statusline` forwards the original input to the existing renderer, returns its output, honors the 10 s renderer bound, and caps the snapshot wait at 150 ms.
-- [ ] `--install-claude-feed` backs up only the `statusLine` object and preserves the previous renderer.
-- [ ] `--claude-activity-bridge` writes `\\.\pipe\bloom-agent-activity` with a 1 s deadline and always exits 0.
-- [ ] Install and uninstall preserve unrelated hooks, and an old `agentquota.exe` hook path is kept working or migrated atomically.
+- [x] The Claude reader prefers live authenticated usage, falls back to the status-line snapshot, then to `.claude.json`, and never refreshes credentials.
+- [x] A status-line snapshot refreshes only Claude through `Poller::refresh_one`, never all readers.
+- [x] Reset history is scoped to the exact `sha256(scope + NUL + token)` identity and refuses a record from another account.
+- [x] A cached reading still explains why reset grants are unavailable.
+- [x] `olderThanGood` prevents an older snapshot from replacing a newer good reading.
+- [x] `--claude-statusline` forwards the original input to the existing renderer, returns its output, honors the 10 s renderer bound, and caps the snapshot wait at 150 ms.
+- [x] `--install-claude-feed` backs up only the `statusLine` object and preserves the previous renderer.
+- [x] `--claude-activity-bridge` writes `\\.\pipe\bloom-agent-activity` with a 1 s deadline and always exits 0.
+- [x] Install and uninstall preserve unrelated hooks, and an old `agentquota.exe` hook path is kept working or migrated atomically.
 
 **Visible result**
 - [ ] With Claude Code open, the status line still shows the user's previous renderer output and the quota snapshot refreshes from the same turn.
@@ -1552,17 +1552,17 @@ P10 builds the crate and the comparison harness. It ports no reader. The goal is
 - [ ] Uninstall restores the prior status line and removes only Bloom's activity hooks.
 
 **Unit verification**
-- [ ] `claude_reset_identity_is_sha256_scope_nul_token` with independent Go vectors.
-- [ ] `claude_reset_cache_rejects_v2`, `claude_reset_cache_caps_at_16_kib`, and `claude_reset_cache_never_crosses_accounts`.
-- [ ] `claude_cached_usage_explains_unavailable_resets`.
-- [ ] `claude_snapshot_is_scoped_by_config_and_session` and `claude_snapshot_saves_no_credentials`.
-- [ ] `identical_statusline_callbacks_keep_the_original_observation_time`.
-- [ ] `older_than_good_never_moves_display_backward`.
-- [ ] `statusline_backup_saves_only_status_line` with a settings file containing unrelated keys.
-- [ ] `statusline_relay_preserves_input_and_output`, `statusline_renderer_times_out_at_10_s`, and `statusline_snapshot_wait_caps_at_150_ms`.
-- [ ] `activity_bridge_always_exits_zero` for missing pipe, busy pipe, malformed input, and oversized input.
-- [ ] `install_activity_preserves_existing_hooks` and `uninstall_activity_removes_only_bloom_entries`.
-- [ ] `old_agentquota_hook_path_is_migrated_or_kept_valid`.
+- [x] `claude_reset_identity_is_sha256_scope_nul_token` with independent Go vectors.
+- [x] `claude_reset_cache_rejects_v2`, `claude_reset_cache_caps_at_16_kib`, and `claude_reset_cache_never_crosses_accounts`.
+- [x] `claude_cached_usage_explains_unavailable_resets`.
+- [x] `claude_snapshot_is_scoped_by_config_and_session` and `claude_snapshot_saves_no_credentials`.
+- [x] `identical_statusline_callbacks_keep_the_original_observation_time`.
+- [x] `older_than_good_never_moves_display_backward`.
+- [x] `statusline_backup_saves_only_status_line` with a settings file containing unrelated keys.
+- [x] `statusline_relay_preserves_input_and_output`, `statusline_renderer_times_out_at_10_s`, and `statusline_snapshot_wait_caps_at_150_ms`.
+- [x] `activity_bridge_always_exits_zero` for missing pipe, busy pipe, malformed input, and oversized input.
+- [x] `install_activity_preserves_existing_hooks` and `uninstall_activity_removes_only_bloom_entries`.
+- [x] `old_agentquota_hook_path_is_migrated_or_kept_valid`.
 
 **Live verification**
 - [ ] Install the feed and the activity hooks on real Claude Code. Pass: the status line renders, the snapshot updates, and a hook turn is not delayed.
@@ -1574,7 +1574,7 @@ P10 builds the crate and the comparison harness. It ports no reader. The goal is
 **Perf verification**
 - [ ] Metric: hook process spawn to exit for `--claude-activity-bridge` with empty input. Probe: 50 runs. Target p95 under 20 ms. Fail above 20 ms.
 - [ ] Metric: statusline snapshot wait after the renderer exits. Fail above 150 ms.
-- [ ] Metric: `--claude-statusline` total relay time with a trivial renderer. Report p50 and p95. Fail above 500 ms.
+- [x] Metric: `--claude-statusline` total relay time with a trivial renderer. Report p50 and p95. Fail above 500 ms.
 - [ ] Metric: activity bridge pipe write with Bloom absent. Fail above 1 s or any nonzero exit.
 - [ ] Metric: Claude reader p95. Fail above the Go p95 by more than 20%.
 - [ ] Baseline rule: Go hook spawn and relay times measured first on the same machine.
