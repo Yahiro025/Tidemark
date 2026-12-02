@@ -1,7 +1,0 @@
-{
-  "updatedMs": 1764547200000,
-  "agents": {
-    "claude": { "docked": true, "dropHot": false, "ringPop": true },
-    "codex": { "docked": false, "dropHot": true, "ringPop": false }
-  }
-}

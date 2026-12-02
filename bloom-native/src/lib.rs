@@ -10,7 +10,6 @@ use std::time::Instant;
 
 pub mod app;
 pub mod model;
-pub mod notify;
 pub mod platform;
 pub mod services;
 pub mod ui;

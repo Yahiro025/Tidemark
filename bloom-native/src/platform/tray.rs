@@ -104,9 +104,9 @@ fn build_icon() -> anyhow::Result<Icon> {
             let distance = (dx * dx + dy * dy).sqrt();
             let index = ((y * size + x) * 4) as usize;
             let color = if distance <= 5.0 {
-                theme::STATUS_ACTIVE
+                theme::SELECTION
             } else if distance <= 15.0 {
-                theme::PILL_BG
+                theme::TEXT_PRIMARY
             } else {
                 continue;
             };

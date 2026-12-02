@@ -148,7 +148,7 @@ fn layer_purity_rejects_gpui_in_model() {
     assert!(!check_source_purity("src/ui/planted.rs", "use crate::platform::window;\n").is_empty());
     assert!(!check_source_purity(
         "src/services/planted.rs",
-        "use crate::ui::notch::NotchStrip;\n"
+        "use crate::ui::taskbar::TaskbarPill;\n"
     )
     .is_empty());
 }

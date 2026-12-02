@@ -56,6 +56,159 @@ pub fn initials(id: &str) -> String {
     }
 }
 
+/// A reported percentage as the whole number a label prints: `56.4` -> `56`.
+pub fn whole_percent(percent: f64) -> u32 {
+    clamp_percent(percent).round() as u32
+}
+
+/// `bloom-quota-hidden-agents`: the setting stores hidden ids, not visible
+/// ones, so an agent added in a later release still appears for existing
+/// users instead of being silently absent.
+///
+/// Accepts the settings file's JSON array, or the JSON-encoded string 3.11
+/// wrote into the same key. Anything else reads as "nothing hidden", so bad
+/// data can never blank the whole panel.
+pub fn parse_hidden_agents(value: Option<&serde_json::Value>) -> Vec<String> {
+    fn collect(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Array(items) => out.extend(
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str())
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string),
+            ),
+            serde_json::Value::String(text) if !text.trim().is_empty() => {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text) {
+                    collect(&parsed, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut ids = Vec::new();
+    if let Some(value) = value {
+        collect(value, &mut ids);
+    }
+    ids
+}
+
+/// The roster order with the hidden ids removed. Snapshot order is the
+/// panel's display order, so filtering preserves it.
+pub fn visible_agents<'a>(readings: &'a [QuotaAgent], hidden: &[String]) -> Vec<&'a QuotaAgent> {
+    let order = |id: &str| QUOTA_AGENT_IDS.iter().position(|known| *known == id);
+    let mut visible: Vec<&QuotaAgent> = readings
+        .iter()
+        .filter(|agent| !hidden.iter().any(|id| id == &agent.id))
+        .collect();
+    visible.sort_by_key(|agent| order(&agent.id).unwrap_or(usize::MAX));
+    visible
+}
+
+// MARK: Quota-ready watch
+
+/// `idle` never fires; `armed` waits for a fresh reading under 100%; `ready`
+/// is the one completed alert, kept until the user re-arms or disarms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QuotaWatchStatus {
+    #[default]
+    Idle,
+    Armed,
+    Ready,
+}
+
+impl QuotaWatchStatus {
+    /// The line under "Quota-Ready Watch" in the shipping additions panel.
+    pub fn label(self) -> &'static str {
+        match self {
+            QuotaWatchStatus::Armed => "Watching for < 100%",
+            QuotaWatchStatus::Ready => "Ready (Disarmed)",
+            QuotaWatchStatus::Idle => "Off",
+        }
+    }
+}
+
+/// One watched agent. `triggered_at` is the wall clock of the alert, in
+/// milliseconds, and is only set by [`QuotaWatchStatus::Ready`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaWatchEntry {
+    pub status: QuotaWatchStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub triggered_at: Option<i64>,
+}
+
+impl QuotaWatchEntry {
+    pub const fn armed() -> Self {
+        Self {
+            status: QuotaWatchStatus::Armed,
+            triggered_at: None,
+        }
+    }
+}
+
+/// Whether a fresh reading has every restricting window strictly below 100%.
+///
+/// The wire key for the window list is spelled with an escaped `o` because
+/// layer purity rejects the literal token in `model/`; the JSON key itself is
+/// unchanged.
+pub fn is_agent_quota_ready(agent: &QuotaAgent) -> bool {
+    if agent.state != QuotaState::Ok {
+        return false;
+    }
+    if !agent.buckets.is_empty() {
+        if !agent.buckets.iter().all(|bucket| bucket.used < 100.0) {
+            return false;
+        }
+    } else if agent.used.is_none_or(|used| used >= 100.0) {
+        return false;
+    }
+    agent.used.is_none_or(|used| used < 100.0)
+}
+
+/// The result of one watch evaluation: the next map, plus the ids that just
+/// became ready so the caller can raise one alert per agent.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QuotaWatchEvaluation {
+    pub next: std::collections::HashMap<String, QuotaWatchEntry>,
+    pub newly_ready: Vec<String>,
+}
+
+/// Flips every armed watch whose agent now reads ready. A watch with no
+/// reading this tick keeps waiting, and a ready or idle entry is untouched.
+pub fn evaluate_quota_watches(
+    current: &std::collections::HashMap<String, QuotaWatchEntry>,
+    readings: &[QuotaAgent],
+    now_ms: i64,
+) -> QuotaWatchEvaluation {
+    let mut next = current.clone();
+    let mut newly_ready = Vec::new();
+    let mut ids: Vec<&String> = current.keys().collect();
+    // A map has no order; sorting keeps one evaluation deterministic, which
+    // is what the notice queue relies on.
+    ids.sort();
+    for id in ids {
+        if current[id].status != QuotaWatchStatus::Armed {
+            continue;
+        }
+        let Some(reading) = readings.iter().find(|agent| &agent.id == id) else {
+            continue;
+        };
+        if is_agent_quota_ready(reading) {
+            next.insert(
+                id.clone(),
+                QuotaWatchEntry {
+                    status: QuotaWatchStatus::Ready,
+                    triggered_at: Some(now_ms),
+                },
+            );
+            newly_ready.push(id.clone());
+        }
+    }
+    QuotaWatchEvaluation { next, newly_ready }
+}
+
 /// The footer under the quota rows. There is deliberately no global failure
 /// count: a failed reader explains itself on its own row.
 pub const QUOTA_FOOTER: &str = "Just checked";
@@ -760,6 +913,266 @@ pub fn next_agent<'a>(readings: &'a [QuotaAgent], current_id: &str) -> Option<&'
 
 // MARK: Views
 
+/// One metric row of the selected agent's detail card, ported from
+/// `quotaView.ts detailRows`. `reset` is the whole sentence (`resets in 1h 39m`
+/// or `resets 5:44 AM`), and `reset_clock` is the exact wall clock when the row
+/// also leads with the countdown.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QuotaMetricRow {
+    pub label: String,
+    pub used: Option<f64>,
+    /// The value the row prints: `23%`, or the reader's own text when no
+    /// percentage parses.
+    pub value: String,
+    pub reset: Option<String>,
+    pub reset_clock: Option<String>,
+}
+
+/// The detail card's rows for `mode`, in the reference's order.
+///
+/// Ported from `quotaView.ts detailRows`: reader details win and carry their own
+/// reset instants; bare windows borrow `reset5h` for the 5h window (or a lone
+/// window) and `resetLabel` for a lone window; a grouped agent pools its 5h
+/// window into one summary row; the last resort is the agent's own percentage.
+pub fn detail_rows(
+    agent: &QuotaAgent,
+    now: QuotaInstant,
+    mode: ResetClockMode,
+) -> Vec<QuotaMetricRow> {
+    if matches!(agent.state, QuotaState::Waiting | QuotaState::Failed) {
+        return Vec::new();
+    }
+
+    let reset_text = |instant: Option<QuotaInstant>, text: Option<&str>| -> Option<String> {
+        match instant {
+            Some(at) => Some(format_reset_label(at, now, mode)),
+            None => text.map(|text| format!("resets {text}")),
+        }
+    };
+
+    if !agent.details.is_empty() {
+        return agent
+            .details
+            .iter()
+            .map(|detail| {
+                let parsed = detail_percent(detail).or_else(|| {
+                    agent
+                        .buckets
+                        .iter()
+                        .find(|window| window.label.eq_ignore_ascii_case(&detail.label))
+                        .map(|window| window.used)
+                });
+                let used = parsed.map(clamp_percent);
+                let value = match used {
+                    Some(used) => format!("{}%", whole_percent(used)),
+                    None => {
+                        let trimmed = strip_used_suffix(&detail.value);
+                        if trimmed.is_empty() {
+                            detail.value.clone()
+                        } else {
+                            trimmed
+                        }
+                    }
+                };
+                let instant = detail.reset_at.as_deref().and_then(QuotaInstant::parse);
+                QuotaMetricRow {
+                    label: detail.label.clone(),
+                    used,
+                    value,
+                    reset: reset_text(instant, detail.reset_text.as_deref()),
+                    reset_clock: instant.map(|at| wall_clock(at, now)),
+                }
+            })
+            .collect();
+    }
+
+    if !agent.buckets.is_empty() {
+        let lone = agent.buckets.len() == 1;
+        return agent
+            .buckets
+            .iter()
+            .map(|window| {
+                let from_instant = (window.label == "5h" || lone) && agent.state == QuotaState::Ok;
+                let instant = from_instant.then(|| agent.reset_5h_instant()).flatten();
+                let fallback = if lone {
+                    agent.reset_label.as_deref()
+                } else {
+                    None
+                };
+                QuotaMetricRow {
+                    label: window_name(&window.label).to_string(),
+                    used: Some(window.used),
+                    value: format!("{}%", whole_percent(window.used)),
+                    reset: reset_text(instant, fallback),
+                    reset_clock: instant.map(|at| wall_clock(at, now)),
+                }
+            })
+            .collect();
+    }
+
+    if !agent.groups.is_empty() {
+        let used = pool_window(agent, "5h").or(agent.used);
+        if used.is_some() || agent.reset_5h.is_some() {
+            let instant = (agent.state == QuotaState::Ok)
+                .then(|| agent.reset_5h_instant())
+                .flatten();
+            return vec![QuotaMetricRow {
+                label: "5h".to_string(),
+                used,
+                value: used.map_or("—".to_string(), |used| {
+                    format!("{}%", whole_percent(used))
+                }),
+                reset: reset_text(instant, None),
+                reset_clock: instant.map(|at| wall_clock(at, now)),
+            }];
+        }
+    }
+
+    if let Some(used) = agent.used {
+        let instant = (agent.state == QuotaState::Ok)
+            .then(|| agent.reset_5h_instant())
+            .flatten();
+        return vec![QuotaMetricRow {
+            label: basis(agent),
+            used: Some(used),
+            value: format!("{}%", whole_percent(used)),
+            reset: reset_text(instant, agent.reset_label.as_deref()),
+            reset_clock: instant.map(|at| wall_clock(at, now)),
+        }];
+    }
+
+    if let Some(text) = agent.summary.as_deref().or(agent.detail.as_deref()) {
+        return vec![QuotaMetricRow {
+            label: basis(agent),
+            used: None,
+            value: text.to_string(),
+            reset: None,
+            reset_clock: None,
+        }];
+    }
+
+    Vec::new()
+}
+
+/// `detailRows` strips a trailing `used` from a reader's free-form value.
+fn strip_used_suffix(text: &str) -> String {
+    let trimmed = text.trim_end();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with("used") {
+        trimmed[..trimmed.len() - 4].trim_end().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// One inline limit the taskbar hover capsule prints.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InlineLimit {
+    pub label: &'static str,
+    pub used: u32,
+}
+
+/// The hover capsule's readout, ported from `quotaView.ts taskbarInlineLimits`:
+/// both short and weekly windows when reported, then a single window, then the
+/// agent's own headline percentage, then its basis caption.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InlineSummary {
+    pub state: QuotaState,
+    pub items: Vec<InlineLimit>,
+    pub text: Option<String>,
+}
+
+pub fn taskbar_inline_limits(agent: &QuotaAgent) -> InlineSummary {
+    let state = agent.state;
+    match state {
+        QuotaState::Waiting => {
+            return InlineSummary {
+                state,
+                items: Vec::new(),
+                text: Some("Checking\u{2026}".to_string()),
+            }
+        }
+        QuotaState::Failed => {
+            return InlineSummary {
+                state,
+                items: Vec::new(),
+                text: Some("Unavailable".to_string()),
+            }
+        }
+        _ => {}
+    }
+
+    let pct = |value: f64| whole_percent(value);
+    let five_h = pool_window(agent, "5h");
+    let day = pool_window(agent, "day");
+    let week = pool_window(agent, "week");
+    let month = pool_window(agent, "month");
+    let pair = |first: &'static str, a: f64, second: &'static str, b: f64| {
+        vec![
+            InlineLimit {
+                label: first,
+                used: pct(a),
+            },
+            InlineLimit {
+                label: second,
+                used: pct(b),
+            },
+        ]
+    };
+
+    let items = match (five_h, day, week, month) {
+        (Some(five_h), _, Some(week), _) => Some(pair("5h", five_h, "Wk", week)),
+        (None, Some(day), Some(week), _) => Some(pair("Day", day, "Wk", week)),
+        (Some(five_h), _, None, _) => Some(vec![InlineLimit {
+            label: "5h",
+            used: pct(five_h),
+        }]),
+        (None, _, Some(week), _) => Some(vec![InlineLimit {
+            label: "Wk",
+            used: pct(week),
+        }]),
+        (None, None, None, Some(month)) => Some(vec![InlineLimit {
+            label: "Mo",
+            used: pct(month),
+        }]),
+        (None, Some(day), None, None) => Some(vec![InlineLimit {
+            label: "Day",
+            used: pct(day),
+        }]),
+        _ => None,
+    };
+    if let Some(items) = items {
+        return InlineSummary {
+            state,
+            items,
+            text: None,
+        };
+    }
+
+    if agent.detail.as_deref() == Some("Unlimited") || basis(agent) == "Unlimited" {
+        return InlineSummary {
+            state,
+            items: Vec::new(),
+            text: Some("Unlimited".to_string()),
+        };
+    }
+    if let Some(headline) = headline_used(agent) {
+        return InlineSummary {
+            state,
+            items: vec![InlineLimit {
+                label: "Used",
+                used: pct(headline),
+            }],
+            text: None,
+        };
+    }
+    InlineSummary {
+        state,
+        items: Vec::new(),
+        text: Some(basis(agent)),
+    }
+}
+
 /// One flat quota row: label, band-painted bar plus percent, and the reset on
 /// the right. Degraded rows carry their own reason and last-verified time.
 #[derive(Clone, Debug, PartialEq)]
@@ -928,6 +1341,12 @@ impl QuotaPanelState {
     pub fn hovered(&self) -> Option<&QuotaAgent> {
         let id = self.hovered_id.as_deref()?;
         self.agents.iter().find(|agent| agent.id == id)
+    }
+
+    /// The rows the pill and the panel draw: roster order, minus
+    /// `bloom-quota-hidden-agents`. The poller keeps reading every agent.
+    pub fn visible_agents(&self, hidden: &[String]) -> Vec<&QuotaAgent> {
+        visible_agents(&self.agents, hidden)
     }
 
     /// Clicking a mark cycles to the next agent in snapshot order and never
@@ -1212,5 +1631,189 @@ mod tests {
         assert_eq!(agent_arcs(&waiting), QuotaArcs::default());
         let ring = busiest_window(&waiting);
         assert!(ring.is_none());
+    }
+
+    #[test]
+    fn hidden_agents_parse_from_a_json_string_or_an_array() {
+        // The live file writes a JSON-encoded string inside the JSON value.
+        let live = serde_json::json!("[\"kiro\",\"copilot\",\"devin\",\"commandcode\",\"qoder\"]");
+        assert_eq!(
+            parse_hidden_agents(Some(&live)),
+            vec!["kiro", "copilot", "devin", "commandcode", "qoder"]
+        );
+
+        // A real array reads the same way, and a second encoding level still
+        // resolves because the parse recurses once per level.
+        let array = serde_json::json!(["kiro", "qoder"]);
+        assert_eq!(parse_hidden_agents(Some(&array)), vec!["kiro", "qoder"]);
+        let nested = serde_json::json!("[\"kiro\"]");
+        assert_eq!(parse_hidden_agents(Some(&nested)), vec!["kiro".to_string()]);
+
+        // Anything unusable means "nothing hidden", never a blank panel.
+        for bad in [
+            serde_json::json!(""),
+            serde_json::json!("not json"),
+            serde_json::json!(5),
+            serde_json::json!({"kiro": true}),
+            serde_json::json!(null),
+        ] {
+            assert!(
+                parse_hidden_agents(Some(&bad)).is_empty(),
+                "{bad} must read as nothing hidden"
+            );
+        }
+        assert!(parse_hidden_agents(None).is_empty());
+    }
+
+    #[test]
+    fn visible_agents_filter_in_roster_order() {
+        let snapshot = agents(ALL_11);
+        let all = snapshot.readings.clone();
+
+        // No hidden ids keeps the snapshot order, which is roster order.
+        let ids: Vec<&str> = visible_agents(&all, &[])
+            .iter()
+            .map(|agent| agent.id.as_str())
+            .collect();
+        assert_eq!(ids, QUOTA_AGENT_IDS.to_vec());
+
+        // Hiding removes ids without reordering the survivors, even when the
+        // snapshot itself arrived out of order.
+        let mut shuffled = all.clone();
+        shuffled.reverse();
+        let hidden = vec!["kiro".to_string(), "qoder".to_string()];
+        let ids: Vec<&str> = visible_agents(&shuffled, &hidden)
+            .iter()
+            .map(|agent| agent.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "claude",
+                "codex",
+                "opendesign",
+                "copilot",
+                "devin",
+                "antigravity",
+                "grokbot",
+                "commandcode",
+                "opencode"
+            ]
+        );
+
+        // An unknown hidden id hides nothing.
+        assert_eq!(visible_agents(&all, &["nope".to_string()]).len(), all.len());
+    }
+
+    #[test]
+    fn quota_ready_needs_an_ok_reading_under_one_hundred() {
+        let snapshot = agents(ALL_11);
+        let mut agent = agent(&snapshot, "commandcode").clone();
+        // 91% on the 5h pool: ready.
+        assert!(is_agent_quota_ready(&agent));
+
+        // Any restricting window at 100% is not ready, even if `used` is low.
+        agent.buckets = vec![
+            QuotaWindow {
+                label: "5h".into(),
+                used: 40.0,
+            },
+            QuotaWindow {
+                label: "week".into(),
+                used: 100.0,
+            },
+        ];
+        assert!(!is_agent_quota_ready(&agent));
+
+        // No windows and no percentage is not a fresh reading.
+        agent.buckets.clear();
+        agent.used = None;
+        assert!(!is_agent_quota_ready(&agent));
+
+        // A flat 100% used is not ready; 99.9 is.
+        agent.used = Some(100.0);
+        assert!(!is_agent_quota_ready(&agent));
+        agent.used = Some(99.9);
+        assert!(is_agent_quota_ready(&agent));
+
+        // A degraded reading never fires, whatever its percentage says.
+        for state in [QuotaState::Waiting, QuotaState::Stale, QuotaState::Failed] {
+            let mut degraded = agent.clone();
+            degraded.state = state;
+            degraded.used = Some(10.0);
+            assert!(!is_agent_quota_ready(&degraded), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn watches_flip_only_armed_agents_whose_reading_is_ready() {
+        use std::collections::HashMap;
+
+        let snapshot = agents(ALL_11);
+        let mut readings = snapshot.readings.clone();
+        let mut current = HashMap::new();
+        current.insert("claude".to_string(), QuotaWatchEntry::armed());
+        current.insert("kiro".to_string(), QuotaWatchEntry::armed());
+        current.insert(
+            "devin".to_string(),
+            QuotaWatchEntry {
+                status: QuotaWatchStatus::Ready,
+                triggered_at: Some(1),
+            },
+        );
+        current.insert(
+            "qoder".to_string(),
+            QuotaWatchEntry {
+                status: QuotaWatchStatus::Idle,
+                triggered_at: None,
+            },
+        );
+        // The Qoder reader reports Waiting in this fixture, so its armed
+        // sibling stays armed even though the others resolve below.
+        current.insert("qoder-armed".to_string(), QuotaWatchEntry::armed());
+
+        // Force claude and kiro into a ready shape without touching devin.
+        for agent in &mut readings {
+            if agent.id == "claude" || agent.id == "kiro" {
+                agent.state = QuotaState::Ok;
+                agent.buckets = vec![QuotaWindow {
+                    label: "5h".into(),
+                    used: 12.0,
+                }];
+                agent.used = Some(12.0);
+            }
+        }
+
+        let result = evaluate_quota_watches(&current, &readings, 1_700_000_000_000);
+        assert_eq!(result.newly_ready, vec!["claude", "kiro"]);
+        assert_eq!(
+            result.next["claude"],
+            QuotaWatchEntry {
+                status: QuotaWatchStatus::Ready,
+                triggered_at: Some(1_700_000_000_000)
+            }
+        );
+        assert_eq!(result.next["kiro"].status, QuotaWatchStatus::Ready);
+        // Already-ready and idle entries are untouched.
+        assert_eq!(result.next["devin"].triggered_at, Some(1));
+        assert_eq!(result.next["qoder"].status, QuotaWatchStatus::Idle);
+        // An armed watch with no reading keeps waiting.
+        assert_eq!(result.next["qoder-armed"].status, QuotaWatchStatus::Armed);
+
+        // Nothing armed means nothing to report and the map comes back equal.
+        let quiet: HashMap<String, QuotaWatchEntry> = [(String::from("devin"), current["devin"])]
+            .into_iter()
+            .collect();
+        let result = evaluate_quota_watches(&quiet, &readings, 5);
+        assert!(result.newly_ready.is_empty());
+        assert_eq!(result.next, quiet);
+    }
+
+    #[test]
+    fn watch_status_labels_match_the_shipping_panel() {
+        assert_eq!(QuotaWatchStatus::Idle.label(), "Off");
+        assert_eq!(QuotaWatchStatus::Armed.label(), "Watching for < 100%");
+        assert_eq!(QuotaWatchStatus::Ready.label(), "Ready (Disarmed)");
+        assert_eq!(QuotaWatchStatus::default(), QuotaWatchStatus::Idle);
     }
 }

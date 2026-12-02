@@ -361,7 +361,7 @@ mod tests {
         );
 
         // Shape 1 proof: no child daemon exists, because no spawn path exists.
-        let children = crate::platform::sysinfo::child_process_names();
+        let children = crate::platform::procinfo::child_process_names();
         assert!(
             !children
                 .iter()

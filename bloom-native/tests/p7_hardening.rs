@@ -1,5 +1,5 @@
-//! P7 hardening: pixel diff, soak evidence parsing, the DPI × mode matrix, and
-//! the capture fallback.
+//! P7 hardening: pixel diff, soak evidence parsing, the taskbar slot matrix,
+//! and the capture fallback.
 //!
 //! Every helper here is a small, dependency-free stand-in for the checks the
 //! verification scripts run, so a regression fails `cargo test` before a desk
@@ -7,16 +7,14 @@
 //! truncated run must be rejected, never averaged into a pass.
 
 use std::cell::Cell;
-use std::path::Path;
 
-use bloom_native::model::host::{
-    resolve_host_anchor, BarEdge, BarSlot, HostAnchorInput, HostSurface,
+use bloom_native::model::geometry::{HitMap, Rect, MAX_HOVER_SEAM_PX};
+use bloom_native::model::taskbar::{
+    clamp_to_box, fit_taskbar_stack, popup_side, strip_layout, taskbar_idle_hidden, Alignment,
+    Interaction, Orientation, PopupSide, StackStage, TaskbarBox, TaskbarEdge, TASKBAR_ROW_HEIGHT,
 };
-use bloom_native::model::layout::{ContentExtent, LayoutInput, NotchLayout, Point, Rect};
-use bloom_native::model::notch::NotchMode;
 use bloom_native::platform::shot::{is_all_black_bgra, select_capture_frame};
-use bloom_native::ui::notch::rounding::TopRoundingPlan;
-use image::RgbaImage;
+use bloom_native::ui::taskbar::painted_regions;
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -41,7 +39,7 @@ impl DirtyRect {
 /// Groups every changed pixel into 4-connected components and returns the exact
 /// bounding rectangle of each one. Two disjoint edits therefore produce two
 /// rectangles, and identical images produce none.
-fn dirty_rects(a: &RgbaImage, b: &RgbaImage) -> Vec<DirtyRect> {
+fn dirty_rects(a: &image::RgbaImage, b: &image::RgbaImage) -> Vec<DirtyRect> {
     assert_eq!(
         a.dimensions(),
         b.dimensions(),
@@ -103,23 +101,30 @@ fn dirty_rects(a: &RgbaImage, b: &RgbaImage) -> Vec<DirtyRect> {
     rects
 }
 
-/// The committed P6 pill capture is the P7 baseline: real pixels, real edges.
-fn baseline_pill() -> RgbaImage {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../docs/verification/bloom-native/p6/pill-100.png");
-    let image = image::open(&path)
-        .unwrap_or_else(|err| panic!("baseline {} must load: {err}", path.display()));
-    image.to_rgba8()
+/// A deterministic pill-shaped source image: the same code path the real
+/// capture takes, without depending on a committed PNG.
+fn synthetic_pill(width: u32, height: u32) -> image::RgbaImage {
+    let mut image = image::RgbaImage::from_pixel(width, height, image::Rgba([250, 248, 245, 255]));
+    for y in 0..height {
+        for x in 0..width {
+            let dx = x as f32 - width as f32 * 0.5;
+            let dy = y as f32 - height as f32 * 0.5;
+            if (dx * dx + dy * dy).sqrt() > height as f32 * 0.45 {
+                image.put_pixel(x, y, image::Rgba([28, 25, 23, 255]));
+            }
+        }
+    }
+    image
 }
 
 #[test]
 fn pixel_diff_reports_every_changed_rect() {
-    let baseline = baseline_pill();
+    let baseline = synthetic_pill(240, 48);
     assert!(dirty_rects(&baseline, &baseline).is_empty());
 
     let mut edited = baseline.clone();
     let first = DirtyRect::new(20, 10, 30, 12);
-    let second = DirtyRect::new(200, 30, 40, 20);
+    let second = DirtyRect::new(150, 20, 40, 20);
     for (rect, colour) in [(&first, [255, 0, 0, 255]), (&second, [0, 255, 0, 255])] {
         for y in rect.y..rect.y + rect.h {
             for x in rect.x..rect.x + rect.w {
@@ -402,195 +407,209 @@ fn soak_parser_rejects_missing_samples() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. DPI × mode matrix
+// 3. Taskbar slot matrix
 // ---------------------------------------------------------------------------
 
 const SCALES: [(f32, &str); 4] = [(1.0, "100%"), (1.25, "125%"), (1.5, "150%"), (2.0, "200%")];
-const MODES: [(NotchMode, &str); 3] = [
-    (NotchMode::Fixed, "fixed"),
-    (NotchMode::Smart, "smart"),
-    (NotchMode::Peek, "peek"),
-];
-const HOSTS: [HostSurface; 3] = [
-    HostSurface::MyFinder,
-    HostSurface::Taskbar,
-    HostSurface::Standalone,
+const EDGES: [(TaskbarEdge, &str); 4] = [
+    (TaskbarEdge::Bottom, "bottom"),
+    (TaskbarEdge::Top, "top"),
+    (TaskbarEdge::Left, "left"),
+    (TaskbarEdge::Right, "right"),
 ];
 
-/// A matrix is the run set, not the results: exactly four scales times three
-/// modes, every pair present exactly once.
-fn validate_matrix(cells: &[(f32, NotchMode)]) -> Result<(), String> {
-    if cells.len() != SCALES.len() * MODES.len() {
-        return Err(format!(
-            "matrix has {} cells; {} are required",
-            cells.len(),
-            SCALES.len() * MODES.len()
-        ));
+fn bar_thickness(scale: f32) -> i32 {
+    (48.0 * scale).round() as i32
+}
+
+fn slot_for(edge: TaskbarEdge, scale: f32, monitor: TaskbarBox) -> TaskbarBox {
+    let thickness = bar_thickness(scale);
+    match edge {
+        TaskbarEdge::Bottom => TaskbarBox::new(
+            monitor.x + monitor.w / 4,
+            monitor.y + monitor.h - thickness,
+            monitor.w / 2,
+            thickness,
+        ),
+        TaskbarEdge::Top => TaskbarBox::new(
+            monitor.x + monitor.w / 4,
+            monitor.y,
+            monitor.w / 2,
+            thickness,
+        ),
+        TaskbarEdge::Left => TaskbarBox::new(
+            monitor.x,
+            monitor.y + monitor.h / 4,
+            thickness,
+            monitor.h / 2,
+        ),
+        TaskbarEdge::Right => TaskbarBox::new(
+            monitor.x + monitor.w - thickness,
+            monitor.y + monitor.h / 4,
+            thickness,
+            monitor.h / 2,
+        ),
     }
-    for (scale, label) in SCALES {
-        for (mode, mode_label) in MODES {
-            let hits = cells
-                .iter()
-                .filter(|(cell_scale, cell_mode)| {
-                    (*cell_scale - scale).abs() < 1e-6 && *cell_mode == mode
-                })
-                .count();
-            if hits != 1 {
-                return Err(format!(
-                    "matrix must cover {mode_label} at {label} exactly once, found {hits}"
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn assert_inside(inner: Rect, outer: Rect, label: &str) {
-    let eps = 0.01;
-    assert!(
-        inner.x >= outer.x - eps
-            && inner.y >= outer.y - eps
-            && inner.right() <= outer.right() + eps
-            && inner.bottom() <= outer.bottom() + eps,
-        "{label}: {inner:?} escapes {outer:?}"
-    );
-}
-
-fn work_area(scale: f32) -> Rect {
-    // The same 1920x1040 logical work area at every scale (1080 tall desktop
-    // minus a 40 px taskbar), expressed in physical pixels.
-    Rect::new(0.0, 0.0, 1920.0 * scale, 1040.0 * scale)
-}
-
-fn slots(work: Rect, scale: f32) -> (BarSlot, BarSlot) {
-    let myfinder = BarSlot::new(
-        BarEdge::Top,
-        work.x + work.w * 0.1,
-        work.right() - work.w * 0.1,
-        30.0 * scale,
-    );
-    let taskbar = BarSlot::new(
-        BarEdge::Bottom,
-        work.x + work.w * 0.1,
-        work.right() - work.w * 0.1,
-        48.0 * scale,
-    );
-    (myfinder, taskbar)
 }
 
 #[test]
-fn matrix_covers_four_scales_and_three_modes() {
-    let cells: Vec<(f32, NotchMode)> = SCALES
-        .iter()
-        .flat_map(|(scale, _)| MODES.iter().map(move |(mode, _)| (*scale, *mode)))
-        .collect();
-    validate_matrix(&cells).expect("the required matrix is complete");
+fn the_strip_matrix_covers_four_scales_and_four_edges() {
+    assert_eq!(SCALES.len() * EDGES.len(), 16);
 
-    let three_scales: Vec<(f32, NotchMode)> = SCALES[..3]
-        .iter()
-        .flat_map(|(scale, _)| MODES.iter().map(move |(mode, _)| (*scale, *mode)))
-        .collect();
-    assert!(
-        validate_matrix(&three_scales).is_err(),
-        "3 DPIs must be rejected"
-    );
-
-    let two_modes: Vec<(f32, NotchMode)> = SCALES
-        .iter()
-        .flat_map(|(scale, _)| MODES[..2].iter().map(move |(mode, _)| (*scale, *mode)))
-        .collect();
-    assert!(
-        validate_matrix(&two_modes).is_err(),
-        "2 modes must be rejected"
-    );
-
-    let content = ContentExtent { w: 340.0, h: 40.0 };
     for (scale, scale_label) in SCALES {
-        for (mode, mode_label) in MODES {
-            let work = work_area(scale);
-            let (myfinder, taskbar) = slots(work, scale);
-            let label = format!("{mode_label}@{scale_label}");
+        for (edge, edge_label) in EDGES {
+            let monitor = TaskbarBox::new(0, 0, (1920.0 * scale) as i32, (1080.0 * scale) as i32);
+            let slot = slot_for(edge, scale, monitor);
+            let laid = strip_layout(
+                edge,
+                slot,
+                (slot.w as f32, slot.h as f32),
+                Alignment::Center,
+            );
 
-            for host in HOSTS {
-                let layout = NotchLayout::solve(LayoutInput {
-                    work_area: work,
-                    mode,
-                    content,
-                    scale,
-                    host,
-                });
-                assert_inside(layout.frame, work, &format!("{label} frame {host:?}"));
-                assert_inside(layout.pill, layout.frame, &format!("{label} pill {host:?}"));
-                assert!(
-                    layout.pill.w > 0.0 && layout.pill.h > 0.0,
-                    "{label} {host:?}: empty pill"
-                );
+            // The pill never leaves its slot, on any edge or scale.
+            assert!(
+                laid.anchor.x >= slot.x && laid.anchor.y >= slot.y,
+                "{edge_label}@{scale_label}"
+            );
+            assert!(
+                laid.anchor.right() <= slot.right() && laid.anchor.bottom() <= slot.bottom(),
+                "{edge_label}@{scale_label}"
+            );
+            assert!(laid.anchor.w > 0 && laid.anchor.h > 0, "{edge_label}");
 
-                // Hit map equals the painted pill within one pixel.
-                let painted = layout.hit.painted();
-                assert!(!painted.is_empty(), "{label} {host:?}: no painted rect");
-                let min_x = painted.iter().map(|rect| rect.x).fold(f32::MAX, f32::min);
-                let min_y = painted.iter().map(|rect| rect.y).fold(f32::MAX, f32::min);
-                let max_x = painted.iter().map(Rect::right).fold(f32::MIN, f32::max);
-                let max_y = painted.iter().map(Rect::bottom).fold(f32::MIN, f32::max);
-                for (actual, expected, axis) in [
-                    (min_x, layout.pill.x, "left"),
-                    (min_y, layout.pill.y, "top"),
-                    (max_x, layout.pill.right(), "right"),
-                    (max_y, layout.pill.bottom(), "bottom"),
-                ] {
-                    assert!(
-                        (actual - expected).abs() <= 1.0,
-                        "{label} {host:?}: hit map {axis} {actual} vs pill {expected}"
-                    );
+            // Horizontal bars lay the pill along x and open away vertically.
+            match edge {
+                TaskbarEdge::Bottom | TaskbarEdge::Top => {
+                    assert_eq!(laid.orientation, Orientation::Horizontal);
+                    assert!(matches!(laid.popup, PopupSide::Up | PopupSide::Down));
                 }
-
-                // Inside the pill paints; one pixel outside does not.
-                let mid_y = layout.pill.y + layout.pill.h * 0.5;
-                let mid_x = layout.pill.x + layout.pill.w * 0.5;
-                assert!(
-                    layout.hit.paints(Point::new(mid_x, mid_y)),
-                    "{label} {host:?}"
-                );
-                assert!(
-                    !layout.hit.paints(Point::new(layout.pill.x - 1.0, mid_y)),
-                    "{label} {host:?}: geometry claims a pixel left of the pill"
-                );
-                assert!(
-                    !layout
-                        .hit
-                        .paints(Point::new(layout.pill.right() + 1.0, mid_y)),
-                    "{label} {host:?}: geometry claims a pixel right of the pill"
-                );
-
-                let anchor = resolve_host_anchor(HostAnchorInput {
-                    myfinder: Some(myfinder),
-                    taskbar: Some(taskbar),
-                    ..HostAnchorInput::new(work, scale, 340.0, 40.0)
-                });
-                assert_eq!(anchor.surface, HostSurface::MyFinder, "{label}");
-                assert_inside(anchor.frame, work, &format!("{label} anchor"));
-
-                let standalone =
-                    resolve_host_anchor(HostAnchorInput::new(work, scale, 340.0, 40.0));
-                assert_eq!(standalone.surface, HostSurface::Standalone, "{label}");
-                assert_inside(standalone.frame, work, &format!("{label} standalone"));
+                TaskbarEdge::Left | TaskbarEdge::Right => {
+                    assert_eq!(laid.orientation, Orientation::Vertical);
+                    assert!(matches!(laid.popup, PopupSide::Left | PopupSide::Right));
+                }
             }
+            assert_eq!(laid.popup, popup_side(edge));
 
-            // Top-only rounding in every cell; bottoms never round.
-            let radii = TopRoundingPlan::solve(mode, scale, true);
-            assert!(radii.top_left > 0.0, "{label}: top-left must round");
-            assert!(radii.top_right > 0.0, "{label}: top-right must round");
-            assert_eq!(
-                radii.bottom_left, 0.0,
-                "{label}: bottom-left must stay square"
+            // Content much wider than the slot clamps instead of overflowing.
+            let huge = strip_layout(
+                edge,
+                slot,
+                (slot.w as f32 * 4.0, slot.h as f32 * 4.0),
+                Alignment::Center,
             );
-            assert_eq!(
-                radii.bottom_right, 0.0,
-                "{label}: bottom-right must stay square"
-            );
+            assert!(huge.anchor.w <= slot.w && huge.anchor.h <= slot.h);
+
+            // A stacked side bar fits whole rows at this thickness.
+            if !edge.is_horizontal() {
+                let fit = fit_taskbar_stack(11, slot.h as f32);
+                assert!(
+                    matches!(
+                        fit.stage,
+                        StackStage::Rows | StackStage::Count | StackStage::Dot
+                    ),
+                    "{edge_label}@{scale_label}: {fit:?}"
+                );
+                assert!(fit.shown + fit.hidden == 11);
+            }
         }
     }
+}
+
+#[test]
+fn the_pill_region_is_inside_its_slot_and_opens_a_card_toward_the_desktop() {
+    use bloom_native::model::quota::QuotaAgent;
+    use bloom_native::ui::taskbar::PillState;
+
+    let monitor = TaskbarBox::new(0, 0, 1920, 1080);
+    let slot = TaskbarBox::new(480, 1032, 960, 48);
+    let state = PillState {
+        agents: vec![QuotaAgent::waiting("claude")],
+        host: bloom_native::model::taskbar::TaskbarHostSnapshot {
+            edge: TaskbarEdge::Bottom,
+            bar_rect: TaskbarBox::new(0, 1032, 1920, 48),
+            slot: Some(slot),
+            scale: 1.0,
+            ..Default::default()
+        },
+        ..PillState::default()
+    };
+
+    let regions = painted_regions(&state, 1.0);
+    assert_eq!(regions.len(), 1, "a closed popover paints one capsule");
+    let pill = regions[0];
+    assert!(pill.y >= slot.y as f32 && pill.bottom() <= slot.bottom() as f32);
+    assert!(pill.x >= slot.x as f32 && pill.right() <= slot.right() as f32);
+
+    let mut open = state.clone();
+    open.expanded = true;
+    let regions = painted_regions(&open, 1.0);
+    assert_eq!(regions.len(), 2, "an open popover adds its card");
+    let card = regions[1];
+    assert!(
+        card.bottom() <= slot.y as f32,
+        "a bottom bar's card opens upward, clear of the bar"
+    );
+    assert!(card.y >= 0.0 && card.right() <= monitor.right() as f32);
+
+    // A hidden pill paints nothing at all, so the whole window is click-through.
+    let mut hidden = state.clone();
+    hidden.host.fullscreen = true;
+    assert!(painted_regions(&hidden, 1.0).is_empty());
+
+    // The published hit map agrees with the painted regions.
+    let hit = HitMap::new(regions.clone(), MAX_HOVER_SEAM_PX);
+    assert!(hit.paints(bloom_native::model::geometry::Point::new(
+        pill.x + 1.0,
+        pill.y + 1.0
+    )));
+    // A point clear of the card, which is centred over the pill and overlaps
+    // the pill's own left flank on a wide slot.
+    assert!(!hit.paints(bloom_native::model::geometry::Point::new(
+        card.x - 40.0,
+        card.y - 40.0
+    )));
+    let _ = Rect::new(0.0, 0.0, 1.0, 1.0);
+}
+
+#[test]
+fn a_hover_seam_cannot_swallow_the_taskbar() {
+    // The seam is a hover allowance only; a click outside the painted capsule
+    // must reach whatever the window region excluded.
+    let painted = Rect::new(700.0, 1036.0, 240.0, 40.0);
+    let hit = HitMap::new(vec![painted], MAX_HOVER_SEAM_PX);
+    assert!(hit.owns_hover(bloom_native::model::geometry::Point::new(
+        700.0,
+        1036.0 - 20.0
+    )));
+    assert!(!hit.paints(bloom_native::model::geometry::Point::new(
+        700.0,
+        1036.0 - 20.0
+    )));
+}
+
+#[test]
+fn a_pinned_pill_survives_fullscreen_and_auto_hide() {
+    assert!(taskbar_idle_hidden(true, true, Interaction::None, false));
+    assert!(!taskbar_idle_hidden(true, true, Interaction::None, true));
+    assert!(!taskbar_idle_hidden(true, true, Interaction::Active, false));
+}
+
+#[test]
+fn a_slot_outside_the_monitor_keeps_only_its_visible_part() {
+    let monitor = TaskbarBox::new(0, 0, 1920, 1080);
+    let clamped = clamp_to_box(TaskbarBox::new(1900, 1032, 48, 60), monitor)
+        .expect("a partly visible slot survives");
+    assert_eq!(clamped, TaskbarBox::new(1900, 1032, 20, 48));
+    assert_eq!(
+        clamp_to_box(TaskbarBox::new(2000, 0, 50, 50), monitor),
+        None
+    );
+
+    // A slot too short for even one row plus its counter shows a dot.
+    let fit = fit_taskbar_stack(3, TASKBAR_ROW_HEIGHT / 2.0);
+    assert_eq!(fit.stage, StackStage::Dot);
+    assert_eq!(fit.hidden, 3);
 }
 
 // ---------------------------------------------------------------------------

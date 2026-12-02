@@ -2,11 +2,12 @@
 //!
 //! `%APPDATA%\com.sehaz.bloom\settings.json` is a flat object of `bloom-`
 //! prefixed keys. Nearly every value is a string (`"true"`, `"0.80"`), which is
-//! how the 3.11 frontend mirrors them into `localStorage`; newer and external
-//! writers may also store raw JSON bools and numbers. This module parses both
-//! forms, writes back the 3.11 string form, and keeps every key it does not
-//! know — dock keys, weather cache, extension state — verbatim in [`Settings::extras`],
-//! because a partial save must never delete another surface's setting.
+//! how the shipping frontend mirrors them into `localStorage`; newer and
+//! external writers may also store raw JSON bools and numbers. This module
+//! parses both forms, writes back the string form, and keeps every key it does
+//! not know — dock keys, weather cache, extension state — verbatim in
+//! [`Settings::extras`], because a partial save must never delete another
+//! surface's setting.
 //!
 //! Pure model layer: no I/O, no threads, no Win32.
 
@@ -15,59 +16,21 @@ use std::fmt;
 
 use serde_json::{json, Map, Value};
 
-use super::notch::NotchMode;
+use super::quota::parse_hidden_agents;
 
-/// The 41 active, non-dock keys documented in `bloom/SETTINGS.md`.
-pub const KNOWN_KEYS: [&str; 41] = [
-    // Notch
-    "bloom-notch-mode",
-    "bloom-notch-edge-delay",
+/// The keys this build reads and writes. Everything else is preserved in
+/// [`Settings::extras`], including every setting the old notch shell owned:
+/// moving it there keeps the value on disk instead of deleting it.
+pub const KNOWN_KEYS: [&str; 11] = [
+    "bloom-quota-hidden-agents",
     "bloom-quota-compact",
-    // Modules
-    "bloom-music-mode-enabled",
-    "bloom-music-compact-notch",
-    "bloom-notch-remember-panel",
-    "bloom-notch-default-panel",
-    "bloom-notch-last-panel",
-    "bloom-notch-click-to-open",
-    // Shelf
-    "bloom-shelf-persist",
-    // Notch Additions
+    "bloom-quota-pinned",
     "bloom-quota-watch-enabled",
-    "bloom-shelf-batch-enabled",
-    "bloom-presentation-enabled",
-    "bloom-wda-capture-exclusion",
-    "bloom-camera-enabled",
-    "bloom-prompter-enabled",
-    // Music Appearance
-    "bloom-media-layout",
-    "bloom-media-ambience-enabled",
-    "bloom-media-compact-glow-enabled",
-    "bloom-media-visualizer-enabled",
-    "bloom-media-album-art-enabled",
-    "bloom-media-lyrics-online-enabled",
-    // Overlays
-    "bloom-volume-overlay-enabled",
-    "bloom-volume-edge-enabled",
-    "bloom-brightness-overlay-enabled",
-    "bloom-brightness-edge-enabled",
-    // Appearance
-    "bloom-theme-mode",
-    "bloom-theme-color",
     "bloom-theme-opacity",
-    "bloom-theme-saturation",
-    "bloom-theme-brightness",
-    "bloom-corners-enabled",
-    // Status Widgets
-    "bloom-status-widgets",
-    // System
-    "bloom-scale",
-    "bloom-low-battery-threshold",
     "bloom-auto-update",
     "bloom-show-update-indicator",
     "bloom-announcement-dismissed",
     "bloom-time-format-24h",
-    // Internal
     "bloom-first-run",
     "bloom-app-version",
 ];
@@ -75,81 +38,6 @@ pub const KNOWN_KEYS: [&str; 41] = [
 /// True for the keys this model owns. Everything else belongs to `extras`.
 pub fn is_known_key(key: &str) -> bool {
     KNOWN_KEYS.contains(&key)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PanelKind {
-    Timer,
-    Quotas,
-}
-
-impl PanelKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PanelKind::Timer => "timer",
-            PanelKind::Quotas => "quotas",
-        }
-    }
-
-    pub fn parse(text: &str) -> Option<Self> {
-        match text.trim() {
-            "timer" => Some(PanelKind::Timer),
-            "quotas" => Some(PanelKind::Quotas),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MediaLayout {
-    Classic,
-    Compact,
-}
-
-impl MediaLayout {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            MediaLayout::Classic => "classic",
-            MediaLayout::Compact => "compact",
-        }
-    }
-
-    pub fn parse(text: &str) -> Option<Self> {
-        match text.trim() {
-            "classic" => Some(MediaLayout::Classic),
-            "compact" => Some(MediaLayout::Compact),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ThemeMode {
-    Dark,
-    Light,
-    Custom,
-    Adaptive,
-}
-
-impl ThemeMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ThemeMode::Dark => "dark",
-            ThemeMode::Light => "light",
-            ThemeMode::Custom => "custom",
-            ThemeMode::Adaptive => "adaptive",
-        }
-    }
-
-    pub fn parse(text: &str) -> Option<Self> {
-        match text.trim() {
-            "dark" => Some(ThemeMode::Dark),
-            "light" => Some(ThemeMode::Light),
-            "custom" => Some(ThemeMode::Custom),
-            "adaptive" => Some(ThemeMode::Adaptive),
-            _ => None,
-        }
-    }
 }
 
 /// A settings file that could not be read as a JSON object. The caller must
@@ -174,55 +62,22 @@ impl fmt::Display for SettingsParseError {
 
 impl std::error::Error for SettingsParseError {}
 
-/// All 41 known keys, typed. Booleans and numbers are held as their natural
-/// Rust types and serialized back to the strings 3.11 expects.
+/// Every key this build owns, typed. Booleans and numbers are held as their
+/// natural Rust types and serialized back to the strings the frontend expects.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
-    // Notch
-    pub notch_mode: NotchMode,
-    pub notch_edge_delay: u32,
+    /// `bloom-quota-hidden-agents`. Stored as hidden ids, so a new agent still
+    /// appears for existing users.
+    pub quota_hidden_agents: Vec<String>,
+    /// `bloom-quota-compact`: the strip shows rings only, without the label.
     pub quota_compact: bool,
-    // Modules
-    pub music_mode_enabled: bool,
-    pub music_compact_notch: bool,
-    pub notch_remember_panel: bool,
-    pub notch_default_panel: PanelKind,
-    pub notch_last_panel: Option<PanelKind>,
-    /// Legacy alias, read only when `bloom-notch-remember-panel` is absent.
-    pub notch_click_to_open: bool,
-    // Shelf
-    pub shelf_persist: bool,
-    // Notch Additions
+    /// `bloom-quota-pinned`: the popover stays open until it is dismissed.
+    pub quota_pinned: bool,
+    /// `bloom-quota-watch-enabled`: the Quota-Ready Watch UI is offered.
     pub quota_watch_enabled: bool,
-    pub shelf_batch_enabled: bool,
-    pub presentation_enabled: bool,
-    pub wda_capture_exclusion: bool,
-    pub camera_enabled: bool,
-    pub prompter_enabled: bool,
-    // Music Appearance
-    pub media_layout: MediaLayout,
-    pub media_ambience_enabled: bool,
-    pub media_compact_glow_enabled: bool,
-    pub media_visualizer_enabled: bool,
-    pub media_album_art_enabled: bool,
-    pub media_lyrics_online_enabled: bool,
-    // Overlays
-    pub volume_overlay_enabled: bool,
-    pub volume_edge_enabled: bool,
-    pub brightness_overlay_enabled: bool,
-    pub brightness_edge_enabled: bool,
-    // Appearance
-    pub theme_mode: ThemeMode,
-    pub theme_color: String,
-    pub theme_opacity: f64,
-    pub theme_saturation: f64,
-    pub theme_brightness: f64,
-    pub corners_enabled: bool,
-    // Status Widgets
-    pub status_widgets: Value,
-    // System
-    pub scale: f64,
-    pub low_battery_threshold: u32,
+    /// `bloom-theme-opacity`: the popover surface's alpha, 0.1..=1.0.
+    pub theme_opacity: f32,
+    // System, kept because the tray, About tab, and update dot read them.
     pub auto_update: bool,
     pub show_update_indicator: bool,
     pub announcement_dismissed: String,
@@ -237,49 +92,12 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            notch_mode: NotchMode::Fixed,
-            notch_edge_delay: 200,
+            quota_hidden_agents: Vec::new(),
             quota_compact: false,
-
-            music_mode_enabled: true,
-            music_compact_notch: true,
-            notch_remember_panel: true,
-            notch_default_panel: PanelKind::Timer,
-            notch_last_panel: None,
-            notch_click_to_open: true,
-
-            shelf_persist: false,
-
+            quota_pinned: false,
             quota_watch_enabled: false,
-            shelf_batch_enabled: false,
-            presentation_enabled: false,
-            wda_capture_exclusion: false,
-            camera_enabled: false,
-            prompter_enabled: false,
+            theme_opacity: 0.96,
 
-            media_layout: MediaLayout::Classic,
-            media_ambience_enabled: true,
-            media_compact_glow_enabled: true,
-            media_visualizer_enabled: true,
-            media_album_art_enabled: true,
-            media_lyrics_online_enabled: false,
-
-            volume_overlay_enabled: true,
-            volume_edge_enabled: true,
-            brightness_overlay_enabled: true,
-            brightness_edge_enabled: true,
-
-            theme_mode: ThemeMode::Dark,
-            theme_color: "#007aff".to_string(),
-            theme_opacity: 0.80,
-            theme_saturation: 0.50,
-            theme_brightness: 0.15,
-            corners_enabled: false,
-
-            status_widgets: default_status_widgets(),
-
-            scale: 1.0,
-            low_battery_threshold: 20,
             auto_update: false,
             show_update_indicator: true,
             announcement_dismissed: String::new(),
@@ -321,16 +139,6 @@ impl Settings {
                 .to_string()
         };
 
-        // Legacy aliases: the old key only fills in when the new key is absent.
-        let click_to_open = flag("bloom-notch-click-to-open", true);
-        let remember_panel = get("bloom-notch-remember-panel")
-            .and_then(as_bool)
-            .unwrap_or(click_to_open);
-        let visualizer = get("bloom-media-visualizer-enabled")
-            .and_then(as_bool)
-            .or_else(|| get("bloom-visualizer-enabled").and_then(as_bool))
-            .unwrap_or(true);
-
         let extras = object
             .iter()
             .filter(|(key, _)| !is_known_key(key))
@@ -338,60 +146,12 @@ impl Settings {
             .collect();
 
         Settings {
-            notch_mode: parse_notch_mode(get("bloom-notch-mode")),
-            notch_edge_delay: clamp_u32(get("bloom-notch-edge-delay"), 0, 2000, 200),
+            quota_hidden_agents: parse_hidden_agents(get("bloom-quota-hidden-agents")),
             quota_compact: flag("bloom-quota-compact", false),
-
-            music_mode_enabled: flag("bloom-music-mode-enabled", true),
-            music_compact_notch: flag("bloom-music-compact-notch", true),
-            notch_remember_panel: remember_panel,
-            notch_default_panel: get("bloom-notch-default-panel")
-                .and_then(Value::as_str)
-                .and_then(PanelKind::parse)
-                .unwrap_or(PanelKind::Timer),
-            notch_last_panel: get("bloom-notch-last-panel")
-                .and_then(Value::as_str)
-                .and_then(PanelKind::parse),
-            notch_click_to_open: click_to_open,
-
-            shelf_persist: flag("bloom-shelf-persist", false),
-
+            quota_pinned: flag("bloom-quota-pinned", false),
             quota_watch_enabled: flag("bloom-quota-watch-enabled", false),
-            shelf_batch_enabled: flag("bloom-shelf-batch-enabled", false),
-            presentation_enabled: flag("bloom-presentation-enabled", false),
-            wda_capture_exclusion: flag("bloom-wda-capture-exclusion", false),
-            camera_enabled: flag("bloom-camera-enabled", false),
-            prompter_enabled: flag("bloom-prompter-enabled", false),
+            theme_opacity: clamp_f32(get("bloom-theme-opacity"), 0.1, 1.0, 0.96),
 
-            media_layout: get("bloom-media-layout")
-                .and_then(Value::as_str)
-                .and_then(MediaLayout::parse)
-                .unwrap_or(MediaLayout::Classic),
-            media_ambience_enabled: flag("bloom-media-ambience-enabled", true),
-            media_compact_glow_enabled: flag("bloom-media-compact-glow-enabled", true),
-            media_visualizer_enabled: visualizer,
-            media_album_art_enabled: flag("bloom-media-album-art-enabled", true),
-            media_lyrics_online_enabled: flag("bloom-media-lyrics-online-enabled", false),
-
-            volume_overlay_enabled: flag("bloom-volume-overlay-enabled", true),
-            volume_edge_enabled: flag("bloom-volume-edge-enabled", true),
-            brightness_overlay_enabled: flag("bloom-brightness-overlay-enabled", true),
-            brightness_edge_enabled: flag("bloom-brightness-edge-enabled", true),
-
-            theme_mode: get("bloom-theme-mode")
-                .and_then(Value::as_str)
-                .and_then(ThemeMode::parse)
-                .unwrap_or(ThemeMode::Dark),
-            theme_color: text("bloom-theme-color", "#007aff"),
-            theme_opacity: clamp_f64(get("bloom-theme-opacity"), 0.1, 1.0, 0.80),
-            theme_saturation: clamp_f64(get("bloom-theme-saturation"), 0.0, 1.0, 0.50),
-            theme_brightness: clamp_f64(get("bloom-theme-brightness"), 0.0, 1.0, 0.15),
-            corners_enabled: flag("bloom-corners-enabled", false),
-
-            status_widgets: parse_status_widgets(get("bloom-status-widgets")),
-
-            scale: clamp_f64(get("bloom-scale"), 0.8, 1.3, 1.0),
-            low_battery_threshold: clamp_u32(get("bloom-low-battery-threshold"), 5, 50, 20),
             auto_update: flag("bloom-auto-update", false),
             show_update_indicator: flag("bloom-show-update-indicator", true),
             announcement_dismissed: text("bloom-announcement-dismissed", ""),
@@ -404,60 +164,17 @@ impl Settings {
         }
     }
 
-    /// Every known key in 3.11 string form, plus `extras` verbatim.
+    /// Every known key in the frontend's string form, plus `extras` verbatim.
     pub fn to_json_value(&self) -> Value {
-        let status_widgets = Value::String(self.status_widgets.to_string());
         let value = json!({
-            "bloom-notch-mode": notch_mode_str(self.notch_mode),
-            "bloom-notch-edge-delay": self.notch_edge_delay.to_string(),
+            // The shipping app keeps this list as a JSON string inside the
+            // JSON value, so the same write shape stays readable there.
+            "bloom-quota-hidden-agents": hidden_agents_json(&self.quota_hidden_agents),
             "bloom-quota-compact": bool_str(self.quota_compact),
-
-            "bloom-music-mode-enabled": bool_str(self.music_mode_enabled),
-            "bloom-music-compact-notch": bool_str(self.music_compact_notch),
-            "bloom-notch-remember-panel": bool_str(self.notch_remember_panel),
-            "bloom-notch-default-panel": self.notch_default_panel.as_str(),
-            // 3.11 reads every known key as a string, and the 41-key write
-            // invariant keeps the key present. An unset panel is `""`, which
-            // `PanelKind::parse` reads back as `None`; a JSON `null` would make
-            // the 3.11 reader and the key-count check disagree.
-            "bloom-notch-last-panel": self
-                .notch_last_panel
-                .map(PanelKind::as_str)
-                .unwrap_or(""),
-            "bloom-notch-click-to-open": bool_str(self.notch_click_to_open),
-
-            "bloom-shelf-persist": bool_str(self.shelf_persist),
-
+            "bloom-quota-pinned": bool_str(self.quota_pinned),
             "bloom-quota-watch-enabled": bool_str(self.quota_watch_enabled),
-            "bloom-shelf-batch-enabled": bool_str(self.shelf_batch_enabled),
-            "bloom-presentation-enabled": bool_str(self.presentation_enabled),
-            "bloom-wda-capture-exclusion": bool_str(self.wda_capture_exclusion),
-            "bloom-camera-enabled": bool_str(self.camera_enabled),
-            "bloom-prompter-enabled": bool_str(self.prompter_enabled),
-
-            "bloom-media-layout": self.media_layout.as_str(),
-            "bloom-media-ambience-enabled": bool_str(self.media_ambience_enabled),
-            "bloom-media-compact-glow-enabled": bool_str(self.media_compact_glow_enabled),
-            "bloom-media-visualizer-enabled": bool_str(self.media_visualizer_enabled),
-            "bloom-media-album-art-enabled": bool_str(self.media_album_art_enabled),
-            "bloom-media-lyrics-online-enabled": bool_str(self.media_lyrics_online_enabled),
-
-            "bloom-volume-overlay-enabled": bool_str(self.volume_overlay_enabled),
-            "bloom-volume-edge-enabled": bool_str(self.volume_edge_enabled),
-            "bloom-brightness-overlay-enabled": bool_str(self.brightness_overlay_enabled),
-            "bloom-brightness-edge-enabled": bool_str(self.brightness_edge_enabled),
-
-            "bloom-theme-mode": self.theme_mode.as_str(),
-            "bloom-theme-color": self.theme_color,
             "bloom-theme-opacity": float_str(self.theme_opacity),
-            "bloom-theme-saturation": float_str(self.theme_saturation),
-            "bloom-theme-brightness": float_str(self.theme_brightness),
-            "bloom-corners-enabled": bool_str(self.corners_enabled),
 
-            "bloom-status-widgets": status_widgets,
-
-            "bloom-scale": float_str(self.scale),
-            "bloom-low-battery-threshold": self.low_battery_threshold.to_string(),
             "bloom-auto-update": bool_str(self.auto_update),
             "bloom-show-update-indicator": bool_str(self.show_update_indicator),
             "bloom-announcement-dismissed": self.announcement_dismissed,
@@ -489,21 +206,27 @@ impl Settings {
             .map(|key| (*key, object.get(*key).cloned().unwrap_or(Value::Null)))
             .collect()
     }
-}
 
-fn default_status_widgets() -> Value {
-    json!({ "left": ["cpu"], "right": ["net"] })
-}
-
-fn parse_status_widgets(value: Option<&Value>) -> Value {
-    match value {
-        // 3.11 stores the widget layout as a JSON string inside the string.
-        Some(Value::String(text)) => {
-            serde_json::from_str(text).unwrap_or_else(|_| default_status_widgets())
-        }
-        Some(value @ Value::Object(_)) | Some(value @ Value::Array(_)) => value.clone(),
-        _ => default_status_widgets(),
+    /// `bloom-quota-hidden-agents` as the display filter the pill applies.
+    pub fn hidden_agents(&self) -> Vec<String> {
+        self.quota_hidden_agents.clone()
     }
+
+    /// Replaces the hidden set, keeping the first occurrence of each id.
+    pub fn set_hidden_agents(&mut self, ids: Vec<String>) {
+        let mut unique: Vec<String> = Vec::new();
+        for id in ids {
+            if !id.is_empty() && !unique.contains(&id) {
+                unique.push(id);
+            }
+        }
+        self.quota_hidden_agents = unique;
+    }
+}
+
+/// The JSON-encoded list the frontend wrote into the string-valued key.
+fn hidden_agents_json(ids: &[String]) -> String {
+    serde_json::to_string(ids).unwrap_or_else(|_| "[]".to_string())
 }
 
 fn as_bool(value: &Value) -> Option<bool> {
@@ -526,36 +249,10 @@ fn as_f64(value: &Value) -> Option<f64> {
     }
 }
 
-fn clamp_f64(value: Option<&Value>, low: f64, high: f64, default: f64) -> f64 {
+fn clamp_f32(value: Option<&Value>, low: f32, high: f32, default: f32) -> f32 {
     match value.and_then(as_f64) {
-        Some(number) if number.is_finite() => number.clamp(low, high),
+        Some(number) if number.is_finite() => (number as f32).clamp(low, high),
         _ => default,
-    }
-}
-
-fn clamp_u32(value: Option<&Value>, low: u32, high: u32, default: u32) -> u32 {
-    match value.and_then(as_f64) {
-        Some(number) if number.is_finite() => {
-            (number.round() as i64).clamp(low as i64, high as i64) as u32
-        }
-        _ => default,
-    }
-}
-
-fn parse_notch_mode(value: Option<&Value>) -> NotchMode {
-    match value.and_then(Value::as_str).map(str::trim) {
-        Some("smart") | Some("auto-hide") => NotchMode::Smart,
-        Some("peek") => NotchMode::Peek,
-        Some("fixed") => NotchMode::Fixed,
-        _ => NotchMode::Fixed,
-    }
-}
-
-fn notch_mode_str(mode: NotchMode) -> &'static str {
-    match mode {
-        NotchMode::Fixed => "fixed",
-        NotchMode::Smart => "smart",
-        NotchMode::Peek => "peek",
     }
 }
 
@@ -567,8 +264,9 @@ fn bool_str(value: bool) -> &'static str {
     }
 }
 
-/// `1.0` stays `"1.0"` so 3.11's numeric readers keep a decimal point.
-fn float_str(value: f64) -> String {
+/// `1.0` stays `"1.0"` so the frontend's numeric readers keep a decimal point.
+fn float_str(value: f32) -> String {
+    let value = f64::from(value);
     if value.fract() == 0.0 {
         format!("{value:.1}")
     } else {
@@ -582,13 +280,13 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn settings_41_known_keys_have_defaults() {
-        assert_eq!(KNOWN_KEYS.len(), 41);
+    fn settings_known_keys_have_defaults() {
+        assert_eq!(KNOWN_KEYS.len(), 11);
         let unique: BTreeSet<&str> = KNOWN_KEYS.iter().copied().collect();
-        assert_eq!(unique.len(), 41, "known keys must be unique");
+        assert_eq!(unique.len(), 11, "known keys must be unique");
 
         let defaults = Settings::default_map();
-        assert_eq!(defaults.len(), 41);
+        assert_eq!(defaults.len(), 11);
         for key in KNOWN_KEYS {
             assert!(defaults.contains_key(key), "no default for {key}");
         }
@@ -604,53 +302,65 @@ mod tests {
         assert_eq!(parsed.to_json_value(), Settings::default().to_json_value());
         assert_eq!(
             parsed.to_json_value().as_object().map(Map::len),
-            Some(41),
-            "a default settings write carries all 41 known keys"
+            Some(11),
+            "a default settings write carries all known keys"
         );
     }
 
     #[test]
-    fn notch_last_panel_serializes_without_null() {
-        let value = Settings::default().to_json_value();
-        let last = value
-            .get("bloom-notch-last-panel")
-            .expect("the known key stays present in a write");
-        assert!(!last.is_null(), "an unset panel must not serialize as null");
-        assert_eq!(last, &json!(""));
-
-        // Every spelling the fixture files use reads back as `None`.
-        for raw in [
-            r#"{"bloom-notch-last-panel":null}"#,
-            r#"{"bloom-notch-last-panel":""}"#,
-            "{}",
-        ] {
-            let parsed = Settings::from_json_str(raw).expect("last panel parses");
-            assert_eq!(parsed.notch_last_panel, None, "{raw}");
-            assert_eq!(
-                parsed.to_json_value()["bloom-notch-last-panel"],
-                json!(""),
-                "{raw}"
-            );
-        }
-
-        // A real panel still round-trips as its 3.11 string.
-        let quotas = Settings::from_json_str(r#"{"bloom-notch-last-panel":"quotas"}"#)
-            .expect("set panel parses");
-        assert_eq!(quotas.notch_last_panel, Some(PanelKind::Quotas));
+    fn settings_reads_the_live_hidden_agents_string() {
+        // The exact shape the shipping app leaves on disk: a JSON array,
+        // encoded as the string value of a JSON key.
+        let live = r#"{
+            "bloom-quota-hidden-agents": "[\"kiro\",\"copilot\",\"devin\",\"commandcode\",\"qoder\"]",
+            "bloom-quota-compact": "true",
+            "bloom-quota-pinned": "false",
+            "bloom-quota-watch-enabled": "true",
+            "bloom-theme-opacity": "0.75",
+            "bloom-notch-mode": "smart"
+        }"#;
+        let settings = Settings::from_json_str(live).expect("live settings parse");
         assert_eq!(
-            quotas.to_json_value()["bloom-notch-last-panel"],
-            json!("quotas")
+            settings.quota_hidden_agents,
+            vec!["kiro", "copilot", "devin", "commandcode", "qoder"]
         );
+        assert!(settings.quota_compact);
+        assert!(!settings.quota_pinned);
+        assert!(settings.quota_watch_enabled);
+        assert!((settings.theme_opacity - 0.75).abs() < f32::EPSILON);
+        // A key this build no longer owns stays on disk untouched.
+        assert_eq!(settings.extras["bloom-notch-mode"], json!("smart"));
+
+        // And the write keeps the string form the frontend reads.
+        let written = settings.to_json_value();
+        assert_eq!(
+            written["bloom-quota-hidden-agents"],
+            json!("[\"kiro\",\"copilot\",\"devin\",\"commandcode\",\"qoder\"]")
+        );
+        assert_eq!(written["bloom-quota-compact"], json!("true"));
+        assert_eq!(written["bloom-theme-opacity"], json!("0.75"));
+        assert_eq!(written["bloom-notch-mode"], json!("smart"));
+    }
+
+    #[test]
+    fn settings_accepts_an_hidden_agents_array_too() {
+        let raw = r#"{"bloom-quota-hidden-agents":["kiro","qoder"]}"#;
+        let settings = Settings::from_json_str(raw).expect("array form parses");
+        assert_eq!(settings.quota_hidden_agents, vec!["kiro", "qoder"]);
+        // A write normalises back to the string form, so a round trip lands on
+        // one shape regardless of which form the file arrived in.
+        let reparsed = Settings::from_json_str(&settings.to_json_value().to_string())
+            .expect("normalised form parses");
+        assert_eq!(reparsed.quota_hidden_agents, settings.quota_hidden_agents);
     }
 
     #[test]
     fn settings_accepts_string_and_json_values() {
-        let raw =
-            r#"{"bloom-quota-compact":true,"bloom-music-mode-enabled":"false","bloom-scale":1.25}"#;
+        let raw = r#"{"bloom-quota-compact":true,"bloom-quota-watch-enabled":"false","bloom-theme-opacity":0.9}"#;
         let settings = Settings::from_json_str(raw).expect("mixed forms parse");
         assert!(settings.quota_compact);
-        assert!(!settings.music_mode_enabled);
-        assert!((settings.scale - 1.25).abs() < f64::EPSILON);
+        assert!(!settings.quota_watch_enabled);
+        assert!((settings.theme_opacity - 0.9).abs() < 1e-6);
         assert_eq!(
             settings.to_json_value()["bloom-quota-compact"],
             json!("true")
@@ -659,72 +369,39 @@ mod tests {
 
     #[test]
     fn settings_clamps_numeric_ranges() {
-        let raw = json!({
-            "bloom-notch-edge-delay": "9999",
-            "bloom-theme-opacity": "1.4",
-            "bloom-theme-saturation": "-1",
-            "bloom-theme-brightness": "0.4",
-            "bloom-scale": "0.1",
-            "bloom-low-battery-threshold": "99",
-        })
-        .to_string();
+        let raw = json!({ "bloom-theme-opacity": "1.4" }).to_string();
         let settings = Settings::from_json_str(&raw).expect("clamps parse");
-        assert_eq!(settings.notch_edge_delay, 2000);
-        assert_eq!(settings.theme_opacity, 1.0);
-        assert_eq!(settings.theme_saturation, 0.0);
-        assert_eq!(settings.theme_brightness, 0.4);
-        assert_eq!(settings.scale, 0.8);
-        assert_eq!(settings.low_battery_threshold, 50);
+        assert!((settings.theme_opacity - 1.0).abs() < f32::EPSILON);
 
-        let raw = json!({
-            "bloom-notch-edge-delay": "not a number",
-            "bloom-theme-opacity": 0.05,
-        })
-        .to_string();
+        let raw = json!({ "bloom-theme-opacity": 0.05 }).to_string();
         let settings = Settings::from_json_str(&raw).expect("bad values fall back");
-        assert_eq!(settings.notch_edge_delay, 200);
-        assert_eq!(settings.theme_opacity, 0.1);
+        assert!((settings.theme_opacity - 0.1).abs() < f32::EPSILON);
+
+        let raw = json!({ "bloom-theme-opacity": "not a number" }).to_string();
+        let settings = Settings::from_json_str(&raw).expect("non-numbers fall back");
+        assert!((settings.theme_opacity - 0.96).abs() < f32::EPSILON);
     }
 
     #[test]
-    fn settings_reads_legacy_aliases() {
-        // Legacy visualizer alias fills in only when the new key is absent.
-        let legacy = Settings::from_json_str(r#"{"bloom-visualizer-enabled":"false"}"#)
-            .expect("legacy visualizer");
-        assert!(!legacy.media_visualizer_enabled);
-        assert_eq!(legacy.extras["bloom-visualizer-enabled"], json!("false"));
-
-        let both = Settings::from_json_str(
-            r#"{"bloom-visualizer-enabled":"false","bloom-media-visualizer-enabled":"true"}"#,
-        )
-        .expect("both visualizer keys");
-        assert!(both.media_visualizer_enabled);
-
-        // click-to-open is a fallback for remember-panel.
-        let legacy = Settings::from_json_str(r#"{"bloom-notch-click-to-open":"false"}"#)
-            .expect("legacy panel");
-        assert!(!legacy.notch_remember_panel);
-        assert!(!legacy.notch_click_to_open);
-
-        let both = Settings::from_json_str(
-            r#"{"bloom-notch-click-to-open":"false","bloom-notch-remember-panel":"true"}"#,
-        )
-        .expect("both panel keys");
-        assert!(both.notch_remember_panel);
-        assert!(!both.notch_click_to_open);
-
-        // auto-hide was renamed to smart.
-        let mode = Settings::from_json_str(r#"{"bloom-notch-mode":"auto-hide"}"#).expect("alias");
-        assert_eq!(mode.notch_mode, NotchMode::Smart);
+    fn settings_hidden_set_dedupes_and_drops_empty_ids() {
+        let mut settings = Settings::default();
+        settings.set_hidden_agents(vec![
+            "kiro".into(),
+            String::new(),
+            "kiro".into(),
+            "qoder".into(),
+        ]);
+        assert_eq!(settings.quota_hidden_agents, vec!["kiro", "qoder"]);
+        assert_eq!(settings.hidden_agents(), vec!["kiro", "qoder"]);
     }
 
     #[test]
     fn settings_strips_bom_and_rejects_corrupt_json() {
-        let with_bom = "\u{feff}{\"bloom-shelf-persist\":\"true\"}";
+        let with_bom = "\u{feff}{\"bloom-quota-compact\":\"true\"}";
         assert!(
             Settings::from_json_str(with_bom)
                 .expect("bom")
-                .shelf_persist
+                .quota_compact
         );
 
         assert_eq!(Settings::from_json_str(""), Err(SettingsParseError::Empty));
@@ -737,20 +414,36 @@ mod tests {
             Err(SettingsParseError::NotAnObject)
         );
         assert!(matches!(
-            Settings::from_json_str(r#"{"bloom-notch-mode": "fixed", "bloom-scale":"#),
+            Settings::from_json_str(r#"{"bloom-quota-compact": "true", "bloom-theme-opacity":"#),
             Err(SettingsParseError::Json(_))
         ));
     }
 
     #[test]
-    fn settings_default_status_widgets_round_trip_as_string() {
-        let settings = Settings::default();
-        let value = settings.to_json_value();
+    fn settings_preserves_every_unknown_key_verbatim() {
+        let raw = r#"{
+            "bloom-shelf-ocr-enabled": "true",
+            "bloom-weather-cached-temp": 27,
+            "bloom-extension-config": {"enabled": true, "slots": [1, 2]},
+            "bloom-quota-compact": "true"
+        }"#;
+        let settings = Settings::from_json_str(raw).expect("extras parse");
         assert_eq!(
-            value["bloom-status-widgets"],
-            json!("{\"left\":[\"cpu\"],\"right\":[\"net\"]}")
+            settings.extras["bloom-weather-cached-temp"],
+            json!(27),
+            "a numeric unknown key must not become a string"
         );
-        let parsed = Settings::from_json_str(&value.to_string()).expect("widgets parse");
-        assert_eq!(parsed.status_widgets, settings.status_widgets);
+        assert_eq!(
+            settings.extras["bloom-extension-config"],
+            json!({"enabled": true, "slots": [1, 2]})
+        );
+
+        let written = settings.to_json_value();
+        assert_eq!(written["bloom-shelf-ocr-enabled"], json!("true"));
+        assert_eq!(written["bloom-weather-cached-temp"], json!(27));
+        assert_eq!(
+            written["bloom-extension-config"],
+            json!({"enabled": true, "slots": [1, 2]})
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! General: clock format, update dot, low-battery alert, and app actions.
+//! General: clock format, the update dot, and app actions.
 
 use crate::model::settings::Settings;
 
@@ -11,7 +11,7 @@ pub fn groups(settings: &Settings) -> Vec<Group> {
             rows: vec![
                 row(
                     "24-Hour Time",
-                    "Use a 24-hour clock in the notch",
+                    "Use a 24-hour clock in the popover",
                     Control::Toggle {
                         key: "bloom-time-format-24h",
                         value: settings.time_format_24h,
@@ -26,15 +26,11 @@ pub fn groups(settings: &Settings) -> Vec<Group> {
                     },
                 ),
                 row(
-                    "Low Battery Alert",
-                    format!("Trigger at {}%", settings.low_battery_threshold),
-                    Control::Stepper {
-                        key: "bloom-low-battery-threshold",
-                        value: f64::from(settings.low_battery_threshold),
-                        step: 5.0,
-                        min: 5.0,
-                        max: 50.0,
-                        decimals: 0,
+                    "Automatic Updates",
+                    "Check for a new build without asking first",
+                    Control::Toggle {
+                        key: "bloom-auto-update",
+                        value: settings.auto_update,
                     },
                 ),
             ],
@@ -58,8 +54,8 @@ fn actions() -> Vec<Row> {
             action.label(),
             match action {
                 TabAction::ResetDefaults => "Restore every setting, then restart Bloom",
-                TabAction::Restart => "Reinitialize the notch, hooks, and helpers",
-                _ => "Exit Bloom and restore the taskbar",
+                TabAction::Restart => "Reinitialize the pill, hooks, and quota poller",
+                _ => "Exit Bloom",
             },
             Control::Action { action },
         )

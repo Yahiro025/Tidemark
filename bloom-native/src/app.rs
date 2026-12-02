@@ -3,61 +3,43 @@
 //! This is the only place that constructs windows and entities. Views receive
 //! snapshots; services and platform are reached through their typed entry
 //! points, never from `ui/`.
+//!
+//! The pill is one monitor-sized, always-transparent popup window. The taskbar
+//! observer names the free slot, the pill paints inside it, and a published
+//! window region keeps every transparent pixel click-through to the desktop
+//! and to the taskbar itself.
 
-use std::cell::{Cell, RefCell};
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use gpui::{
-    point, px, size, App, AppContext, Bounds, Entity, Pixels, SharedString, TitlebarOptions,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowId, WindowKind, WindowOptions,
-};
-use smallvec::SmallVec;
+use gpui::{App, AppContext, Bounds, Entity, WindowHandle, WindowId};
 
-use crate::model::host::HostSurface;
-use crate::model::layout::{HitMap, NotchLayout, Rect, MAX_HOVER_SEAM_PX};
-use crate::model::notch::{ContentExtent, NotchMode};
-use crate::model::quota::{QuotaInstant, QuotaPanelState, QuotaSnapshot};
-use crate::model::settings::{PanelKind, Settings};
-use crate::notify::NotifyBus;
+use crate::model::geometry::{HitMap, MAX_HOVER_SEAM_PX};
+use crate::model::quota::{QuotaInstant, QuotaSnapshot};
+use crate::model::settings::Settings;
+use crate::model::taskbar::Interaction;
 use crate::platform::accessibility::{SettingsA11yHost, SettingsA11ySnapshot};
-use crate::platform::audio::{self, LoopbackCapture};
-use crate::platform::hud_trigger::{self, HudTrigger};
-use crate::platform::ole::{self, OleDropEvent, OlePayload};
 use crate::platform::settings_file::{self, SettingsWatcher};
 use crate::platform::single_instance;
-use crate::platform::window::{self, AdoptOptions, AdoptedWindow, ZOrderStack};
-use crate::platform::{brightness, clock, hooks, power, shot, smtc, sysinfo, tray};
+use crate::platform::taskbar::TaskbarWatcher;
+use crate::platform::window::{self, AdoptOptions, AdoptedWindow};
+use crate::platform::{clock, hooks, shot, tray};
 use crate::services::quota::{self, QuotaWorker};
-use crate::ui::hud::{
-    arm_hud_paint, take_hud_paint_ms, HudAction, HudKind, HudLifecycle, HudView, HudZOrderDecision,
-};
-use crate::ui::notch::panels::music::MusicPanelSnapshot;
-use crate::ui::notch::panels::pet::{PetDockSnapshot, PetSlotState};
-use crate::ui::notch::panels::quotas::QuotasPanel;
-use crate::ui::notch::panels::status::StatusSnapshot;
-use crate::ui::notch::strip::{MaterialPreview, NotchPanelTab, EXPANDED_H, EXPANDED_W};
-use crate::ui::notch::NotchStrip;
 use crate::ui::settings::tabs::SettingsTab;
 use crate::ui::settings::window::{
     arm_first_paint, arm_tab_paint, take_first_paint_ms, take_tab_paint_ms,
-    window_options as settings_window_options, SettingsWindow, SettingsWindowCallbacks,
-    SettingsWindowHooks,
+    window_options as settings_window_options, SettingsWindow, SettingsWindowHooks,
+};
+use crate::ui::taskbar::{
+    painted_regions, window_options as pill_window_options, PillHooks, PillState, TaskbarPill,
 };
 use crate::ui::text_field::TextField;
 
 static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SHOT_FAILED: AtomicBool = AtomicBool::new(false);
-/// The notch mode every re-anchor reads. One value per process, set at startup
-/// and again whenever Settings applies a change.
-static NOTCH_MODE: AtomicU8 = AtomicU8::new(0);
-/// Live `bloom-corners-enabled` and `bloom-scale`, read by every re-anchor so
-/// the window region matches the pill's top-only rounding.
-static NOTCH_CORNERS: AtomicBool = AtomicBool::new(false);
-static NOTCH_SCALE: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(1.0f32.to_bits());
 /// Window id of the open Settings window, so a second request focuses the
 /// existing one instead of stacking another.
 static SETTINGS_WINDOW: Mutex<Option<u64>> = Mutex::new(None);
@@ -72,78 +54,84 @@ static SETTINGS_ACTIVE_TAB: Mutex<&'static str> = Mutex::new("General");
 /// values the process booted with.
 type SharedSettings = Arc<Mutex<Settings>>;
 
-/// Set by `--shot-all`: the fullscreen suppression probe is skipped so a
-/// capture run does not depend on the operator's foreground app being windowed.
-/// The HUD itself still refuses to appear over fullscreen in a normal run.
-static CAPTURE_MODE: AtomicBool = AtomicBool::new(false);
-/// The drawer is open. Read on every action-loop iteration to decide whether a
-/// one-second panel tick has to exist at all: collapsed means no timer.
-static PANEL_EXPANDED: AtomicBool = AtomicBool::new(false);
-/// The active drawer tab, as [`tab_code`]. Same clock as `PANEL_EXPANDED`.
-static PANEL_TAB: AtomicIsize = AtomicIsize::new(0);
+/// The popover is open. Read by the action loop to decide whether a
+/// one-second clock tick has to exist at all: a closed popover means no timer.
+static POPOVER_OPEN: AtomicBool = AtomicBool::new(false);
+static QUOTA_CLOSE_REQUEST: AtomicBool = AtomicBool::new(false);
+static QUOTA_SETTINGS_REQUEST: AtomicBool = AtomicBool::new(false);
 
-/// The mounted strip. Set once, so the drag, drop, settings, and HUD handlers
-/// never have to carry an `Entity` through a closure.
-static STRIP: OnceLock<Entity<NotchStrip>> = OnceLock::new();
-/// The notch window. A drawer expand needs `Window::resize`, which only the
-/// window handle can do, and the expand callback runs inside the strip's own
-/// update — so the resize is deferred to the action loop.
-static NOTCH_WINDOW: OnceLock<WindowHandle<NotchStrip>> = OnceLock::new();
-/// Set by the expand hook, cleared by the action loop once it has resized.
-static PENDING_RESIZE: AtomicBool = AtomicBool::new(false);
+/// The mounted pill. Set once, so the settings and quota handlers never have to
+/// carry an `Entity` through a closure.
+static PILL: OnceLock<Entity<TaskbarPill>> = OnceLock::new();
 /// The live settings every window and every hook reads.
 static SHARED_SETTINGS: OnceLock<SharedSettings> = OnceLock::new();
-/// The poller's command pipe, so a tab switch can ask for one fresh agent
-/// without borrowing the whole runtime.
+/// The poller's command pipe, so a manual refresh needs no runtime borrow.
 static QUOTA_COMMANDS: OnceLock<flume::Sender<quota::QuotaCommand>> = OnceLock::new();
 
 thread_local! {
     /// AccessKit adapter for the Settings HWND. It is not `Send`, so it lives
     /// on the thread that owns the window instead of a `static Mutex`.
-    static SETTINGS_A11Y: RefCell<Option<SettingsA11yHost>> = const { RefCell::new(None) };
-    static HUD_RUNTIME: RefCell<HudRuntime> = RefCell::new(HudRuntime::default());
+    static SETTINGS_A11Y: std::cell::RefCell<Option<SettingsA11yHost>> =
+        const { std::cell::RefCell::new(None) };
     /// Everything that must outlive `run`. `run` returns as soon as the windows
     /// are wired, so a local owner would be dropped there and take the poller,
-    /// the watcher, the drop target, and the hook with it.
-    static RUNTIME: RefCell<Option<Runtime>> = const { RefCell::new(None) };
-    /// The notch HWND. HWND is not `Send`, so it cannot live in a `OnceLock`.
-    static NOTCH_HANDLE: Cell<Option<window::NotchHandle>> = const { Cell::new(None) };
-    /// The WASAPI loopback capture, alive only while the Music tab is open.
-    static PANEL_AUDIO: RefCell<Option<LoopbackCapture>> = const { RefCell::new(None) };
-    /// Shelf item id -> dropped path, so drag-out can hand Explorer a file.
-    static SHELF_PATHS: RefCell<Vec<(u64, String)>> = const { RefCell::new(Vec::new()) };
+    /// the watchers, and the hook with it.
+    static RUNTIME: std::cell::RefCell<Option<Runtime>> = const { std::cell::RefCell::new(None) };
+    /// The pill HWND. HWND is not `Send`, so it cannot live in a `OnceLock`.
+    static PILL_HANDLE: std::cell::Cell<Option<window::PillHandle>> =
+        const { std::cell::Cell::new(None) };
+    /// The region already published to Win32, so a repaint that changes nothing
+    /// visible costs zero `SetWindowRgn` and zero acrylic calls. `None` means
+    /// "unknown, publish whatever the next frame asks for" - set after a move
+    /// or a DPI change, where the same logical rects are a different window
+    /// coordinate frame.
+    static LAST_PUBLISHED_REGION: std::cell::RefCell<Option<PublishedRegion>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-#[derive(Default)]
-struct HudRuntime {
-    lifecycle: HudLifecycle,
-    handle: Option<WindowHandle<HudView>>,
+/// The exact surface last handed to `SetWindowRgn` and the acrylic backdrop.
+/// Rect comparisons happen on quantized integers, so float noise from a scale
+/// multiplication cannot churn Win32 calls on every frame.
+#[derive(Clone, Debug, PartialEq)]
+struct PublishedRegion {
+    /// `(x, y, w, h)` per painted rect, in physical screen pixels.
+    rects: Vec<(i32, i32, i32, i32)>,
+    expanded: bool,
+    /// DPI scale quantized to a thousandth.
+    scale_milli: i32,
+}
+
+impl PublishedRegion {
+    fn of(regions: &[crate::model::geometry::Rect], expanded: bool, scale: f32) -> Self {
+        Self {
+            rects: regions
+                .iter()
+                .map(|rect| {
+                    (
+                        rect.x.round() as i32,
+                        rect.y.round() as i32,
+                        rect.w.round() as i32,
+                        rect.h.round() as i32,
+                    )
+                })
+                .collect(),
+            expanded,
+            scale_milli: (scale * 1_000.0).round() as i32,
+        }
+    }
 }
 
 /// Long-lived services. Dropping this is the whole shutdown: the quota poller
-/// and its watchers stop, the watcher thread is joined, the drop target is
-/// revoked, and the keyboard hook is removed.
+/// stops, the watcher thread is joined, and the taskbar observer stops.
 struct Runtime {
-    /// The notch's entity and z-order handles. Held, not read: dropping them
-    /// while the process runs would leave the strip's owner unrooted.
-    _bloom: Option<Bloom>,
+    /// The pill's entity. Held, not read: dropping it while the process runs
+    /// would leave the strip's owner unrooted.
+    _pill: Entity<TaskbarPill>,
     quota: Option<QuotaWorker>,
     quota_events: Option<flume::Receiver<QuotaSnapshot>>,
     settings_watch: Option<SettingsWatcher>,
     settings_events: flume::Receiver<Settings>,
-    ole_events: Option<flume::Receiver<OleDropEvent>>,
-    hud_events: Option<flume::Receiver<HudTrigger>>,
-    hud_hook: Option<hud_trigger::HudTriggerGuard>,
-    audio_frames: Option<flume::Receiver<SmallVec<[f32; 64]>>>,
-    /// Previous CPU and network counters, so a rate needs two samples.
-    cpu: Option<sysinfo::CpuTimes>,
-    net: Option<sysinfo::NetCounters>,
-    /// Last spectrum handed to the Music panel.
-    bars: SmallVec<[f32; 64]>,
-    /// The last media session read and when it was read, so the Music tab
-    /// polls the system at most once a second.
-    track: Option<smtc::NowPlaying>,
-    media_poll_ms: u64,
+    taskbar_watch: Option<TaskbarWatcher>,
 }
 
 /// True when the tray asked for a restart. `main` re-execs after the loop exits.
@@ -163,20 +151,19 @@ pub struct RunOptions {
     pub settings_path: Option<PathBuf>,
     pub open_settings: bool,
     pub shot_settings: Option<PathBuf>,
-    pub material_shots: Option<PathBuf>,
     pub bench_settings: bool,
-    /// P6: pill, HUD, Settings, and Quotas captures in one run.
+    /// Pill, popover, and Settings captures in one run.
     pub shot_all: Option<PathBuf>,
-    /// P6: ten HUD open → first paint → destroy cycles.
-    pub bench_hud: bool,
-    /// P6: ten Settings tab-switch paints.
+    /// Ten Settings tab-switch paints.
     pub bench_tabs: bool,
-    /// P6: deterministic quota snapshot for captures and the data-complete mark.
+    /// Deterministic quota snapshot for captures and the data-complete mark.
     pub quota_fixture: Option<PathBuf>,
-    /// P7.5: never start live quota polling, independent of the fixture.
+    /// Never start live quota polling, independent of the fixture.
     pub no_quota_helper: bool,
-    /// P7.5: wait for the first real poller snapshot and print it.
+    /// Wait for the first real poller snapshot and print it.
     pub bench_live_quota: bool,
+    /// Print the observed taskbar edge, bar rect and free slot, then exit.
+    pub bench_taskbar: bool,
 }
 
 /// Work that has to happen before GPUI exists.
@@ -215,17 +202,98 @@ pub fn boot(options: &RunOptions) -> Boot {
 
 /// The last-good snapshot beside the settings file. Keeping it next to
 /// `--settings-path` is what stops a capture run from writing into the
-/// operator's live `%APPDATA%\agent-quota`.
+/// operator's live `%APPDATA%\com.sehaz.bloom`.
 fn quota_cache_path(settings_path: Option<&Path>) -> PathBuf {
     match settings_path.and_then(|path| path.parent()) {
         Some(dir) => dir.join("quota-snapshot.json"),
         None => std::env::var_os("APPDATA")
             .map(|appdata| {
                 PathBuf::from(appdata)
-                    .join("agent-quota")
+                    .join("com.sehaz.bloom")
                     .join("quota-snapshot.json")
             })
             .unwrap_or_else(|| std::env::temp_dir().join("bloom-quota-snapshot.json")),
+    }
+}
+
+/// Wall clock in milliseconds, the unit every tween is timed in.
+pub fn unix_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// The view's typed callbacks. `ui/` may not reach services, the settings file,
+/// or `platform/`, so every action a control performs is installed here.
+fn pill_hooks(path: Option<PathBuf>, shared: SharedSettings) -> PillHooks {
+    let pin_path = path.clone();
+    let pin_shared = shared.clone();
+    let settings_path = path;
+    let settings_shared = shared;
+
+    PillHooks {
+        on_refresh: Some(std::rc::Rc::new(
+            move |_window: &mut gpui::Window, _cx: &mut App| {
+                refresh_quota(None);
+            },
+        )),
+        on_toggle_pin: Some(std::rc::Rc::new(move |pinned, _window, _cx| {
+            persist_flag(&pin_shared, &pin_path, |settings| {
+                settings.quota_pinned = pinned;
+            });
+        })),
+        on_open_settings: Some(std::rc::Rc::new(move |_window, cx: &mut App| {
+            let Some(pill) = PILL.get().cloned() else {
+                return;
+            };
+            let Some(hwnd) = PILL_HANDLE.with(|cell| cell.get()) else {
+                return;
+            };
+            let target = PillTarget { hwnd, pill };
+            if let Err(err) =
+                open_settings(cx, target, settings_shared.clone(), settings_path.clone())
+            {
+                eprintln!("Open Settings failed: {err}");
+            }
+        })),
+        on_changed: Some(std::rc::Rc::new(|| {
+            crate::platform::wake::wake();
+        })),
+        // The frame that solved the layout publishes it. Runs on the UI thread
+        // inside `render`, so the window region can never be a frame behind the
+        // paint, and the dedup keeps an animating pill free of Win32 calls.
+        on_layout_sync: Some(std::rc::Rc::new(|state: &PillState| {
+            let Some(hwnd) = PILL_HANDLE.with(|cell| cell.get()) else {
+                return;
+            };
+            sync_region_if_changed(hwnd, state);
+        })),
+    }
+}
+
+/// Writes one flag into the shared settings and, when the run owns a file,
+/// persists it immediately so the choice survives a restart.
+fn persist_flag(shared: &SharedSettings, path: &Option<PathBuf>, edit: impl FnOnce(&mut Settings)) {
+    let saved = match shared.lock() {
+        Ok(mut settings) => {
+            edit(&mut settings);
+            settings.clone()
+        }
+        Err(_) => return,
+    };
+    if let Some(path) = path.as_deref() {
+        if let Err(err) = settings_file::save_atomic(path, &saved) {
+            eprintln!("settings save failed: {err}");
+        }
+    }
+}
+
+/// Asks the live in-process poller for a refresh. Shape 1 has no helper
+/// process left to signal, so a missing command pipe is a no-op.
+fn refresh_quota(id: Option<String>) {
+    if let Some(commands) = QUOTA_COMMANDS.get() {
+        let _ = commands.send(quota::QuotaCommand::Refresh(id));
     }
 }
 
@@ -239,42 +307,34 @@ pub fn shutdown() {
             if let Some(mut quota) = runtime.quota.take() {
                 quota.shutdown();
             }
-            // Dropping the watcher joins its thread.
+            // Dropping the watchers joins their threads.
             runtime.settings_watch.take();
-            runtime.hud_hook.take();
-            if let Some(hwnd) = NOTCH_HANDLE.with(|handle| handle.get()) {
-                ole::revoke_drop_target(hwnd);
-            }
+            runtime.taskbar_watch.take();
         }
-    });
-    PANEL_AUDIO.with(|slot| {
-        slot.borrow_mut().take();
     });
 }
 
-/// The notch window plus the strip inside it. Settings edits reach the pill
+/// The pill window plus the strip inside it. Settings edits reach the pill
 /// through this handle, so `ui/` never learns about windows.
 #[derive(Clone)]
-struct NotchTarget {
-    hwnd: window::NotchHandle,
-    strip: Entity<NotchStrip>,
+struct PillTarget {
+    hwnd: window::PillHandle,
+    pill: Entity<TaskbarPill>,
 }
 
 /// The only owner of entities. Views do not own services.
 pub struct Bloom {
-    pub strip: Entity<NotchStrip>,
-    pub layout: NotchLayout,
+    pub pill: Entity<TaskbarPill>,
     pub adopted: AdoptedWindow,
-    pub notify: NotifyBus,
-    pub z_order: ZOrderStack,
 }
 
-/// Opens the notch, adopts its HWND, and starts the tray and hook loops.
+/// Opens the pill, adopts its HWND, and starts the tray and hook loops.
 pub fn run(cx: &mut App, options: RunOptions, boot: Boot) -> anyhow::Result<()> {
     crate::mark("app_new_ms");
 
     // Key bindings are app-global and registered once, before any field exists.
     TextField::bind_keys(cx);
+    crate::ui::assets::register_inter_fonts(cx);
 
     let settings_path = options
         .settings_path
@@ -288,16 +348,9 @@ pub fn run(cx: &mut App, options: RunOptions, boot: Boot) -> anyhow::Result<()> 
         eprintln!("settings: {error}");
     }
     let settings = loaded.settings;
-    NOTCH_MODE.store(mode_code(settings.notch_mode), Ordering::SeqCst);
-    NOTCH_CORNERS.store(settings.corners_enabled, Ordering::SeqCst);
-    NOTCH_SCALE.store((settings.scale as f32).to_bits(), Ordering::SeqCst);
     let shared: SharedSettings = Arc::new(Mutex::new(settings.clone()));
     let _ = SHARED_SETTINGS.set(shared.clone());
-    let restored_tab = settings
-        .notch_last_panel
-        .and_then(panel_tab_for)
-        .unwrap_or_default();
-    PANEL_TAB.store(tab_code(restored_tab), Ordering::SeqCst);
+
     // Frame one paints the last-good snapshot; the live poller replaces it as
     // soon as its first reading settles.
     let initial_snapshot = load_snapshot_for(options.quota_fixture.as_deref(), &boot.cache);
@@ -307,109 +360,51 @@ pub fn run(cx: &mut App, options: RunOptions, boot: Boot) -> anyhow::Result<()> 
         .primary_display()
         .ok_or_else(|| anyhow::anyhow!("no primary display"))?;
     let display_bounds = display.bounds();
-    // The window is drawer-sized from the first frame. Expanding only changes
-    // the window region, so a click never resizes (and never repaints) the
-    // whole surface; the resting pill is a crop of this window's top band.
-    let window_bounds = Bounds {
-        origin: point(
-            display_bounds.origin.x + (display_bounds.size.width - px(EXPANDED_W)) / 2.0,
-            display_bounds.origin.y,
-        ),
-        size: size(px(EXPANDED_W), px(EXPANDED_H)),
-    };
 
-    // The mounted strip, not the bare one: the drawer's five panels have to
-    // exist before the first expand, because the app sizes the window from
-    // `content_extent()` on the same frame.
-    let strip = cx.new(NotchStrip::new_mounted);
-    let _ = STRIP.set(strip.clone());
-    let mode = settings.notch_mode;
-    let opacity = settings.theme_opacity as f32;
-    let corners = settings.corners_enabled;
-    let scale = settings.scale as f32;
-    strip.update(cx, move |strip, cx| {
-        strip.set_mode(mode, cx);
-        strip.set_opacity(opacity, cx);
-        strip.set_corners_enabled(corners, cx);
-        strip.set_scale(scale, cx);
-        // Restores the tab without firing the tab hook, so startup does not
-        // request a refresh for a drawer nobody opened.
-        strip.set_active_tab(restored_tab, cx);
-        match initial_snapshot.as_ref() {
-            Some(snapshot) => strip.set_quota_snapshot(snapshot.clone(), utc_offset, cx),
-            None => strip.set_quota("--", cx),
-        }
-    });
+    let mut pill_state = PillState::default();
+    if let Some(snapshot) = initial_snapshot.as_ref() {
+        pill_state.agents = snapshot.readings.clone();
+        pill_state.selected_id = snapshot.readings.first().map(|agent| agent.id.clone());
+    }
+    pill_state.hidden = settings.hidden_agents();
+    pill_state.pinned = settings.quota_pinned;
+    pill_state.watch_enabled = settings.quota_watch_enabled;
+    pill_state.utc_offset_secs = utc_offset;
+    pill_state.now = snapshot_now(&pill_state.agents);
+    pill_state.window_origin = (
+        f32::from(display_bounds.origin.x) as i32,
+        f32::from(display_bounds.origin.y) as i32,
+    );
+    pill_state.reduced_motion = window::reduced_motion();
+    pill_state.now_ms = unix_millis();
+    pill_state.host =
+        crate::platform::taskbar::latest().unwrap_or_else(crate::platform::taskbar::observe);
+    // Frame one starts settled: the first paint is a static pill, and only a
+    // later snapshot or interaction starts a tween.
+    pill_state.hover_t = crate::ui::taskbar::Tween::settled(0.0);
+    pill_state.open_t =
+        crate::ui::taskbar::Tween::settled(if pill_state.expanded { 1.0 } else { 0.0 });
+    pill_state.fill_t = crate::ui::taskbar::Tween::settled(1.0);
+
+    let hooks = pill_hooks(settings_path.clone(), shared.clone());
+    let pill = cx.new(|_cx| TaskbarPill::with_hooks(pill_state.clone(), hooks));
+    let _ = PILL.set(pill.clone());
     let handle = cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(window_bounds)),
-            titlebar: None,
-            focus: false,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        },
-        |_window, _cx| strip.clone(),
+        pill_window_options(Bounds {
+            origin: display_bounds.origin,
+            size: display_bounds.size,
+        }),
+        |_window, _cx| pill.clone(),
     )?;
     crate::mark("window_open_ms");
-    let _ = NOTCH_WINDOW.set(handle);
 
-    let adopted = handle.update(cx, |_strip, window, _cx| {
+    let adopted = handle.update(cx, |_pill, window, _cx| {
         window::adopt(window, AdoptOptions::default())
     })??;
-    let notch_hwnd = adopted.hwnd;
-
-    let layout = solve_drawer_notch(notch_hwnd, Some(physical_bounds(&window_bounds)))
-        .ok_or_else(|| anyhow::anyhow!("no work area for the notch"))?;
-    window::place(notch_hwnd, layout.frame)?;
-    window::publish_hit(notch_hit(
-        &layout,
-        settings.corners_enabled,
-        settings.scale as f32,
-    ));
-    shot::set_target(notch_hwnd);
-    NOTCH_HANDLE.with(|handle| handle.set(Some(notch_hwnd)));
-
-    // The drawer callbacks. They are installed after the HWND exists because
-    // an expand has to re-solve and re-region the very window the click landed
-    // on, without ever activating it.
-    strip.update(cx, |strip, cx| {
-        strip.set_callbacks(
-            Some(Box::new(|expanded, tab, _cx| {
-                PANEL_EXPANDED.store(expanded, Ordering::SeqCst);
-                PANEL_TAB.store(tab_code(tab), Ordering::SeqCst);
-                // Deferred: this closure runs inside the strip's update, and a
-                // `Window::resize` from there would re-enter the same entity.
-                PENDING_RESIZE.store(true, Ordering::SeqCst);
-                sync_panel_audio(expanded && tab == NotchPanelTab::Music);
-                // A drawer that just opened needs its first tick now, not on
-                // the next unrelated wake.
-                crate::platform::wake::wake();
-            })),
-            Some(Box::new(|tab, cx| {
-                PANEL_TAB.store(tab_code(tab), Ordering::SeqCst);
-                record_last_panel(tab);
-                refresh_tab(tab, cx);
-                sync_panel_audio(
-                    tab == NotchPanelTab::Music && PANEL_EXPANDED.load(Ordering::SeqCst),
-                );
-                crate::platform::wake::wake();
-            })),
-            Some(Box::new(|id, _window, _cx| start_shelf_drag_out(id))),
-            cx,
-        );
-    });
-
-    // Drop target: registered on the notch HWND and every child it has now.
-    let (drop_tx, drop_rx) = flume::unbounded();
-    let drop_installed = ole::install_drop_target(notch_hwnd, drop_tx);
-    if !drop_installed {
-        eprintln!("drop target unavailable; the shelf will not accept files");
-    }
+    let pill_hwnd = adopted.hwnd;
+    PILL_HANDLE.with(|cell| cell.set(Some(pill_hwnd)));
+    shot::set_target(pill_hwnd);
+    paint_region(pill_hwnd, &pill_state, false);
 
     let (settings_tx, settings_events) = flume::unbounded();
     let settings_watch = settings_path.as_ref().map(|path| {
@@ -423,36 +418,21 @@ pub fn run(cx: &mut App, options: RunOptions, boot: Boot) -> anyhow::Result<()> 
         )
     });
 
-    let (hud_tx, hud_events) = flume::unbounded();
-    let hud_hook = hud_trigger::install(hud_tx);
-
-    let mut z_order = ZOrderStack::new();
-    z_order.register_notch(notch_hwnd);
+    let taskbar_watch = TaskbarWatcher::start(Duration::from_millis(1_000));
 
     let bloom = Bloom {
-        strip: strip.clone(),
-        layout,
+        pill: pill.clone(),
         adopted,
-        notify: NotifyBus::new(),
-        z_order,
     };
 
     RUNTIME.with(|slot| {
         *slot.borrow_mut() = Some(Runtime {
-            _bloom: Some(bloom),
+            _pill: bloom.pill,
             quota_events: boot.quota.as_ref().map(|quota| quota.events().clone()),
             quota: boot.quota,
             settings_watch,
             settings_events,
-            ole_events: Some(drop_rx),
-            hud_events: hud_hook.as_ref().map(|_| hud_events),
-            hud_hook,
-            audio_frames: None,
-            cpu: None,
-            net: None,
-            bars: SmallVec::new(),
-            track: None,
-            media_poll_ms: 0,
+            taskbar_watch: Some(taskbar_watch),
         });
     });
 
@@ -461,13 +441,13 @@ pub fn run(cx: &mut App, options: RunOptions, boot: Boot) -> anyhow::Result<()> 
         eprintln!("tray icon unavailable: {err}");
     }
 
-    let target = NotchTarget {
-        hwnd: notch_hwnd,
-        strip,
+    let target = PillTarget {
+        hwnd: pill_hwnd,
+        pill,
     };
     spawn_action_loop(
         cx,
-        notch_hwnd,
+        pill_hwnd,
         target.clone(),
         shared.clone(),
         settings_path.clone(),
@@ -541,29 +521,6 @@ pub fn run(cx: &mut App, options: RunOptions, boot: Boot) -> anyhow::Result<()> 
         }
     }
 
-    if let Some(dir) = options.material_shots {
-        let preview = cx.new(|_cx| MaterialPreview);
-        match open_material_preview(cx, preview) {
-            Err(err) => {
-                eprintln!("--material-shots failed: {err}");
-                SHOT_FAILED.store(true, Ordering::SeqCst);
-            }
-            Ok(target) => cx
-                .spawn(async move |cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(500))
-                        .await;
-                    let path = dir.join("material-comparison.png");
-                    report_capture(
-                        "--material-shots",
-                        Some(shot::capture_target(target, &path)),
-                    );
-                    let _ = cx.update(|cx| cx.quit());
-                })
-                .detach(),
-        }
-    }
-
     if options.bench_settings {
         let shared = shared.clone();
         let target = target.clone();
@@ -573,25 +530,16 @@ pub fn run(cx: &mut App, options: RunOptions, boot: Boot) -> anyhow::Result<()> 
     }
 
     if let Some(dir) = options.shot_all {
-        CAPTURE_MODE.store(true, Ordering::SeqCst);
         let target = target.clone();
         let shared = shared.clone();
         let path = settings_path.clone();
-        let fixture_state = initial_quota_state(options.quota_fixture.as_deref(), &boot.cache);
-        cx.spawn(async move |cx| {
-            run_shot_all(cx, dir, target, notch_hwnd, shared, path, fixture_state).await
-        })
-        .detach();
-    }
-
-    if options.bench_live_quota {
-        let strip = STRIP.get().cloned();
-        cx.spawn(async move |cx| run_live_quota_probe(cx, strip).await)
+        cx.spawn(async move |cx| run_shot_all(cx, dir, target, shared, path).await)
             .detach();
     }
 
-    if options.bench_hud {
-        cx.spawn(async move |cx| run_hud_bench(cx, notch_hwnd).await)
+    if options.bench_live_quota {
+        let pill = PILL.get().cloned();
+        cx.spawn(async move |cx| run_live_quota_probe(cx, pill).await)
             .detach();
     }
 
@@ -601,6 +549,50 @@ pub fn run(cx: &mut App, options: RunOptions, boot: Boot) -> anyhow::Result<()> 
         let path = settings_path.clone();
         cx.spawn(async move |cx| run_tabs_bench(cx, target, shared, path).await)
             .detach();
+    }
+
+    if options.bench_taskbar {
+        let pill_ref = PILL.get().cloned();
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(600))
+                .await;
+            let snapshot = crate::platform::taskbar::latest()
+                .unwrap_or_else(crate::platform::taskbar::observe);
+            println!("taskbar_edge={}", snapshot.edge.as_str());
+            println!(
+                "taskbar_bar={},{},{},{}",
+                snapshot.bar_rect.x, snapshot.bar_rect.y, snapshot.bar_rect.w, snapshot.bar_rect.h
+            );
+            match snapshot.slot {
+                Some(slot) => println!("taskbar_slot={},{},{},{}", slot.x, slot.y, slot.w, slot.h),
+                None => println!("taskbar_slot=none"),
+            }
+            println!("taskbar_scale={}", snapshot.scale);
+            println!("taskbar_dark={}", snapshot.dark_taskbar);
+            println!("taskbar_auto_hide={}", snapshot.auto_hide);
+            println!("taskbar_fullscreen={}", snapshot.fullscreen);
+            let regions = cx
+                .update(|cx| {
+                    pill_ref
+                        .as_ref()
+                        .map(|pill| {
+                            let state = pill.read(cx).state().clone();
+                            crate::ui::taskbar::painted_regions(&state, snapshot.scale)
+                        })
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
+            println!("pill_regions={}", regions.len());
+            for region in regions {
+                println!(
+                    "pill_region={:.1},{:.1},{:.1},{:.1}",
+                    region.x, region.y, region.w, region.h
+                );
+            }
+            let _ = cx.update(|cx| cx.quit());
+        })
+        .detach();
     }
 
     Ok(())
@@ -634,7 +626,7 @@ fn report_capture(flag: &str, result: Option<anyhow::Result<PathBuf>>) {
 /// runs so every run measures a real first paint rather than a focus event.
 async fn run_settings_bench(
     cx: &mut gpui::AsyncApp,
-    target: NotchTarget,
+    target: PillTarget,
     shared: SharedSettings,
     path: Option<PathBuf>,
 ) {
@@ -691,38 +683,11 @@ async fn run_settings_bench(
     let _ = cx.update(|cx| cx.quit());
 }
 
-fn open_material_preview(
-    cx: &mut App,
-    preview: Entity<MaterialPreview>,
-) -> anyhow::Result<shot::Target> {
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds {
-            origin: point(px(80.0), px(80.0)),
-            size: size(px(1180.0), px(400.0)),
-        })),
-        titlebar: Some(TitlebarOptions {
-            title: Some(SharedString::from("Bloom material comparison")),
-            ..Default::default()
-        }),
-        kind: WindowKind::Normal,
-        focus: true,
-        show: true,
-        is_resizable: false,
-        ..Default::default()
-    };
-    let handle = cx.open_window(options, move |_window, _cx| preview)?;
-    handle
-        .update(cx, |_view, window, _cx| shot::Target::of(window))
-        .ok()
-        .flatten()
-        .ok_or_else(|| anyhow::anyhow!("material preview window exposed no HWND"))
-}
-
 /// Opens the single Settings window, or focuses the one already open. Only this
-/// window is focusable; the notch is never activated.
+/// window is focusable; the pill is never activated.
 fn open_settings(
     cx: &mut App,
-    target: NotchTarget,
+    target: PillTarget,
     shared: SharedSettings,
     path: Option<PathBuf>,
 ) -> anyhow::Result<()> {
@@ -747,12 +712,11 @@ fn open_settings(
     // A freshly opened window starts on General, so the tracked label must not
     // carry over from the last session.
     set_active_tab(SettingsTab::General.label());
-    let callbacks = settings_callbacks(target.clone());
     let hooks = settings_hooks(target, shared, path);
     let options = settings_window_options(cx);
     let a11y_settings = latest.clone();
     let handle = cx.open_window(options, move |_window, cx| {
-        cx.new(|cx| SettingsWindow::with_settings(latest, callbacks, hooks, cx))
+        cx.new(|cx| SettingsWindow::with_settings(latest, hooks, cx))
     })?;
 
     if let Ok(mut slot) = SETTINGS_WINDOW.lock() {
@@ -835,27 +799,11 @@ fn settings_target(cx: &mut App) -> Option<shot::Target> {
         .flatten()
 }
 
-/// Legacy form callbacks stay wired for the notch label, which is not one of
-/// the 41 typed keys. Everything else travels through the typed hooks.
-fn settings_callbacks(target: NotchTarget) -> SettingsWindowCallbacks {
-    let apply_target = target.clone();
-    let save_target = target;
-
-    SettingsWindowCallbacks {
-        on_apply: Some(Box::new(move |form, _window, cx| {
-            apply_label(&apply_target, &form.notch_label, cx);
-        })),
-        on_save: Some(Box::new(move |form, _window, cx| {
-            apply_label(&save_target, &form.notch_label, cx);
-        })),
-    }
-}
-
 /// Applies the whole typed `Settings`, keeps the latest one in shared state,
 /// persists on Save only, and refreshes the AccessKit tree on every edit or
 /// tab switch.
 fn settings_hooks(
-    target: NotchTarget,
+    target: PillTarget,
     shared: SharedSettings,
     path: Option<PathBuf>,
 ) -> SettingsWindowHooks {
@@ -870,20 +818,20 @@ fn settings_hooks(
             if let Ok(mut slot) = apply_shared.lock() {
                 *slot = settings.clone();
             }
-            apply_settings(&apply_target, settings, None, cx);
+            apply_settings(&apply_target, settings, cx);
         })),
         on_save_settings: Some(Box::new(move |settings, _window, cx| {
             if let Ok(mut slot) = save_shared.lock() {
                 *slot = settings.clone();
             }
-            apply_settings(&save_target, settings, None, cx);
+            apply_settings(&save_target, settings, cx);
             match path.as_deref() {
                 Some(path) => {
                     if let Err(err) = settings_file::save_atomic(path, settings) {
                         eprintln!("settings save failed: {err}");
                     }
                 }
-                // A machine with no APPDATA has nothing to save to; the notch
+                // A machine with no APPDATA has nothing to save to; the pill
                 // still took the change, which is the part the user sees.
                 None => eprintln!("settings save skipped: no settings path"),
             }
@@ -898,40 +846,44 @@ fn settings_hooks(
     }
 }
 
-fn apply_label(target: &NotchTarget, label: &str, cx: &mut App) {
-    // An empty field keeps the previous label: a zero-width pill has no
-    // plausible meaning and the user may still be mid-edit.
-    if label.is_empty() {
+fn apply_settings(target: &PillTarget, settings: &Settings, cx: &mut App) {
+    let hidden = settings.hidden_agents();
+    let pinned = settings.quota_pinned;
+    let watch = settings.quota_watch_enabled;
+    target.pill.update(cx, |pill, cx| {
+        pill.set_preferences(hidden, pinned, watch, cx);
+    });
+    apply_region(target, cx);
+}
+
+/// Re-publishes the window region from the pill's live state.
+fn apply_region(target: &PillTarget, cx: &mut App) {
+    let state = target.pill.read(cx).state().clone();
+    paint_region(target.hwnd, &state, state.expanded);
+}
+
+/// Publishes the region only when the painted extent actually changed.
+///
+/// Called from `TaskbarPill::render` with the state that frame just painted.
+/// Two things follow from that: the region is never a frame behind the paint
+/// (which is what sliced the full card in half and left the acrylic stuck at
+/// the old card's height), and a repaint that changes no rect - a tween, a
+/// countdown tick, a pointer wash - costs nothing at all.
+fn sync_region_if_changed(hwnd: window::PillHandle, state: &PillState) {
+    let scale = window::window_scale(hwnd);
+    let regions = painted_regions(state, scale);
+    let next = PublishedRegion::of(&regions, state.expanded, scale);
+    let unchanged = LAST_PUBLISHED_REGION.with(|slot| slot.borrow().as_ref() == Some(&next));
+    if unchanged {
         return;
     }
-    target.strip.update(cx, |strip, cx| {
-        strip.set_label(label.to_string(), cx);
-    });
-}
-
-fn apply_settings(target: &NotchTarget, settings: &Settings, label: Option<&str>, cx: &mut App) {
-    NOTCH_MODE.store(mode_code(settings.notch_mode), Ordering::SeqCst);
-    NOTCH_CORNERS.store(settings.corners_enabled, Ordering::SeqCst);
-    NOTCH_SCALE.store((settings.scale as f32).to_bits(), Ordering::SeqCst);
-    target.strip.update(cx, |strip, cx| {
-        strip.set_mode(settings.notch_mode, cx);
-        strip.set_opacity(settings.theme_opacity as f32, cx);
-        strip.set_corners_enabled(settings.corners_enabled, cx);
-        strip.set_scale(settings.scale as f32, cx);
-        // An empty field keeps the previous label: a zero-width pill has no
-        // plausible meaning and the user may still be mid-edit.
-        if let Some(label) = label.filter(|label| !label.is_empty()) {
-            strip.set_label(label.to_string(), cx);
-        }
-    });
-    reanchor_notch(target.hwnd);
-}
-
-fn mode_code(mode: NotchMode) -> u8 {
-    match mode {
-        NotchMode::Fixed => 0,
-        NotchMode::Smart => 1,
-        NotchMode::Peek => 2,
+    paint_region(hwnd, state, state.expanded);
+    let flipped = POPOVER_OPEN.swap(state.expanded, Ordering::SeqCst) != state.expanded;
+    if flipped {
+        // The action loop's own park decision reads this flag, so the popover
+        // appearing or disappearing has to reach it the same way a tray click
+        // would.
+        crate::platform::wake::wake();
     }
 }
 
@@ -957,7 +909,7 @@ pub fn settings_roundtrip(path: &Path) -> anyhow::Result<()> {
                 max,
                 ..
             } => Some(EditValue::Number((value + step).clamp(*min, *max))),
-            Control::Action { .. } | Control::Readout { .. } | Control::Deferred { .. } => None,
+            Control::Action { .. } | Control::Readout { .. } => None,
         }
     }
 
@@ -1012,373 +964,238 @@ pub fn settings_roundtrip(path: &Path) -> anyhow::Result<()> {
 
 fn spawn_action_loop(
     cx: &mut App,
-    hwnd: window::NotchHandle,
-    target: NotchTarget,
+    hwnd: window::PillHandle,
+    target: PillTarget,
     shared: SharedSettings,
     path: Option<PathBuf>,
 ) {
     cx.spawn(async move |cx| loop {
-        // Park until something actually needs the action loop.
-        //
-        // This used to be a 100 ms timer, so an idle desktop paid ten wakeups a
-        // second plus a `DwmGetWindowAttribute` fullscreen probe on each one
-        // (P7 idle-CPU finding). Every producer now signals `wake` instead. A
-        // visible HUD is the only thing with a deadline nobody else reports, so
-        // only that state keeps a timer, and it ticks a second at a time.
-        let hud_visible = HUD_RUNTIME.with(|slot| slot.borrow().lifecycle.is_visible());
-        // A second timer exists only for the two states with a deadline nobody
-        // else reports: a visible HUD's 60 s teardown, and an open drawer whose
-        // status, media, pet, and timer panels tick once a second.
-        let panel_ticking = PANEL_EXPANDED.load(Ordering::SeqCst);
-        if hud_visible || panel_ticking {
-            cx.background_executor()
-                .timer(Duration::from_millis(1_000))
-                .await;
+        // Park until something actually needs the action loop. An open popover
+        // is the only thing with a deadline nobody else reports: its countdowns
+        // tick a second at a time. A plain `timer(1_000).await` was the bug: it
+        // blocked tray commands, quota arrivals, settings reloads, pointer-leave
+        // and every `on_changed` wake for up to a second, so a compact toggle's
+        // region change waited a full second behind a countdown nobody asked
+        // for. Racing the wake against a one-second deadline keeps both.
+        if POPOVER_OPEN.load(Ordering::SeqCst) {
+            let deadline = cx.background_executor().timer(Duration::from_millis(1_000));
+            let wake = crate::platform::wake::wait();
+            futures_lite_race(wake, deadline).await;
             crate::platform::wake::take();
         } else {
             crate::platform::wake::wait().await;
         }
-
-        let mut quit = false;
-        while let Some(command) = tray::take_command() {
-            match command {
-                tray::TrayCommand::OpenSettings => {
-                    crate::mark("tray_open_settings_ms");
-                    let opened = cx.update(|cx| {
-                        open_settings(cx, target.clone(), shared.clone(), path.clone())
-                    });
-                    if let Err(err) = opened {
-                        eprintln!("Open Settings failed: {err}");
-                    }
-                }
-                tray::TrayCommand::Restart => {
-                    RESTART_REQUESTED.store(true, Ordering::SeqCst);
-                    quit = true;
-                }
-                tray::TrayCommand::Quit => quit = true,
-            }
-        }
-
-        for event in hooks::take_events() {
-            match event {
-                hooks::HostEvent::TaskbarCreated => {
-                    crate::mark("taskbar_created_ms");
-                    // Explorer dropped every notification icon; rebuild ours.
-                    if let Err(err) = tray::reinstall() {
-                        eprintln!("tray icon reinstall failed: {err}");
-                    }
-                    reanchor_notch(hwnd);
-                }
-                hooks::HostEvent::DisplayChanged => {
-                    crate::mark("display_changed_ms");
-                    reanchor_notch(hwnd);
-                }
-            }
-        }
-
-        if window::take_dpi_changed() {
-            crate::mark("dpi_changed_ms");
-            reanchor_notch(hwnd);
-        }
-
-        if single_instance::take_reveal() {
-            if let Err(err) = window::reveal(hwnd) {
-                eprintln!("reveal failed: {err}");
-            }
-        }
-
-        // Every service producer parked this loop; this is where its work
-        // becomes a paint.
-        if let Err(err) = cx.update(pump_live) {
-            eprintln!("action pump stopped: {err}");
-        }
-
-        // Idle HUD teardown. A no-op while no HUD window exists.
-        let action =
-            HUD_RUNTIME.with(|slot| slot.borrow_mut().lifecycle.tick(crate::elapsed_ms() as u64));
-        if matches!(action, HudAction::DestroyWindow) {
-            let _ = cx.update(destroy_hud);
-        }
-        // Suppression only matters while a HUD window exists: the probe is a
-        // `DwmGetWindowAttribute` round trip plus monitor lookups, so it must
-        // never run on an idle wake.
-        if !CAPTURE_MODE.load(Ordering::SeqCst)
-            && HUD_RUNTIME.with(|slot| slot.borrow().lifecycle.is_visible())
-            && sysinfo::is_foreground_fullscreen()
-        {
-            let _ = cx.update(destroy_hud);
-        }
-
-        if quit {
-            let _ = cx.update(|cx| cx.quit());
-            break;
-        }
+        run_action_pass(cx, hwnd, &target, &shared, &path).await;
     })
     .detach();
 }
 
-fn physical_bounds(bounds: &Bounds<Pixels>) -> Rect {
-    Rect::new(
-        f32::from(bounds.origin.x),
-        f32::from(bounds.origin.y),
-        f32::from(bounds.size.width),
-        f32::from(bounds.size.height),
-    )
+/// Completes as soon as either future does. `poll_fn` over two pinned futures
+/// is the whole implementation: no executor, no new dependency, and the losing
+/// future is simply dropped when this returns.
+async fn futures_lite_race<A: Future, B: Future>(a: A, b: B) -> Either<A::Output, B::Output> {
+    let mut a = std::pin::pin!(a);
+    let mut b = std::pin::pin!(b);
+    std::future::poll_fn(|context| {
+        if let std::task::Poll::Ready(value) = Future::poll(a.as_mut(), context) {
+            return std::task::Poll::Ready(Either::Left(value));
+        }
+        Future::poll(b.as_mut(), context).map(Either::Right)
+    })
+    .await
 }
 
-/// Solves the drawer-sized notch frame against the monitor's current work area
-/// and scale. `fallback` covers the first call, before the HWND has a monitor.
-///
-/// The frame never changes size: the window is drawer-sized for the life of the
-/// process, and only its region switches between the pill and pill-plus-drawer.
-fn solve_drawer_notch(hwnd: window::NotchHandle, fallback: Option<Rect>) -> Option<NotchLayout> {
-    let work_area = window::work_area(hwnd).or(fallback)?;
-    Some(NotchLayout::solve_drawer(
-        work_area,
-        ContentExtent {
-            w: EXPANDED_W,
-            h: EXPANDED_H,
-        },
-        window::window_scale(hwnd),
-        HostSurface::from_marker("mydockfinder"),
-    ))
+/// Which side of a [`futures_lite_race`] finished.
+enum Either<A, B> {
+    Left(A),
+    Right(B),
 }
 
-/// Re-solves the notch geometry against the monitor's current work area and
-/// scale, moves the HWND, and republishes the hit map. The strip does not read
-/// layout state, so this is the whole response to a display, Explorer, or mode
-/// change.
-fn reanchor_notch(hwnd: window::NotchHandle) {
-    let Some(layout) = solve_drawer_notch(hwnd, None) else {
+/// One pass of service and shell work. The pill's own animation frames are
+/// requested by the view (`Window::request_animation_frame`) and exist only
+/// while a tween or the refresh spin is running, so an idle pill costs nothing.
+async fn run_action_pass(
+    cx: &mut gpui::AsyncApp,
+    hwnd: window::PillHandle,
+    target: &PillTarget,
+    shared: &SharedSettings,
+    path: &Option<PathBuf>,
+) {
+    let _ = cx.update(|cx| {
+        if QUOTA_CLOSE_REQUEST.swap(false, Ordering::SeqCst) {
+            target
+                .pill
+                .update(cx, |pill, cx| pill.set_expanded(false, cx));
+            POPOVER_OPEN.store(false, Ordering::SeqCst);
+            apply_region(target, cx);
+        }
+        if QUOTA_SETTINGS_REQUEST.swap(false, Ordering::SeqCst) {
+            let _ = open_settings(cx, target.clone(), shared.clone(), path.clone());
+        }
+    });
+
+    let mut quit = false;
+    while let Some(command) = tray::take_command() {
+        match command {
+            tray::TrayCommand::OpenSettings => {
+                crate::mark("tray_open_settings_ms");
+                let opened =
+                    cx.update(|cx| open_settings(cx, target.clone(), shared.clone(), path.clone()));
+                if let Err(err) = opened {
+                    eprintln!("Open Settings failed: {err}");
+                }
+            }
+            tray::TrayCommand::Restart => {
+                RESTART_REQUESTED.store(true, Ordering::SeqCst);
+                quit = true;
+            }
+            tray::TrayCommand::Quit => quit = true,
+        }
+    }
+
+    let events = hooks::take_events();
+    let dpi_changed = window::take_dpi_changed();
+    let reveal = single_instance::take_reveal();
+    let mut reanchor = dpi_changed;
+    for event in events {
+        match event {
+            hooks::HostEvent::TaskbarCreated => {
+                crate::mark("taskbar_created_ms");
+                // Explorer dropped every notification icon; rebuild ours.
+                if let Err(err) = tray::reinstall() {
+                    eprintln!("tray icon reinstall failed: {err}");
+                }
+                reanchor = true;
+            }
+            hooks::HostEvent::DisplayChanged => {
+                crate::mark("display_changed_ms");
+                reanchor = true;
+            }
+        }
+    }
+    if reanchor {
+        let _ = cx.update(|cx| reanchor_pill(hwnd, target, cx));
+    }
+    if reveal {
+        if let Err(err) = window::reveal(hwnd) {
+            eprintln!("reveal failed: {err}");
+        }
+    }
+
+    // Every service producer parked this loop; this is where its work becomes
+    // a paint. A service change can alter the painted extent (a new reading
+    // takes the banked-reset line away, a settings reload switches compact), so
+    // publish from the same state the next frame will paint. The dedup inside
+    // `sync_region_if_changed` makes an unchanged pass free.
+    if let Err(err) = cx.update(|cx| {
+        pump_live(cx);
+        let state = target.pill.read(cx).state().clone();
+        sync_region_if_changed(hwnd, &state);
+    }) {
+        eprintln!("action pump stopped: {err}");
+    }
+
+    let expanded = cx
+        .update(|cx| target.pill.read(cx).state().expanded)
+        .unwrap_or(false);
+    POPOVER_OPEN.store(expanded, Ordering::SeqCst);
+
+    if quit {
+        let _ = cx.update(|cx| cx.quit());
+    }
+}
+
+/// Re-solves the pill window against the monitor it is on, moves the HWND, and
+/// republishes the hit map. The pill does not read layout state, so this is the
+/// whole response to a display, Explorer, or DPI change.
+fn reanchor_pill(hwnd: window::PillHandle, target: &PillTarget, cx: &mut App) {
+    let Some(monitor) = window::monitor_rect(hwnd) else {
         return;
     };
-    if let Err(err) = window::place(hwnd, layout.frame) {
+    if let Err(err) = window::place(hwnd, monitor) {
         eprintln!("re-place failed: {err}");
     }
-    publish_region(hwnd, &layout, PANEL_EXPANDED.load(Ordering::SeqCst));
+    // A new monitor means a new taskbar slot; refresh the observation before
+    // the next region so the pill never lands on the old bar's coordinates.
+    let host = crate::platform::taskbar::observe();
+    target.pill.update(cx, |pill, cx| pill.set_host(host, cx));
+    // The window was just moved and may now be on a monitor with another DPI
+    // scale, so the same logical rects are a different window coordinate frame.
+    // Forgetting the published region forces the next publish to re-issue
+    // `SetWindowRgn` and reposition the acrylic instead of trusting a rect set
+    // that belonged to the old frame.
+    LAST_PUBLISHED_REGION.with(|slot| *slot.borrow_mut() = None);
+    apply_region(target, cx);
 }
 
-/// Publishes the clickable surface: the pill alone while collapsed, the pill
-/// plus the drawer body while open. Nothing is moved or resized here, so an
-/// expand costs one `SetWindowRgn`.
-fn publish_region(hwnd: window::NotchHandle, layout: &NotchLayout, expanded: bool) {
-    let hit = if expanded {
-        layout.hit.clone()
-    } else {
-        notch_hit(
-            layout,
-            NOTCH_CORNERS.load(Ordering::SeqCst),
-            window::window_scale(hwnd),
-        )
-    };
-    window::publish_hit(hit);
-}
-
-/// The painted pill silhouette, as the rect union the Win32 window region
-/// needs. A plain rectangle would make DWM paint the pill's rounded top
-/// corners square, so the top arcs are approximated in 1 px bands. The bottom
-/// stays full width: only the top corners ever round.
-fn notch_hit(layout: &NotchLayout, corners_enabled: bool, scale: f32) -> HitMap {
-    let pill = layout.pill;
-    let scale = if scale.is_finite() { scale } else { 1.0 };
-    let radius = if corners_enabled {
-        (layout.radius * scale).clamp(0.0, pill.h * 0.5)
-    } else {
-        0.0
-    };
-    if radius < 0.5 {
-        return HitMap::new(vec![pill], MAX_HOVER_SEAM_PX);
+/// Publishes the clickable surface: the pill while collapsed, the pill plus the
+/// popover card while open. Nothing is moved or resized here, so an expand
+/// costs one `SetWindowRgn`.
+fn paint_region(hwnd: window::PillHandle, state: &PillState, expanded: bool) {
+    let scale = window::window_scale(hwnd);
+    let mut regions = painted_regions(state, scale);
+    if expanded && regions.is_empty() {
+        // An open popover must stay clickable even when no slot resolved: the
+        // card is the only surface the user is looking at.
+        regions = painted_regions(&state_with_slot(state), scale);
     }
+    // Windows 11's acrylic blurs its whole window rectangle and ignores the
+    // region, so the frost lives on its own HWND whose rect *is* the card.
+    // `regions[1]` is that card while the popover is open, already in screen
+    // pixels, which is the space `SetWindowPos` wants. The radius is physical:
+    // a logical 12 px on a 150% monitor is 18 px, and passing the logical value
+    // left the frost's corners square against the card's rounded ones.
+    match (expanded, regions.get(1)) {
+        (true, Some(card)) => {
+            crate::platform::glass::show_under(
+                hwnd,
+                *card,
+                crate::model::theme::RADIUS_CARD * scale,
+            );
+        }
+        _ => crate::platform::glass::hide(),
+    }
+    window::publish_hit(HitMap::new(regions.clone(), MAX_HOVER_SEAM_PX));
+    // Record what was just handed to Win32 so the next frame can skip it.
+    let published = PublishedRegion::of(&regions, expanded, scale);
+    LAST_PUBLISHED_REGION.with(|slot| *slot.borrow_mut() = Some(published));
+}
 
-    let mut rects = Vec::with_capacity(radius.ceil() as usize + 1);
-    let mut y = 0.0f32;
-    while y < radius {
-        let h = (radius - y).min(1.0);
-        // Sample the arc at the band's centre, so the region edge sits on the
-        // same curve the shader antialiases.
-        let dy = radius - (y + h * 0.5);
-        let inset = radius - (radius * radius - dy * dy).max(0.0).sqrt();
-        rects.push(Rect::new(
-            pill.x + inset,
-            pill.y + y,
-            (pill.w - 2.0 * inset).max(0.0),
-            h,
+fn state_with_slot(state: &PillState) -> PillState {
+    let mut copy = state.clone();
+    if copy.host.slot.is_none() {
+        copy.host.slot = Some(crate::model::taskbar::TaskbarBox::new(
+            copy.host.bar_rect.x,
+            copy.host.bar_rect.y,
+            copy.host.bar_rect.w,
+            copy.host.bar_rect.h,
         ));
-        y += h;
     }
-    if pill.h > radius {
-        rects.push(Rect::new(pill.x, pill.y + radius, pill.w, pill.h - radius));
-    }
-    HitMap::new(rects, MAX_HOVER_SEAM_PX)
-}
-
-// MARK: Runtime wiring
-
-/// `bloom-notch-last-panel` is a 3.11 key with two values, so only the two
-/// panels that existed then round-trip. The timer is the Overview panel; every
-/// other tab remembers as Quotas rather than inventing a key 3.11 cannot read.
-fn panel_tab_for(kind: PanelKind) -> Option<NotchPanelTab> {
-    match kind {
-        PanelKind::Quotas => Some(NotchPanelTab::Quotas),
-        PanelKind::Timer => Some(NotchPanelTab::Overview),
-    }
-}
-
-fn panel_kind_for(tab: NotchPanelTab) -> PanelKind {
-    match tab {
-        NotchPanelTab::Overview => PanelKind::Timer,
-        _ => PanelKind::Quotas,
-    }
-}
-
-fn tab_code(tab: NotchPanelTab) -> isize {
-    match tab {
-        NotchPanelTab::Quotas => 0,
-        NotchPanelTab::Music => 1,
-        NotchPanelTab::Overview => 2,
-        NotchPanelTab::Status => 3,
-        NotchPanelTab::Pet => 4,
-    }
-}
-
-fn tab_from_code(code: isize) -> NotchPanelTab {
-    match code {
-        1 => NotchPanelTab::Music,
-        2 => NotchPanelTab::Overview,
-        3 => NotchPanelTab::Status,
-        4 => NotchPanelTab::Pet,
-        _ => NotchPanelTab::Quotas,
-    }
-}
-
-/// Collapsed keeps the pill's painted silhouette; expanded publishes the pill
-/// plus the drawer body, so a click inside the open drawer lands and a click
-/// beside it still reaches the desktop. The window is never activated, moved,
-/// or resized, so the pill cannot jump when the drawer opens.
-fn resize_notch(hwnd: window::NotchHandle, expanded: bool) {
-    let Some(layout) = solve_drawer_notch(hwnd, None) else {
-        return;
-    };
-    if CAPTURE_MODE.load(Ordering::SeqCst) {
-        println!(
-            "notch_frame expanded={expanded} x={:.1} y={:.1} w={:.1} h={:.1} scale={}",
-            layout.frame.x,
-            layout.frame.y,
-            layout.frame.w,
-            layout.frame.h,
-            window::window_scale(hwnd)
-        );
-    }
-    publish_region(hwnd, &layout, expanded);
-}
-
-/// Remembers the tab in memory only. `Save` is the only writer of the file, so a
-/// tab click never rewrites settings behind the Settings window.
-fn record_last_panel(tab: NotchPanelTab) {
-    if let Some(shared) = SHARED_SETTINGS.get() {
-        if let Ok(mut settings) = shared.lock() {
-            settings.notch_last_panel = Some(panel_kind_for(tab));
-        }
-    }
-}
-
-/// A tab switch asks for the data that tab paints right now, instead of waiting
-/// for the next unrelated wake.
-fn refresh_tab(tab: NotchPanelTab, cx: &mut App) {
-    if tab == NotchPanelTab::Quotas {
-        if let Some(commands) = QUOTA_COMMANDS.get() {
-            let _ = commands.send(quota::QuotaCommand::Refresh(None));
-        }
-    }
-    refresh_panes(cx);
-}
-
-/// Starts loopback capture when the Music tab opens and stops it the moment the
-/// tab closes or the drawer collapses. A closed drawer must not run an FFT.
-fn sync_panel_audio(enabled: bool) {
-    let running = PANEL_AUDIO.with(|slot| slot.borrow().is_some());
-    if enabled && !running {
-        let (sender, frames) = flume::unbounded();
-        let capture = audio::start_loopback_capture(Box::new(move |bins| {
-            let _ = sender.send(bins);
-            crate::platform::wake::wake();
-        }));
-        PANEL_AUDIO.with(|slot| *slot.borrow_mut() = Some(capture));
-        RUNTIME.with(|slot| {
-            if let Some(runtime) = slot.borrow_mut().as_mut() {
-                runtime.audio_frames = Some(frames);
-            }
-        });
-    } else if !enabled && running {
-        PANEL_AUDIO.with(|slot| {
-            slot.borrow_mut().take();
-        });
-        RUNTIME.with(|slot| {
-            if let Some(runtime) = slot.borrow_mut().as_mut() {
-                runtime.audio_frames = None;
-            }
-        });
-    }
-}
-
-/// Hands one shelf item to Explorer's drag loop.
-fn start_shelf_drag_out(id: u64) {
-    let path = SHELF_PATHS.with(|slot| {
-        slot.borrow()
-            .iter()
-            .find(|(item, _)| *item == id)
-            .map(|(_, path)| path.clone())
-    });
-    let Some(path) = path else {
-        return;
-    };
-    if let Err(err) = ole::start_single_file_drag_out(path) {
-        eprintln!("drag out failed: {err}");
-    }
-}
-
-fn remember_shelf_path(id: Option<u64>, path: &str) {
-    let Some(id) = id else {
-        return;
-    };
-    SHELF_PATHS.with(|slot| {
-        let mut paths = slot.borrow_mut();
-        paths.retain(|(other, _)| *other != id);
-        paths.push((id, path.to_string()));
-    });
+    copy
 }
 
 /// Drains every service channel and repaints what changed. Runs on the UI thread
-/// from the parked action loop, so the drawer's lazy tick and the poller's
-/// snapshot land in the same frame.
+/// from the parked action loop.
 fn pump_live(cx: &mut App) {
-    if PENDING_RESIZE.swap(false, Ordering::SeqCst) {
-        apply_notch_size(cx);
-    }
     pump_quota(cx);
     pump_settings(cx);
-    pump_drops(cx);
-    pump_hud(cx);
-    pump_audio(cx);
-    if PANEL_EXPANDED.load(Ordering::SeqCst) {
-        refresh_panes(cx);
+    pump_taskbar(cx);
+    if window::take_pointer_left() {
+        if let Some(pill) = PILL.get() {
+            pill.update(cx, |pill, cx| pill.set_interaction(Interaction::None, cx));
+        }
     }
-}
-
-/// Grow or shrink the notch surface, then re-place and re-region it.
-///
-/// `Window::resize` is what makes the drawer's 460x520 body actually lay out:
-/// moving the HWND alone leaves GPUI painting into the old 360x48 surface, and
-/// the drawer would be clipped to the pill.
-fn apply_notch_size(cx: &mut App) {
-    let expanded = PANEL_EXPANDED.load(Ordering::SeqCst);
-    let Some(hwnd) = NOTCH_HANDLE.with(|handle| handle.get()) else {
-        return;
-    };
-    // The window surface is drawer-sized from the start, so this is only the
-    // region change: no resize, no move, and no re-layout on expand.
-    resize_notch(hwnd, expanded);
-    let _ = cx;
+    if POPOVER_OPEN.load(Ordering::SeqCst) {
+        if let Some(pill) = PILL.get() {
+            let now = QuotaInstant::from_unix(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_secs() as i64),
+            );
+            let offset = clock::local_utc_offset_secs();
+            pill.update(cx, |pill, cx| pill.set_now(now, offset, cx));
+        }
+    }
 }
 
 fn pump_quota(cx: &mut App) {
@@ -1390,14 +1207,11 @@ fn pump_quota(cx: &mut App) {
     let Some(receiver) = receiver else {
         return;
     };
-    let Some(strip) = STRIP.get().cloned() else {
+    let Some(pill) = PILL.get().cloned() else {
         return;
     };
-    let utc_offset = clock::local_utc_offset_secs();
     while let Ok(snapshot) = receiver.try_recv() {
-        strip.update(cx, |strip, cx| {
-            strip.set_quota_snapshot(snapshot, utc_offset, cx)
-        });
+        pill.update(cx, |pill, cx| pill.set_snapshot(&snapshot, cx));
     }
 }
 
@@ -1412,10 +1226,10 @@ fn pump_settings(cx: &mut App) {
                 *slot = settings.clone();
             }
         }
-        if let Some(strip) = STRIP.get().cloned() {
-            if let Some(hwnd) = NOTCH_HANDLE.with(|handle| handle.get()) {
-                let target = NotchTarget { hwnd, strip };
-                apply_settings(&target, &settings, None, cx);
+        if let Some(pill) = PILL.get().cloned() {
+            if let Some(hwnd) = PILL_HANDLE.with(|cell| cell.get()) {
+                let target = PillTarget { hwnd, pill };
+                apply_settings(&target, &settings, cx);
             }
         }
         if let Some(id) = SETTINGS_WINDOW.lock().ok().and_then(|slot| *slot) {
@@ -1427,387 +1241,24 @@ fn pump_settings(cx: &mut App) {
         // Keep the active tab: an external reload must not yank a reader back
         // to General in the accessibility tree.
         update_settings_a11y(&settings, active_tab());
-        sync_panel_audio(
-            PANEL_EXPANDED.load(Ordering::SeqCst)
-                && tab_from_code(PANEL_TAB.load(Ordering::SeqCst)) == NotchPanelTab::Music,
-        );
     }
 }
 
-fn pump_drops(cx: &mut App) {
-    let events = RUNTIME.with(|slot| slot.borrow().as_ref().and_then(|rt| rt.ole_events.clone()));
-    let Some(events) = events else {
+fn pump_taskbar(cx: &mut App) {
+    let Some(host) = crate::platform::taskbar::latest() else {
         return;
     };
-    while let Ok(event) = events.try_recv() {
-        let OleDropEvent::Drop(payload) = event else {
-            continue;
-        };
-        let Some(strip) = STRIP.get().cloned() else {
-            return;
-        };
-        let mut added = 0usize;
-        match payload {
-            OlePayload::Files(paths) => {
-                for path in paths {
-                    let id = strip.update(cx, |strip, cx| {
-                        strip.overview_panel().and_then(|panel| {
-                            panel.update(cx, |panel, cx| panel.add_shelf_path(&path, cx))
-                        })
-                    });
-                    if id.is_some() {
-                        remember_shelf_path(id, &path);
-                        added += 1;
-                    }
-                }
-            }
-            OlePayload::Text(text) => {
-                let id = strip.update(cx, |strip, cx| {
-                    strip.overview_panel().and_then(|panel| {
-                        panel.update(cx, |panel, cx| panel.add_shelf_text(&text, cx))
-                    })
-                });
-                if id.is_some() {
-                    added += 1;
-                }
-            }
-        }
-        if added == 0 {
-            continue;
-        }
-        // A drop lands where the user can see it: the overview shelf.
-        strip.update(cx, |strip, cx| {
-            strip.set_active_tab(NotchPanelTab::Overview, cx);
-            if !strip.is_expanded() {
-                strip.set_expanded(true, cx);
-            }
-        });
-        PANEL_TAB.store(tab_code(NotchPanelTab::Overview), Ordering::SeqCst);
+    let Some(pill) = PILL.get().cloned() else {
+        return;
+    };
+    if pill.read(cx).state().host == host {
+        return;
     }
-}
-
-fn pump_hud(cx: &mut App) {
-    let events = RUNTIME.with(|slot| slot.borrow().as_ref().and_then(|rt| rt.hud_events.clone()));
-    let Some(events) = events else {
-        return;
-    };
-    let settings = SHARED_SETTINGS
-        .get()
-        .and_then(|shared| shared.lock().ok().map(|settings| settings.clone()))
-        .unwrap_or_default();
-    let Some(notch) = NOTCH_HANDLE.with(|handle| handle.get()) else {
-        return;
-    };
-    while let Ok(trigger) = events.try_recv() {
-        let kind = match trigger {
-            HudTrigger::Volume if settings.volume_overlay_enabled => {
-                let (percent, muted) = audio::read_master_volume().unwrap_or((0, false));
-                HudKind::Volume { percent, muted }
-            }
-            HudTrigger::Brightness if settings.brightness_overlay_enabled => {
-                let percent = brightness::read_primary_brightness()
-                    .map(|reading| reading.percent)
-                    .unwrap_or(0);
-                HudKind::Brightness { percent }
-            }
-            // The setting is off: the key still changes the system value, but
-            // Bloom is not allowed to paint an overlay for it.
-            _ => continue,
-        };
-        let fullscreen = sysinfo::is_foreground_fullscreen();
-        if let Err(err) = show_hud(cx, notch, kind, fullscreen) {
-            eprintln!("hud: {err}");
-        }
+    pill.update(cx, |pill, cx| pill.set_host(host, cx));
+    if let Some(hwnd) = PILL_HANDLE.with(|cell| cell.get()) {
+        let target = PillTarget { hwnd, pill };
+        apply_region(&target, cx);
     }
-}
-
-fn pump_audio(cx: &mut App) {
-    let frames = RUNTIME.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .and_then(|rt| rt.audio_frames.clone())
-    });
-    let Some(frames) = frames else {
-        return;
-    };
-    let mut latest = None;
-    while let Ok(bins) = frames.try_recv() {
-        latest = Some(bins);
-    }
-    let Some(bins) = latest else {
-        return;
-    };
-    RUNTIME.with(|slot| {
-        if let Some(runtime) = slot.borrow_mut().as_mut() {
-            runtime.bars = bins;
-        }
-    });
-    refresh_music(cx);
-}
-
-/// Paints whatever the open tab shows. Called from the one-second lazy tick and
-/// from a tab switch, never while the drawer is closed.
-fn refresh_panes(cx: &mut App) {
-    match tab_from_code(PANEL_TAB.load(Ordering::SeqCst)) {
-        NotchPanelTab::Music => refresh_music(cx),
-        NotchPanelTab::Overview => refresh_overview(cx),
-        NotchPanelTab::Status => refresh_status(cx),
-        NotchPanelTab::Pet => refresh_pet(cx),
-        NotchPanelTab::Quotas => {}
-    }
-}
-
-fn refresh_music(cx: &mut App) {
-    let Some(strip) = STRIP.get().cloned() else {
-        return;
-    };
-    let now = crate::elapsed_ms() as u64;
-    let (bars, track) = RUNTIME.with(|slot| {
-        let mut borrowed = slot.borrow_mut();
-        let Some(runtime) = borrowed.as_mut() else {
-            return (SmallVec::new(), None);
-        };
-        // One SMTC read per second at most: it is a blocking WinRT call on the
-        // UI thread, and the panel does not paint faster than that.
-        if now.saturating_sub(runtime.media_poll_ms) >= 900 {
-            runtime.media_poll_ms = now;
-            runtime.track = smtc::read_now_playing();
-        }
-        (runtime.bars.clone(), runtime.track.clone())
-    });
-
-    let snapshot = match track {
-        Some(track) => MusicPanelSnapshot {
-            title: track.title,
-            artist: track.artist,
-            album: track.album,
-            source_label: track.source,
-            playing: track.playing,
-            position_ms: track.position_ms,
-            duration_ms: track.duration_ms,
-            bars,
-            ..Default::default()
-        },
-        None => MusicPanelSnapshot {
-            bars,
-            ..Default::default()
-        },
-    };
-    strip.update(cx, |strip, cx| {
-        if let Some(panel) = strip.music_panel() {
-            panel.update(cx, |panel, cx| panel.set_snapshot(snapshot, cx));
-        }
-    });
-}
-
-fn refresh_overview(cx: &mut App) {
-    let Some(strip) = STRIP.get().cloned() else {
-        return;
-    };
-    let now = crate::elapsed_ms() as u64;
-    strip.update(cx, |strip, cx| {
-        if let Some(panel) = strip.overview_panel() {
-            panel.update(cx, |panel, cx| {
-                panel.tick(now, cx);
-                panel.set_host(HostSurface::from_marker("mydockfinder"), cx);
-            });
-        }
-    });
-}
-
-fn refresh_status(cx: &mut App) {
-    let Some(strip) = STRIP.get().cloned() else {
-        return;
-    };
-    let settings = SHARED_SETTINGS
-        .get()
-        .and_then(|shared| shared.lock().ok().map(|settings| settings.clone()))
-        .unwrap_or_default();
-    let threshold = settings.low_battery_threshold.min(u8::MAX as u32) as u8;
-    let power = power::read_power(threshold);
-    let memory = sysinfo::read_memory();
-    let (cpu_percent, net_rate) = RUNTIME.with(|slot| {
-        let mut borrowed = slot.borrow_mut();
-        let Some(runtime) = borrowed.as_mut() else {
-            return (None, None);
-        };
-        let cpu_now = sysinfo::read_cpu_times();
-        let cpu_percent = match (runtime.cpu, cpu_now) {
-            (Some(previous), Some(current)) => Some(sysinfo::cpu_percent(previous, current)),
-            _ => None,
-        };
-        runtime.cpu = cpu_now;
-        let net_now = sysinfo::read_net_counters();
-        let net_rate = match (runtime.net, net_now) {
-            (Some(previous), Some(current)) => {
-                sysinfo::net_rate(previous, current, crate::elapsed_ms() as u64)
-            }
-            _ => None,
-        };
-        runtime.net = net_now;
-        (cpu_percent, net_rate)
-    });
-    let snapshot = StatusSnapshot {
-        cpu_percent,
-        memory_percent: memory.map(|reading| reading.percent),
-        memory_text: memory.map(|reading| {
-            format!(
-                "{:.1} / {:.1} GB",
-                reading.used_bytes as f64 / 1_073_741_824.0,
-                reading.total_bytes as f64 / 1_073_741_824.0
-            )
-        }),
-        disk_text: None,
-        net_text: net_rate.map(|rate| {
-            format!(
-                "{} / {} pkt/s",
-                rate.received_per_second, rate.sent_per_second
-            )
-        }),
-        battery_percent: power.percent,
-        on_battery: power.on_battery,
-        charging: power.charging,
-        low_battery: power.low_battery,
-        brightness_percent: brightness::read_primary_brightness().map(|reading| reading.percent),
-        presentation_privacy: settings.presentation_enabled,
-    };
-    strip.update(cx, |strip, cx| {
-        if let Some(panel) = strip.status_panel() {
-            panel.update(cx, |panel, cx| panel.set_snapshot(snapshot, cx));
-        }
-    });
-}
-
-fn refresh_pet(cx: &mut App) {
-    let Some(strip) = STRIP.get().cloned() else {
-        return;
-    };
-    let now = crate::elapsed_ms() as u64;
-    let slots: Vec<PetSlotState> = sysinfo::read_pet_state(now)
-        .into_iter()
-        .map(|(agent, state)| PetSlotState {
-            agent,
-            docked: state.docked,
-            drop_hot: state.drop_hot,
-            ring_pop: state.ring_pop,
-        })
-        .collect();
-    let snapshot = PetDockSnapshot::from_agents(slots);
-    strip.update(cx, |strip, cx| {
-        if let Some(panel) = strip.pet_panel() {
-            panel.update(cx, |panel, cx| panel.set_snapshot(snapshot, cx));
-        }
-    });
-}
-
-// MARK: On-demand HUD
-
-const HUD_VIEW_W: f32 = 244.0;
-const HUD_VIEW_H: f32 = 140.0;
-
-/// Creates or updates the on-demand HUD. A fullscreen foreground suppresses it
-/// immediately; otherwise the window is a no-activate popup above the notch,
-/// managed by `HudLifecycle` so it dies 60 s after the last event.
-fn show_hud(
-    cx: &mut App,
-    notch: window::NotchHandle,
-    kind: HudKind,
-    fullscreen: bool,
-) -> anyhow::Result<shot::Target> {
-    let decision = HudZOrderDecision::rule();
-    if !decision.should_show(fullscreen) {
-        destroy_hud(cx);
-        anyhow::bail!("hud suppressed while fullscreen");
-    }
-
-    let now = crate::elapsed_ms() as u64;
-    HUD_RUNTIME.with(|slot| {
-        slot.borrow_mut()
-            .lifecycle
-            .on_event(kind.clone(), now, fullscreen);
-    });
-    // The action loop parks with no timer while no HUD is visible, so a new
-    // event has to tell it that a 60 s teardown deadline now exists.
-    crate::platform::wake::wake();
-
-    if let Some(handle) = HUD_RUNTIME.with(|slot| slot.borrow().handle) {
-        let target = handle
-            .update(cx, |view, window, cx| {
-                view.set_kind(kind.clone(), cx);
-                let mut stack = ZOrderStack::new();
-                stack.register_notch(notch);
-                if let Some(hud) = window::window_hwnd(window) {
-                    stack.register_hud(hud);
-                    let _ = stack.raise_hud();
-                }
-                shot::Target::of(window)
-            })
-            .ok()
-            .flatten();
-        if let Some(target) = target {
-            return Ok(target);
-        }
-        destroy_hud(cx);
-    }
-
-    let display = cx
-        .primary_display()
-        .ok_or_else(|| anyhow::anyhow!("no primary display"))?;
-    let bounds = display.bounds();
-    let window_bounds = Bounds {
-        origin: point(
-            bounds.origin.x + (bounds.size.width - px(HUD_VIEW_W)) / 2.0,
-            bounds.origin.y + px(96.0),
-        ),
-        size: size(px(HUD_VIEW_W), px(HUD_VIEW_H)),
-    };
-    let view = cx.new(|_cx| HudView::new(kind));
-    let handle = cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(window_bounds)),
-            titlebar: None,
-            focus: false,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        },
-        |_window, _cx| view,
-    )?;
-
-    let target = handle
-        .update(cx, |_view, window, _cx| {
-            let _ = window::adopt(window, AdoptOptions::default());
-            // The HUD is not the primary window: `publish_hit`, `place`, and
-            // `reveal` must keep resolving to the notch.
-            window::set_primary(notch);
-            let mut stack = ZOrderStack::new();
-            stack.register_notch(notch);
-            if let Some(hud) = window::window_hwnd(window) {
-                stack.register_hud(hud);
-                let _ = stack.raise_hud();
-            }
-            shot::Target::of(window)
-        })
-        .ok()
-        .flatten()
-        .ok_or_else(|| anyhow::anyhow!("hud window exposed no HWND"))?;
-
-    HUD_RUNTIME.with(|slot| slot.borrow_mut().handle = Some(handle));
-    Ok(target)
-}
-
-fn destroy_hud(cx: &mut App) {
-    let handle = HUD_RUNTIME.with(|slot| slot.borrow_mut().handle.take());
-    if let Some(handle) = handle {
-        let _ = handle.update(cx, |_view, window, _cx| window.remove_window());
-    }
-    HUD_RUNTIME.with(|slot| {
-        let _ = slot.borrow_mut().lifecycle.tick(u64::MAX);
-    });
 }
 
 // MARK: Quota data
@@ -1819,19 +1270,10 @@ fn load_snapshot_for(fixture: Option<&Path>, cache: &Path) -> Option<QuotaSnapsh
     quota::load_cached_snapshot(cache)
 }
 
-fn initial_quota_state(fixture: Option<&Path>, cache: &Path) -> QuotaPanelState {
-    let mut state = QuotaPanelState::waiting_roster();
-    if let Some(snapshot) = load_snapshot_for(fixture, cache) {
-        state.replace(&snapshot);
-    }
-    state
-}
-
 /// Fixture timestamps are historical; countdowns only make sense against a
 /// clock a little after the newest observation.
-fn quota_now(state: &QuotaPanelState) -> QuotaInstant {
-    state
-        .agents
+fn snapshot_now(agents: &[crate::model::quota::QuotaAgent]) -> QuotaInstant {
+    agents
         .iter()
         .filter_map(|agent| agent.observed_instant())
         .max()
@@ -1839,114 +1281,92 @@ fn quota_now(state: &QuotaPanelState) -> QuotaInstant {
         .unwrap_or(QuotaInstant::from_unix(0))
 }
 
-fn open_quotas_preview(cx: &mut App, state: QuotaPanelState) -> anyhow::Result<shot::Target> {
-    let now = quota_now(&state);
-    let panel = cx.new(|_cx| QuotasPanel::new(state, now));
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds {
-            origin: point(px(80.0), px(80.0)),
-            size: size(px(420.0), px(640.0)),
-        })),
-        titlebar: Some(TitlebarOptions {
-            title: Some(SharedString::from("Bloom Quotas")),
-            ..Default::default()
-        }),
-        kind: WindowKind::Normal,
-        focus: false,
-        show: true,
-        is_resizable: false,
-        ..Default::default()
-    };
-    let handle = cx.open_window(options, move |_window, _cx| panel)?;
-    handle
-        .update(cx, |_view, window, _cx| shot::Target::of(window))
-        .ok()
-        .flatten()
-        .ok_or_else(|| anyhow::anyhow!("quota preview window exposed no HWND"))
-}
-
-// MARK: P6 verification flags
+// MARK: Verification flags
 
 async fn run_shot_all(
     cx: &mut gpui::AsyncApp,
     dir: PathBuf,
-    target: NotchTarget,
-    notch: window::NotchHandle,
+    target: PillTarget,
     shared: SharedSettings,
     path: Option<PathBuf>,
-    quota_state: QuotaPanelState,
 ) {
     let _ = std::fs::create_dir_all(&dir);
     cx.background_executor()
         .timer(Duration::from_millis(400))
         .await;
 
-    let pill = dir.join("pill-100.png");
-    report_capture(
-        "--shot-all",
-        Some(shot::capture_area(
-            notch,
-            shot::resting_pill_area(notch),
-            &pill,
-        )),
-    );
+    // 1. The resting pill with every visible provider.
+    capture_proof(cx, &target, &dir, "01-pill-rest.png", None).await;
 
-    // The mounted drawer, expanded on the real notch window: the operator sees
-    // the same five tabs and eleven agents a click produces, not a mock.
-    let expanded = cx.update(|cx| {
-        STRIP.get().cloned().map(|strip| {
-            strip.update(cx, |strip, cx| {
-                strip.set_active_tab(NotchPanelTab::Quotas, cx);
-                strip.set_expanded(true, cx);
-            });
-        })
-    });
-    if expanded.ok().flatten().is_some() {
-        cx.background_executor()
-            .timer(Duration::from_millis(500))
-            .await;
-        let expanded_path = dir.join("expanded-quotas.png");
-        report_capture(
-            "--shot-all",
-            Some(shot::capture_hwnd(notch, &expanded_path)),
-        );
+    // 2. One hover capsule expanded. Hover is state, not an OS event, so the
+    //    proof drives it the same way a pointer would and no input is injected.
+    let hovered = proof_hover_id(cx, &target);
+    if let Some(id) = hovered {
         let _ = cx.update(|cx| {
-            if let Some(strip) = STRIP.get().cloned() {
-                strip.update(cx, |strip, cx| strip.set_expanded(false, cx));
+            target
+                .pill
+                .update(cx, |pill, cx| pill.set_hovered(Some(id.clone()), cx));
+        });
+        settle(cx, 320).await;
+        capture_proof(cx, &target, &dir, "02-pill-hover-codex.png", None).await;
+        let _ = cx.update(|cx| {
+            target
+                .pill
+                .update(cx, |pill, cx| pill.set_hovered(None, cx));
+        });
+        // Let the 126 ms capsule close settle, so the popover proof starts from
+        // the resting pill instead of a mid-collapse width.
+        settle(cx, 220).await;
+    }
+
+    // 3. The upward popover on Codex.
+    open_selected(cx, &target, Some("codex".to_string()));
+    settle(cx, 420).await;
+    capture_proof(cx, &target, &dir, "03-popover-codex.png", Some(8.0)).await;
+
+    // 4. Antigravity: two grouped model headers over their `Week`/`5h` rows,
+    //    with the clock on exact times so the reset column is longest.
+    if select_for_proof(cx, &target, "antigravity") {
+        let _ = cx.update(|cx| {
+            target.pill.update(cx, |pill, cx| {
+                if pill.state().clock_mode == crate::model::quota::ResetClockMode::Countdown {
+                    pill.toggle_clock(cx);
+                }
+            });
+        });
+        settle(cx, 420).await;
+    }
+    capture_proof(cx, &target, &dir, "04-popover-antigravity.png", Some(8.0)).await;
+
+    // 5. Open Design: meter rows plus its two `credits remaining` key/value
+    //    lines, so the non-meter row layout is in the proof.
+    select_for_proof(cx, &target, "opendesign");
+    settle(cx, 420).await;
+    capture_proof(cx, &target, &dir, "05-popover-opendesign.png", Some(8.0)).await;
+
+    // 6. Claude with the Quota-Ready Watch focus stage open. The stage is
+    //    enabled for the capture only and never persisted.
+    let _ = cx.update(|cx| {
+        target.pill.update(cx, |pill, cx| {
+            pill.select("claude", cx);
+            let hidden = pill.state().hidden.clone();
+            let pinned = pill.state().pinned;
+            pill.set_preferences(hidden, pinned, true, cx);
+            if !pill.state().watch_stage_open {
+                pill.toggle_watch_stage_for_proof(cx);
             }
         });
-        cx.background_executor()
-            .timer(Duration::from_millis(200))
-            .await;
-    } else {
-        eprintln!("--shot-all expanded capture skipped: the strip is not mounted");
-        SHOT_FAILED.store(true, Ordering::SeqCst);
-    }
+    });
+    settle(cx, 420).await;
+    capture_proof(cx, &target, &dir, "06-popover-claude-watch.png", Some(8.0)).await;
 
-    match cx.update(|cx| {
-        show_hud(
-            cx,
-            notch,
-            HudKind::Volume {
-                percent: 64,
-                muted: false,
-            },
-            false,
-        )
-    }) {
-        Ok(Ok(hud)) => {
-            cx.background_executor()
-                .timer(Duration::from_millis(350))
-                .await;
-            let hud_path = dir.join("hud.png");
-            report_capture("--shot-all", Some(shot::capture_target(hud, &hud_path)));
-            let _ = cx.update(destroy_hud);
-        }
-        Ok(Err(err)) | Err(err) => {
-            eprintln!("--shot-all hud failed: {err}");
-            SHOT_FAILED.store(true, Ordering::SeqCst);
-        }
-    }
+    let _ = cx.update(|cx| {
+        target
+            .pill
+            .update(cx, |pill, cx| pill.set_expanded(false, cx));
+        apply_region(&target, cx);
+    });
+    POPOVER_OPEN.store(false, Ordering::SeqCst);
 
     match cx.update(|cx| open_settings(cx, target, shared, path)) {
         Ok(Ok(())) => {
@@ -1966,38 +1386,122 @@ async fn run_shot_all(
         }
     }
 
-    match cx.update(|cx| open_quotas_preview(cx, quota_state)) {
-        Ok(Ok(preview)) => {
-            cx.background_executor()
-                .timer(Duration::from_millis(500))
-                .await;
-            let quotas_path = dir.join("quotas.png");
-            report_capture(
-                "--shot-all",
-                Some(shot::capture_target(preview, &quotas_path)),
-            );
-        }
-        Ok(Err(err)) | Err(err) => {
-            eprintln!("--shot-all quotas failed: {err}");
-            SHOT_FAILED.store(true, Ordering::SeqCst);
-        }
-    }
-
     let _ = cx.update(|cx| cx.quit());
 }
 
-async fn run_live_quota_probe(cx: &mut gpui::AsyncApp, strip: Option<Entity<NotchStrip>>) {
+/// One proof frame: re-publish the region, let the frame land, then crop the
+/// window around every painted rect so the PNG is all content.
+async fn capture_proof(
+    cx: &mut gpui::AsyncApp,
+    target: &PillTarget,
+    dir: &std::path::Path,
+    name: &str,
+    margin: Option<f32>,
+) {
+    let regions = cx
+        .update(|cx| {
+            apply_region(target, cx);
+            let state = target.pill.read(cx).state().clone();
+            crate::ui::taskbar::painted_regions(
+                &state,
+                crate::platform::window::window_scale(target.hwnd),
+            )
+        })
+        .unwrap_or_default();
+    cx.background_executor()
+        .timer(Duration::from_millis(220))
+        .await;
+    let path = dir.join(name);
+    report_capture(
+        "--shot-all",
+        Some(shot::capture_painted(
+            target.hwnd,
+            &regions,
+            margin.unwrap_or(10.0),
+            &path,
+        )),
+    );
+}
+
+/// The provider the hover proof expands: Codex when it is visible, else the
+/// first visible reading.
+fn proof_hover_id(cx: &mut gpui::AsyncApp, target: &PillTarget) -> Option<String> {
+    cx.update(|cx| {
+        let state = target.pill.read(cx).state();
+        let visible = state.visible();
+        visible
+            .iter()
+            .find(|agent| agent.id == "codex")
+            .or_else(|| visible.first())
+            .map(|agent| agent.id.clone())
+    })
+    .ok()
+    .flatten()
+}
+
+/// Selects `wanted` for the proof, falling back to the first visible reading
+/// when the capture machine does not have that agent enabled.
+fn select_for_proof(cx: &mut gpui::AsyncApp, target: &PillTarget, wanted: &str) -> bool {
+    let selected = cx
+        .update(|cx| {
+            target.pill.update(cx, |pill, cx| {
+                let fallback = pill.state().visible().first().map(|agent| agent.id.clone());
+                let id = pill
+                    .state()
+                    .visible()
+                    .iter()
+                    .find(|agent| agent.id == wanted)
+                    .map(|agent| agent.id.clone())
+                    .or(fallback);
+                match id {
+                    Some(id) => {
+                        pill.select(&id, cx);
+                        true
+                    }
+                    None => false,
+                }
+            })
+        })
+        .unwrap_or(false);
+    selected
+}
+
+fn open_selected(cx: &mut gpui::AsyncApp, target: &PillTarget, id: Option<String>) {
+    let _ = cx.update(|cx| {
+        target.pill.update(cx, |pill, cx| {
+            if let Some(id) = id {
+                pill.select(&id, cx);
+            }
+            pill.set_expanded(true, cx);
+        });
+        apply_region(target, cx);
+    });
+    POPOVER_OPEN.store(true, Ordering::SeqCst);
+}
+
+async fn settle(cx: &mut gpui::AsyncApp, millis: u64) {
+    cx.background_executor()
+        .timer(Duration::from_millis(millis))
+        .await;
+}
+
+async fn run_live_quota_probe(cx: &mut gpui::AsyncApp, pill: Option<Entity<TaskbarPill>>) {
     let mut waited = 0u32;
     let mut snapshot = (0usize, 0usize, Vec::new());
     while waited <= 30_000 {
         snapshot = cx
             .update(|cx| {
-                strip.as_ref().map_or((0, 0, Vec::new()), |strip| {
-                    let strip = strip.read(cx);
+                pill.as_ref().map_or((0, 0, Vec::new()), |pill| {
+                    let state = pill.read(cx).state();
+                    let ready = state
+                        .agents
+                        .iter()
+                        .filter(|agent| crate::model::quota::is_agent_quota_ready(agent))
+                        .count();
                     (
-                        strip.agent_count(),
-                        strip.ready_agent_count(),
-                        strip.agent_ids().into_iter().map(str::to_string).collect(),
+                        state.agents.len(),
+                        ready,
+                        state.agents.iter().map(|agent| agent.id.clone()).collect(),
                     )
                 })
             })
@@ -2019,7 +1523,7 @@ async fn run_live_quota_probe(cx: &mut gpui::AsyncApp, strip: Option<Entity<Notc
     println!("live_quota_agents={}", snapshot.0);
     println!("live_quota_readings={}", snapshot.1);
     println!("live_quota_ids={}", snapshot.2.join(","));
-    let helpers = crate::platform::sysinfo::child_process_names()
+    let helpers = crate::platform::procinfo::child_process_names()
         .iter()
         .filter(|name| name.eq_ignore_ascii_case("agentquota.exe"))
         .count();
@@ -2027,116 +1531,9 @@ async fn run_live_quota_probe(cx: &mut gpui::AsyncApp, strip: Option<Entity<Notc
     let _ = cx.update(|cx| cx.quit());
 }
 
-async fn run_hud_bench(cx: &mut gpui::AsyncApp, notch: window::NotchHandle) {
-    let volume = |percent: u8| HudKind::Volume {
-        percent,
-        muted: false,
-    };
-
-    // Warm-up: driver-side allocations and the first shader compile land in the
-    // baseline, not in run 1. Three cycles is what the compositor needs before
-    // its buffers stop growing.
-    for _ in 0..3 {
-        if flatten(cx.update(|cx| show_hud(cx, notch, volume(40), false))).is_err() {
-            println!("hud_show_ms_run_1=open_failed");
-            let _ = cx.update(|cx| cx.quit());
-            return;
-        }
-        cx.background_executor()
-            .timer(Duration::from_millis(150))
-            .await;
-        let _ = cx.update(destroy_hud);
-        cx.background_executor()
-            .timer(Duration::from_millis(200))
-            .await;
-    }
-    cx.background_executor()
-        .timer(Duration::from_millis(2_500))
-        .await;
-
-    // The wrapper samples Private WS, handle count, and the foreground HWND at
-    // these markers; App.rs cannot name Win32.
-    println!("hud_probe_before");
-    cx.background_executor()
-        .timer(Duration::from_millis(1_200))
-        .await;
-
-    let mut runs: Vec<f64> = Vec::new();
-    for run in 1..=10u8 {
-        arm_hud_paint();
-        let opened = flatten(cx.update(|cx| show_hud(cx, notch, volume(40 + run * 3), false)));
-        if let Err(err) = opened {
-            println!("hud_show_ms_run_{run}=open_failed");
-            eprintln!("--bench-hud: {err}");
-            break;
-        }
-
-        let mut waited_ms = 0u32;
-        let mut measured = None;
-        while waited_ms <= 2_000 {
-            if let Some(ms) = take_hud_paint_ms() {
-                measured = Some(ms);
-                break;
-            }
-            cx.background_executor()
-                .timer(Duration::from_millis(4))
-                .await;
-            waited_ms += 4;
-        }
-
-        match measured {
-            Some(ms) => {
-                println!("hud_show_ms_run_{run}={ms:.2}");
-                runs.push(ms);
-            }
-            None => println!("hud_show_ms_run_{run}=timeout"),
-        }
-
-        cx.background_executor()
-            .timer(Duration::from_millis(100))
-            .await;
-        let _ = cx.update(destroy_hud);
-        cx.background_executor()
-            .timer(Duration::from_millis(120))
-            .await;
-    }
-
-    if !runs.is_empty() {
-        let mut sorted = runs.clone();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let p50 = sorted[sorted.len() / 2];
-        let p95 = sorted[((sorted.len() as f64 * 0.95).ceil() as usize)
-            .saturating_sub(1)
-            .min(sorted.len() - 1)];
-        let max = *sorted.last().expect("non-empty");
-        println!("hud_show_ms_p50={p50:.2}");
-        println!("hud_show_ms_p95={p95:.2}");
-        println!("hud_show_ms_max={max:.2}");
-    }
-
-    // Hold one HUD open so the wrapper can prove the foreground never moved.
-    let _ = cx.update(|cx| show_hud(cx, notch, HudKind::Brightness { percent: 70 }, false));
-    println!("hud_probe_during_open");
-    cx.background_executor()
-        .timer(Duration::from_millis(1_000))
-        .await;
-    let _ = cx.update(destroy_hud);
-
-    println!("hud_probe_after");
-    cx.background_executor()
-        .timer(Duration::from_millis(3_000))
-        .await;
-
-    println!(
-        "fullscreen_suppressed={}",
-        !HudZOrderDecision::rule().should_show(true)
-    );
-    let _ = cx.update(|cx| cx.quit());
-}
-
 async fn run_tabs_bench(
     cx: &mut gpui::AsyncApp,
-    target: NotchTarget,
+    target: PillTarget,
     shared: SharedSettings,
     path: Option<PathBuf>,
 ) {
@@ -2150,37 +1547,27 @@ async fn run_tabs_bench(
         .timer(Duration::from_millis(300))
         .await;
 
-    let tabs = [
-        SettingsTab::General,
-        SettingsTab::Appearance,
-        SettingsTab::Notch,
-        SettingsTab::Overlays,
-        SettingsTab::About,
-    ];
+    let tabs = SettingsTab::ALL;
     let mut runs: Vec<f64> = Vec::new();
-
-    for run in 0..10usize {
-        let tab = tabs[(run + 1) % tabs.len()];
+    for run in 1..=10usize {
+        let tab = tabs[run % tabs.len()];
         arm_tab_paint();
         let switched = cx.update(|cx| {
-            let id = SETTINGS_WINDOW.lock().ok().and_then(|slot| *slot);
-            let Some(id) = id else {
-                return false;
-            };
+            let id = SETTINGS_WINDOW.lock().ok().and_then(|slot| *slot)?;
             let handle = WindowHandle::<SettingsWindow>::new(WindowId::from(id));
             handle
                 .update(cx, |view, window, cx| view.switch_tab(tab, window, cx))
-                .is_ok()
+                .ok()
+                .map(|_| ())
         });
-
-        if !switched.unwrap_or(false) {
-            println!("tab_switch_ms_run_{}=switch_failed", run + 1);
+        if switched.ok().flatten().is_none() {
+            println!("tab_switch_ms_run_{run}=no_window");
             continue;
         }
 
         let mut waited_ms = 0u32;
         let mut measured = None;
-        while waited_ms <= 2_000 {
+        while waited_ms <= 1_000 {
             if let Some(ms) = take_tab_paint_ms() {
                 measured = Some(ms);
                 break;
@@ -2190,18 +1577,13 @@ async fn run_tabs_bench(
                 .await;
             waited_ms += 4;
         }
-
         match measured {
             Some(ms) => {
-                println!("tab_switch_ms_run_{}={ms:.2}", run + 1);
+                println!("tab_switch_ms_run_{run}={ms:.2}");
                 runs.push(ms);
             }
-            None => println!("tab_switch_ms_run_{}=timeout", run + 1),
+            None => println!("tab_switch_ms_run_{run}=timeout"),
         }
-
-        cx.background_executor()
-            .timer(Duration::from_millis(40))
-            .await;
     }
 
     if !runs.is_empty() {
@@ -2217,25 +1599,6 @@ async fn run_tabs_bench(
         println!("tab_switch_ms_max={max:.2}");
     }
 
+    let _ = cx.update(close_settings);
     let _ = cx.update(|cx| cx.quit());
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn external_reload_keeps_the_active_settings_tab_label() {
-        // `pump_settings` refreshes the AccessKit tree on every external
-        // settings edit. It must describe the tab the user is on, not General.
-        set_active_tab(SettingsTab::Overlays.label());
-        assert_eq!(active_tab(), "Overlays");
-
-        set_active_tab(SettingsTab::About.label());
-        assert_eq!(active_tab(), "About");
-
-        // Reopening Settings starts on General again.
-        set_active_tab(SettingsTab::General.label());
-        assert_eq!(active_tab(), SettingsTab::General.label());
-    }
 }

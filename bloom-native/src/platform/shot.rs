@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
-use crate::model::layout::Rect;
+use crate::model::geometry::Rect;
 use crate::platform::window::window_hwnd;
 
 /// `PW_RENDERFULLCONTENT`: ask for the composited content, not the WM_PRINT path.
@@ -87,6 +87,46 @@ pub fn capture_area(hwnd: HWND, area: Rect, path: &Path) -> anyhow::Result<PathB
     Ok(path.to_path_buf())
 }
 
+/// Capture the union of every painted rect plus `margin`, in window-local
+/// pixels. This is the passive proof path: it crops around whatever the pill
+/// and the popover actually painted, so a screenshot is always packed with
+/// content instead of a monitor's worth of transparent pixels.
+pub fn capture_painted(
+    hwnd: HWND,
+    painted: &[Rect],
+    margin: f32,
+    path: &Path,
+) -> anyhow::Result<PathBuf> {
+    let bounds = window_bounds(hwnd);
+    let window_x = bounds.x;
+    let window_y = bounds.y;
+    let union =
+        painted_union(painted).ok_or_else(|| anyhow::anyhow!("capture: nothing painted"))?;
+    let area = Rect::new(
+        union.x - window_x - margin,
+        union.y - window_y - margin,
+        union.w + margin * 2.0,
+        union.h + margin * 2.0,
+    );
+    capture_area(hwnd, area, path)
+}
+
+/// The bounding box of every painted rect, in screen pixels.
+pub fn painted_union(painted: &[Rect]) -> Option<Rect> {
+    let first = painted.first()?;
+    let mut left = first.x;
+    let mut top = first.y;
+    let mut right = first.right();
+    let mut bottom = first.bottom();
+    for rect in painted.iter().skip(1) {
+        left = left.min(rect.x);
+        top = top.min(rect.y);
+        right = right.max(rect.right());
+        bottom = bottom.max(rect.bottom());
+    }
+    Some(Rect::new(left, top, right - left, bottom - top))
+}
+
 /// One window's pixels, before any crop. Shared by every capture entry point.
 pub fn capture_image(hwnd: HWND) -> anyhow::Result<RgbaImage> {
     let bounds = window_bounds(hwnd);
@@ -152,15 +192,68 @@ pub fn capture(dir: &Path) -> anyhow::Result<PathBuf> {
     capture_area(hwnd, resting_pill_area(hwnd), &dir.join("pill.png"))
 }
 
-/// The resting pill's window-local rectangle in physical pixels: a
-/// `NOTCH_FRAME_W`-wide band centred on the pill, matching the frame the pill
-/// used before the drawer existed.
+/// The resting pill's window-local rectangle in physical pixels: the taskbar
+/// slot the observer reported, plus a small margin so the capsule's shadow is
+/// not clipped.
+///
+/// The window covers the monitor, so the slot's screen coordinates are the
+/// window-local ones once the window origin is subtracted.
 pub fn resting_pill_area(hwnd: HWND) -> Rect {
-    let scale = crate::platform::window::window_scale(hwnd);
-    let width = crate::model::theme::NOTCH_FRAME_W * scale;
-    let height = crate::model::theme::NOTCH_FRAME_H * scale;
+    slot_area(hwnd, 8.0)
+}
+
+/// The open popover's window-local rectangle: the card above (or beside) the
+/// slot, plus the margin the region uses.
+pub fn popover_area(hwnd: HWND) -> Rect {
     let bounds = window_bounds(hwnd);
-    Rect::new(((bounds.w - width) * 0.5).max(0.0), 0.0, width, height)
+    let Some(host) = crate::platform::taskbar::latest() else {
+        return Rect::new(0.0, 0.0, bounds.w, bounds.h);
+    };
+    let Some(slot) = host.slot else {
+        return Rect::new(0.0, 0.0, bounds.w, bounds.h);
+    };
+    let scale = crate::platform::window::window_scale(hwnd);
+    let card_w = 360.0 * scale;
+    let card_h = 560.0 * scale;
+    let gap = 8.0 * scale;
+    let anchor_x = slot.x as f32 - bounds.x;
+    let anchor_y = slot.y as f32 - bounds.y;
+    let (left, top) = if host.edge.is_horizontal() {
+        (
+            anchor_x + slot.w as f32 * 0.5 - card_w * 0.5,
+            if host.edge == crate::model::taskbar::TaskbarEdge::Bottom {
+                anchor_y - card_h - gap
+            } else {
+                anchor_y + slot.h as f32 + gap
+            },
+        )
+    } else if host.edge == crate::model::taskbar::TaskbarEdge::Left {
+        (anchor_x + slot.w as f32 + gap, anchor_y)
+    } else {
+        (anchor_x - card_w - gap, anchor_y)
+    };
+    Rect::new(
+        left,
+        top,
+        card_w.max(1.0),
+        (card_h + gap + slot.h as f32 + 8.0).max(1.0),
+    )
+}
+
+fn slot_area(hwnd: HWND, margin: f32) -> Rect {
+    let bounds = window_bounds(hwnd);
+    let Some(host) = crate::platform::taskbar::latest() else {
+        return Rect::new(0.0, 0.0, bounds.w, bounds.h);
+    };
+    let Some(slot) = host.slot else {
+        return Rect::new(0.0, 0.0, bounds.w, bounds.h);
+    };
+    Rect::new(
+        slot.x as f32 - bounds.x - margin,
+        slot.y as f32 - bounds.y - margin,
+        slot.w as f32 + margin * 2.0,
+        slot.h as f32 + margin * 2.0,
+    )
 }
 
 fn window_bounds(hwnd: HWND) -> Rect {

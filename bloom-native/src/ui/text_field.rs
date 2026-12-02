@@ -821,7 +821,7 @@ impl Render for TextField {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .bg(rgb(0x141418))
             .border_1()
-            .border_color(rgb(theme::PILL_BORDER))
+            .border_color(rgb(theme::SURFACE_EDGE))
             .rounded(px(8.0))
             .px(px(10.0))
             .h(px(34.0))

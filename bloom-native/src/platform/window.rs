@@ -1,9 +1,13 @@
-//! The only writer of notch HWND state: styles, z-order, subclass, DPI.
+//! The only writer of the pill HWND's state: styles, z-order, subclass, DPI.
 //!
 //! The window proc is installed with `SetWindowSubclass` so GPUI keeps its own
 //! `WNDPROC`; a subclass survives GPUI's internal re-wrapping far better than
 //! swapping `GWLP_WNDPROC` would, and `WM_STYLECHANGED` re-stamps the styles
 //! the OS and GPUI both rewrite after creation.
+//!
+//! The window itself is the whole monitor: the pill and its popover paint
+//! inside it, and the window region published from [`publish_hit`] is what
+//! makes the empty space click-through to the desktop and the taskbar.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
@@ -25,19 +29,27 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW,
 };
 
-use crate::model::layout::{HitMap, Point, Rect};
+/// `WM_MOUSELEAVE` is 0x02A3. `windows` 0.62 exports only the non-client
+/// `WM_NCMOUSELEAVE`, so the client message is named here instead of pulled
+/// from the crate.
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+use crate::model::geometry::{HitMap, Point, Rect};
 
 /// Stable id for our subclass, so a re-adopt replaces rather than stacks.
-pub const NOTCH_SUBCLASS_ID: usize = 0xB100_0A01;
+pub const PILL_SUBCLASS_ID: usize = 0xB100_0A01;
 
 /// Alias the app layer uses instead of naming the raw Win32 type.
-pub type NotchHandle = HWND;
+pub type PillHandle = HWND;
 
 static HIT: Mutex<Option<HitMap>> = Mutex::new(None);
 static STAMP: Mutex<Option<AdoptOptions>> = Mutex::new(None);
 static DPI_CHANGED: AtomicBool = AtomicBool::new(false);
-/// The adopted notch, kept as a raw value for callers that have only a hit map.
-static NOTCH_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Set when the pointer leaves the pill HWND. GPUI's own leave handler only
+/// reports window hover to the app shell, so the pill needs its own signal.
+static POINTER_LEFT: AtomicBool = AtomicBool::new(false);
+/// The adopted pill, kept as a raw value for callers that have only a hit map.
+static PILL_HWND: AtomicIsize = AtomicIsize::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdoptOptions {
@@ -77,7 +89,7 @@ impl std::fmt::Display for AdoptError {
             AdoptError::NoRawHandle => write!(f, "gpui window exposed no raw handle"),
             AdoptError::NotWin32 => write!(f, "raw handle is not a Win32 HWND"),
             AdoptError::Win32(err) => write!(f, "Win32 call failed: {err}"),
-            AdoptError::Subclass => write!(f, "SetWindowSubclass rejected the notch proc"),
+            AdoptError::Subclass => write!(f, "SetWindowSubclass rejected the pill proc"),
         }
     }
 }
@@ -127,11 +139,11 @@ pub fn adopt(window: &gpui::Window, options: AdoptOptions) -> Result<AdoptedWind
 
     stamp_styles(hwnd, options)?;
 
-    let subclassed = unsafe { SetWindowSubclass(hwnd, Some(notch_proc), NOTCH_SUBCLASS_ID, 0) };
+    let subclassed = unsafe { SetWindowSubclass(hwnd, Some(pill_proc), PILL_SUBCLASS_ID, 0) };
     if !subclassed.as_bool() {
         return Err(AdoptError::Subclass);
     }
-    NOTCH_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+    PILL_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
 
     Ok(AdoptedWindow {
         hwnd,
@@ -162,16 +174,6 @@ fn stamp_styles(hwnd: HWND, options: AdoptOptions) -> Result<(), AdoptError> {
         SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, flags)?;
     }
     Ok(())
-}
-
-/// Re-points the module's primary HWND.
-///
-/// `adopt` stamps the window it styled as primary, which is right for the notch
-/// and wrong for the HUD: `publish_hit`, `place`'s region re-apply, and
-/// `reveal` all resolve through this handle, so a HUD adopted later would take
-/// the notch's hit map and be clipped by it.
-pub fn set_primary(hwnd: HWND) {
-    NOTCH_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
 }
 
 /// Re-applies the two ex-style bits after the OS or GPUI rewrites them. It does
@@ -209,7 +211,7 @@ pub fn publish_hit(hit: HitMap) {
     // this thread; another process still finds this window under the cursor.
     // A window region removes the holes from hit-testing entirely, so the
     // click lands on whatever process owns the window behind.
-    apply_window_region(notch_hwnd(), &hit);
+    apply_window_region(pill_hwnd(), &hit);
     if let Ok(mut slot) = HIT.lock() {
         *slot = Some(hit);
     }
@@ -221,8 +223,8 @@ pub fn clear_hit() {
     }
 }
 
-fn notch_hwnd() -> HWND {
-    HWND(NOTCH_HWND.load(Ordering::SeqCst) as *mut _)
+fn pill_hwnd() -> HWND {
+    HWND(PILL_HWND.load(Ordering::SeqCst) as *mut _)
 }
 
 /// Painted rects as window-local physical pixels, rounded outwards so a
@@ -285,14 +287,15 @@ fn screen_point(lparam: LPARAM) -> Point {
     Point::new(x, y)
 }
 
-/// Subclass proc for the notch only. Deliberately has no Esc, no click-outside,
-/// and no activation path: the notch is never focusable.
+/// Subclass proc for the pill only. Deliberately has no Esc and no activation
+/// path: the pill is never focusable, and a click outside it is a desktop
+/// click the window region already routed away.
 ///
 /// # Safety
 ///
 /// Installed with `SetWindowSubclass`, so it is only called by Win32 for the
-/// notch HWND with a valid message, `wparam`, and `lparam`.
-pub unsafe extern "system" fn notch_proc(
+/// pill HWND with a valid message, `wparam`, and `lparam`.
+pub unsafe extern "system" fn pill_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -317,22 +320,34 @@ pub unsafe extern "system" fn notch_proc(
         WM_DPICHANGED => {
             DPI_CHANGED.store(true, Ordering::SeqCst);
             // The action loop parks until signalled, so a DPI change has to
-            // wake it to re-solve the layout.
+            // wake it to re-solve the pill geometry.
             crate::platform::wake::wake();
             restamp_ex_style(hwnd);
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+        WM_MOUSELEAVE => {
+            POINTER_LEFT.store(true, Ordering::SeqCst);
+            crate::platform::wake::wake();
             DefSubclassProc(hwnd, msg, wparam, lparam)
         }
         _ => DefSubclassProc(hwnd, msg, wparam, lparam),
     }
 }
 
-/// True once after a DPI change forced a re-adopt. The app re-solves layout.
+/// True once after the pointer left the pill. The app drops the hover state on
+/// it, so a card never stays open over the desktop.
+pub fn take_pointer_left() -> bool {
+    POINTER_LEFT.swap(false, Ordering::SeqCst)
+}
+
+/// True once after a DPI change forced a re-adopt. The app re-solves geometry.
 pub fn take_dpi_changed() -> bool {
     DPI_CHANGED.swap(false, Ordering::SeqCst)
 }
 
-/// Moves and sizes the notch. Placement is not an animation: mode changes set a
-/// fixed size once, and the spring runs inside the render, not in the OS.
+/// Moves and sizes the pill window. Placement is not an animation: the frame
+/// only changes on a display or DPI event, and the spring runs inside the
+/// render, not in the OS.
 pub fn place(hwnd: HWND, rect: Rect) -> Result<(), AdoptError> {
     unsafe {
         SetWindowPos(
@@ -355,7 +370,7 @@ pub fn place(hwnd: HWND, rect: Rect) -> Result<(), AdoptError> {
     Ok(())
 }
 
-/// Brings an existing notch back to the top without taking the foreground.
+/// Brings an existing pill back to the top without taking the foreground.
 /// Used when a second launch asks the primary to reveal itself.
 pub fn reveal(hwnd: HWND) -> Result<(), AdoptError> {
     unsafe {
@@ -370,6 +385,25 @@ pub fn reveal(hwnd: HWND) -> Result<(), AdoptError> {
         )?;
     }
     Ok(())
+}
+
+/// The monitor's full rectangle, physical pixels. The pill window covers this
+/// so a popover can open in any direction without resizing.
+pub fn monitor_rect(hwnd: HWND) -> Option<Rect> {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_invalid() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        rect_from(info.rcMonitor)
+    }
 }
 
 /// Physical work area of the monitor that owns `hwnd`.
@@ -396,7 +430,7 @@ fn rect_from(rect: RECT) -> Option<Rect> {
     (w > 0.0 && h > 0.0).then(|| Rect::new(rect.left as f32, rect.top as f32, w, h))
 }
 
-/// DPI scale of the notch window, 1.0 when the API returns nothing useful.
+/// DPI scale of the pill window, 1.0 when the API returns nothing useful.
 pub fn window_scale(hwnd: HWND) -> f32 {
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     if dpi == 0 {
@@ -406,57 +440,27 @@ pub fn window_scale(hwnd: HWND) -> f32 {
     }
 }
 
-/// Applies the notch's last error state to a diagnostic line. Only used by
-/// `--bench` and tests; kept here so no other layer calls `GetLastError`.
+/// The pill window's last error state, for a diagnostic line.
 pub fn last_error() -> u32 {
     unsafe { GetLastError().0 }
 }
 
-/// Explicit stacking between the notch and the on-demand HUD. The HUD may sit
-/// above the notch, but it never takes the foreground.
-#[derive(Debug, Default)]
-pub struct ZOrderStack {
-    notch: Option<isize>,
-    hud: Option<isize>,
-}
-
-impl ZOrderStack {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn register_notch(&mut self, hwnd: HWND) {
-        self.notch = Some(hwnd.0 as isize);
-    }
-
-    pub fn register_hud(&mut self, hwnd: HWND) {
-        self.hud = Some(hwnd.0 as isize);
-    }
-
-    pub fn notch(&self) -> Option<HWND> {
-        self.notch.map(|raw| HWND(raw as *mut _))
-    }
-
-    pub fn hud(&self) -> Option<HWND> {
-        self.hud.map(|raw| HWND(raw as *mut _))
-    }
-
-    /// Places the HUD directly above the notch in z-order, without activation.
-    pub fn raise_hud(&self) -> Result<bool, AdoptError> {
-        let (Some(hud), Some(notch)) = (self.hud(), self.notch()) else {
-            return Ok(false);
-        };
-        unsafe {
-            // `SetWindowPos(hwnd, insert_after, ...)` puts `hwnd` *below*
-            // `insert_after`, so passing the notch here would sink the HUD.
-            // Put the HUD at the top, then re-insert the notch directly under
-            // it; both calls are no-activate, so neither window takes focus.
-            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-            SetWindowPos(hud, Some(HWND_TOPMOST), 0, 0, 0, 0, flags)?;
-            SetWindowPos(notch, Some(hud), 0, 0, 0, 0, flags)?;
-        }
-        Ok(true)
-    }
+/// Follow the desktop's animation accessibility setting.
+pub fn reduced_motion() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+    let mut enabled = 1_i32;
+    // SPI_GETCLIENTAREAANIMATION writes one Win32 BOOL to this buffer.
+    let _ = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut enabled as *mut i32).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    enabled == 0
 }
 
 /// Kept for wiring code that starts from a title rather than a GPUI window.
@@ -471,21 +475,6 @@ pub fn hwnd_from_name(title: &str) -> Option<HWND> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn z_order_stack_is_inert_until_both_windows_exist() {
-        let mut stack = ZOrderStack::new();
-        assert!(!stack.raise_hud().unwrap());
-        let notch = HWND(0x1000 as *mut _);
-        stack.register_notch(notch);
-        assert_eq!(stack.notch(), Some(notch));
-        assert!(
-            !stack.raise_hud().unwrap(),
-            "hud missing must not call Win32"
-        );
-        stack.register_hud(HWND(0x2000 as *mut _));
-        assert!(stack.hud().is_some());
-    }
 
     #[test]
     fn window_local_rects_subtract_the_origin_and_round_outwards() {
@@ -508,5 +497,10 @@ mod tests {
             window_local_rects(&painted, (-1920, 0)),
             vec![(20, 8, 360, 48)]
         );
+    }
+
+    #[test]
+    fn an_unadopted_window_has_no_pill_handle() {
+        assert!(pill_hwnd().is_invalid());
     }
 }

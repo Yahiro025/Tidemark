@@ -32,9 +32,9 @@ Rust stable and Cargo are the whole toolchain. CI runs both crate roots on `wind
 - `crates/bloom-quota/src/readers/qoder.rs` decrypts `%APPDATA%\com.qoder.app.stable\auth.v1.dat` via Local State's DPAPI key and queries `https://openapi.qoder.sh/sash/api/v2/me/usage` with `Cosy-ClientType: 10`. The ring shows plan credits percent or 100 on quota exceeded; details include plan credits, add-on credits, and plan expiration.
 - `crates/bloom-quota/src/readers/opencode.rs` runs `opencode api GET /api/experimental/usage/limits` with a 20 s deadline. It reads the plan's rolling, weekly, and monthly windows from `data.go` and keeps the CLI's own sign-in. The ring shows the busiest window, and each window carries its own percent and reset. A workspace without a plan fails with a reason.
 - `crates/bloom-quota/src/proc_win.rs` keeps `ProcRunner`: hidden child windows, a job object, and a tree kill on timeout. `core_io.rs` keeps the ordered JSON, stamp, and lossy-read helpers. `safe_storage.rs` owns the read-only keyring and DPAPI access. Deadlines: Kiro 25 s, Open Design 20 s, `gh` 15 s, HTTP 15 s.
-- `bloom-native/src/model/` is pure state: settings, quota snapshot and roster, notch and panel state, layout, theme, motion, timer. `bloom-native/src/ui/` paints notch, panels, HUD, and Settings. `bloom-native/src/platform/` holds Win32: window adoption, tray, hooks, DWM, power, brightness, SMTC, OLE drop, audio loopback, single instance, settings file watcher. `bloom-native/src/services/` holds the in-process quota worker, media bridge, lyrics, and connector runtime.
-- `bloom-native/assets/marks/` keeps the raster marks (`antigravity.png`, `commandcode.png`, `kiro.png`, `opendesign.png`, `qoder.png`), the two license files, and `ATTRIBUTION.md`. Agents without a raster mark fall back to the two-letter badge.
-- Panels are `bloom-native/src/ui/notch/panels/*`; Settings tabs are `bloom-native/src/ui/settings/tabs/*`. The Settings window is the only focusable window; the notch never activates.
+- `bloom-native/src/model/` is pure state: settings, quota snapshot and roster, taskbar strip geometry, theme, and screen geometry. `bloom-native/src/ui/` paints the taskbar pill and its `Agent quota` popover, the agent marks, and Settings. `bloom-native/src/platform/` holds Win32: window adoption, the read-only taskbar observer, tray, hooks, DWM, single instance, settings file watcher, and the acrylic backdrop. `bloom-native/src/services/` holds the in-process quota worker.
+- `bloom-native/assets/marks/` keeps the six vector marks (`claude`, `chatgpt`, `copilot`, `devin`, `grokbot`, `opencode`), the five raster marks (`antigravity.png`, `commandcode.png`, `kiro.png`, `opendesign.png`, `qoder.png`), the two license files, and `ATTRIBUTION.md`. `bloom-native/assets/icons/` holds the Lucide-equivalent UI glyphs, and `bloom-native/assets/fonts/` the three Inter weights.
+- The pill is `bloom-native/src/ui/taskbar/mod.rs` with `bloom-native/src/model/taskbar.rs`; Settings tabs are `bloom-native/src/ui/settings/tabs/*`. The Settings window is the only focusable window; the pill never activates.
 
 ## Keep the hook binary where it is
 
@@ -70,21 +70,21 @@ These are the mistakes a new session makes without help.
 | Cached Claude usage retains and displays the reason reset grants are unavailable. | `claude_cached_usage_explains_unavailable_resets` (`readers_claude.rs`), `QuotaHoverCard` unavailable-resets test |
 | The quota binary is rebuilt whenever the crate changes; the installer replaces `%LOCALAPPDATA%\com.sehaz.bloom\agentquota.exe` in place. | `bloom-native/scripts/package-release.ps1`, `package_script_stages_rust_agentquota_not_go` |
 | Run CI for pushes and pull requests regardless of branch name. | `.github/workflows/ci.yml` push and pull_request triggers |
-| Apply click-through and topmost z-order to the adopted notch window, even when given a child handle. | `bloom-native/src/platform/window.rs` |
+| Apply click-through and topmost z-order to the adopted pill window, even when given a child handle. | `bloom-native/src/platform/window.rs` |
 | Keep `bloom_quota::roster::ITEM_ALL` and `bloom_native::model::quota::QUOTA_AGENT_IDS` identical in IDs and order. | `roster_has_one_rust_source_of_truth_integration` (`bloom-native/tests/p14_rust_only.rs`) |
-| Keep the repository Rust-only and the Bloom layout inside display bounds. | `no_go_files_remain`, `no_go_toolchain_reference` (`p14_rust_only.rs`), `layout_solve_stays_in_work_area` (`bloom-native/src/model/layout.rs`) |
+| Keep the repository Rust-only and the pill inside its taskbar slot at every scale and edge. | `no_go_files_remain`, `no_go_toolchain_reference` (`p14_rust_only.rs`), `bloom-native/src/model/taskbar.rs`, `the_strip_matrix_covers_four_scales_and_four_edges` (`p7_hardening.rs`), `bloom-native/src/model/geometry.rs` |
 
 ## Learned User Preferences
 
-- The only quota UI is the Bloom notch. Do not launch a floating `agentquota.exe` window.
-- Notch quota rows stay flat: a usage bar and percent beside the label, reset on the right. The footer says "Just checked". Do not show a global "1 failed" reader count.
-- The resting notch stays a centered black housing only as wide as its contents. Do not paint a full-width menu bar. The notch no longer draws a clock because MyDockFinder's bar already shows one.
-- Clicking the agent mark cycles to the next agent in snapshot order, including a failed or waiting agent, and does not open the quota panel. The rest of the pill still opens the panel.
-- The quota hover card keeps the countdown and shows the exact reset time under it: a 12-hour clock the same day, and the date in front of that clock on a later day.
+- The only quota UI is the Bloom taskbar pill. Do not launch a floating `agentquota.exe` window.
+- The pill is one warm cream (`#faf8f5`) capsule on the taskbar, with an upward-opening `Agent quota` popover. Quota rows stay flat: label, usage bar, percent, reset on the right. The footer says "Just checked". Do not show a global "1 failed" reader count.
+- The pill is only as wide as its contents; it does not paint a full-width menu bar and draws no clock.
+- Clicking the agent mark cycles to the next agent in snapshot order, including a failed or waiting agent, and does not open the popover. The rest of the pill opens the popover.
+- The popover keeps the countdown and shows the exact reset time under it: a 12-hour clock the same day, and the date in front of that clock on a later day.
 
 ## Learned Workspace Facts
 
 - Bloom 4.0 is the native app from `bloom-native/`, packaged as `bloom.exe`; the 3.11 install the user still runs is `%LOCALAPPDATA%\bloom\bloom.exe`. Both keep the native Windows taskbar visible. 4.0 repairs a taskbar left hidden by 3.11 through `bloom-native/src/platform/legacy_recovery.rs`, which is a no-op unless `%APPDATA%\com.sehaz.bloom\legacy-appbar.json` exists.
 - Bloom has no quota helper process any more. `%LOCALAPPDATA%\com.sehaz.bloom\agentquota.exe` is a console binary that exits after each `--print` or hook call.
-- The notch quota panel is `bloom-native/src/ui/notch/panels/quotas.rs` with `bloom-native/src/model/quota.rs`.
+- The taskbar pill is `bloom-native/src/ui/taskbar/mod.rs` with `bloom-native/src/model/taskbar.rs` and `bloom-native/src/model/quota.rs`.
 - Grok Bot (`grokbot`) is one of the eleven quota agents. Its weekly usage is separate from the other quotas and comes from Cursor's `GetSandUsageStatus`. The sign-in is read-only from `%APPDATA%\Grok Bot\sand-secrets.json` and is never refreshed.

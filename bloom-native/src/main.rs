@@ -1,20 +1,17 @@
 //! Process entry: parse flags, claim the single-instance mutex, run GPUI.
 //!
-//! `--shot DIR` writes `DIR/pill.png` of the notch and exits.
+//! `--shot DIR` writes `DIR/pill.png` of the pill and exits.
 //! `--bench` prints `main_start_ms`, `app_new_ms`, `window_open_ms`, and
 //! `first_render_ms`, stays alive 2 s, then exits.
 //! `--settings-path PATH` reads and writes Settings at `PATH` instead of
 //! `%APPDATA%\com.sehaz.bloom\settings.json`, so a test run never touches the
 //! operator's live file.
-//! `--open-settings` opens Settings next to the notch and keeps running.
+//! `--open-settings` opens Settings next to the pill and keeps running.
 //! `--shot-settings DIR` writes `DIR/settings.png` and exits.
-//! `--material-shots DIR` writes `DIR/material-comparison.png` and exits.
 //! `--bench-settings` prints five `settings_first_paint_ms` runs, `p50`, and
 //! `max`, then exits.
-//! `--shot-all DIR` writes `pill-100.png`, `hud.png`, `settings-general.png`,
-//! and `quotas.png`, then exits.
-//! `--bench-hud` prints ten `hud_show_ms` runs plus `p50`/`p95`/`max` and
-//! `fullscreen_suppressed`, then exits.
+//! `--shot-all DIR` writes `pill.png`, `popover.png`, and `settings-general.png`,
+//! then exits.
 //! `--bench-tabs` prints ten `tab_switch_ms` runs plus `p50`/`p95`/`max`, then
 //! exits.
 //! `--quota-fixture PATH` loads a quota snapshot for deterministic captures and
@@ -25,12 +22,17 @@
 //! `--quota-helper PATH` is obsolete and accepted only so old scripts run; the
 //! value is ignored.
 
+// A release build has no console window, so a Startup or double-click launch never
+// flashes a console or spawns conhost.exe. Debug builds keep the console for logs.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::path::PathBuf;
 
 use bloom_native::app::{self, RunOptions};
 use bloom_native::platform::legacy_recovery::{self, RecoveryOutcome};
 use bloom_native::platform::single_instance::Claim;
 use bloom_native::platform::{single_instance, tray};
+use bloom_native::ui::assets::Assets;
 
 #[derive(Debug, Default)]
 struct Cli {
@@ -39,14 +41,13 @@ struct Cli {
     settings_path: Option<PathBuf>,
     open_settings: bool,
     shot_settings: Option<PathBuf>,
-    material_shots: Option<PathBuf>,
     bench_settings: bool,
     shot_all: Option<PathBuf>,
-    bench_hud: bool,
     bench_tabs: bool,
     quota_fixture: Option<PathBuf>,
     no_quota_helper: bool,
     bench_live_quota: bool,
+    bench_taskbar: bool,
     settings_roundtrip: Option<PathBuf>,
 }
 
@@ -76,16 +77,8 @@ fn parse_args() -> Cli {
                     std::process::exit(2);
                 }
             },
-            "--material-shots" => match args.next() {
-                Some(dir) => cli.material_shots = Some(PathBuf::from(dir)),
-                None => {
-                    eprintln!("usage: bloom-native --material-shots <DIR>");
-                    std::process::exit(2);
-                }
-            },
             "--bench" => cli.bench = true,
             "--bench-settings" => cli.bench_settings = true,
-            "--bench-hud" => cli.bench_hud = true,
             "--bench-tabs" => cli.bench_tabs = true,
             "--shot-all" => match args.next() {
                 Some(dir) => cli.shot_all = Some(PathBuf::from(dir)),
@@ -120,6 +113,7 @@ fn parse_args() -> Cli {
             }
             "--no-quota-helper" | "--no-live-quota" => cli.no_quota_helper = true,
             "--bench-live-quota" => cli.bench_live_quota = true,
+            "--bench-taskbar" => cli.bench_taskbar = true,
             "--open-settings" => cli.open_settings = true,
             other => eprintln!("ignoring unknown flag: {other}"),
         }
@@ -141,13 +135,18 @@ fn main() {
     }
     if cli.bench
         || cli.bench_settings
-        || cli.bench_hud
         || cli.bench_tabs
         || cli.bench_live_quota
+        || cli.bench_taskbar
         || cli.shot_all.is_some()
     {
         bloom_native::enable_bench_marks();
         bloom_native::mark("main_start_ms");
+    }
+    // The passive proof crops the pill the shell's geometry names, even while
+    // a Start or Search pane holds the bar's yield. Shipping runs keep it.
+    if cli.shot_all.is_some() {
+        bloom_native::platform::taskbar::proof_ignores_start_menu();
     }
 
     let claim = match single_instance::claim_default() {
@@ -158,7 +157,7 @@ fn main() {
         }
     };
     if let Some(code) = single_instance::exit_code(&claim) {
-        // A second launch reveals the running notch and exits 0.
+        // A second launch reveals the running pill and exits 0.
         single_instance::reveal_default();
         std::process::exit(code);
     }
@@ -178,30 +177,32 @@ fn main() {
         settings_path: cli.settings_path,
         open_settings: cli.open_settings,
         shot_settings: cli.shot_settings,
-        material_shots: cli.material_shots,
         bench_settings: cli.bench_settings,
         shot_all: cli.shot_all,
-        bench_hud: cli.bench_hud,
         bench_tabs: cli.bench_tabs,
         quota_fixture: cli.quota_fixture,
         no_quota_helper: cli.no_quota_helper,
         bench_live_quota: cli.bench_live_quota,
+        bench_taskbar: cli.bench_taskbar,
     };
 
     // Shape 1's in-process poller starts here: `Application::new` is the slow
     // half of startup, and the first reader threads should already be running
-    // while the notch window is created.
+    // while the pill window is created.
     let boot = app::boot(&options);
 
-    gpui::Application::new().run(move |cx: &mut gpui::App| {
-        if let Err(err) = app::run(cx, options, boot) {
-            eprintln!("bloom-native failed: {err}");
-            cx.quit();
-        }
-    });
+    gpui::Application::new()
+        .with_assets(Assets)
+        .run(move |cx: &mut gpui::App| {
+            if let Err(err) = app::run(cx, options, boot) {
+                eprintln!("bloom-native failed: {err}");
+                cx.quit();
+            }
+        });
 
-    // Stops the quota poller and its watchers, the settings watcher, the drop
-    // target, and the hook. No child quota process exists to outlive the app.
+    // Stops the quota poller and its watchers, the settings watcher, the
+    // taskbar observer, and the hook. No child quota process exists to outlive
+    // the app.
     app::shutdown();
     tray::shutdown();
 

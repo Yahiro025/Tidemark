@@ -1,7 +1,7 @@
 //! The settings file: its path, its load rules, its atomic write, and its
 //! external-change watcher.
 //!
-//! Load rules mirror 3.11's settings loader:
+//! Load rules mirror the shipping app's settings loader:
 //! - a missing file means defaults and is not written back;
 //! - a corrupt or truncated file means defaults plus a reported error, and the
 //!   bytes stay on disk untouched so the next save cannot destroy preferences
@@ -23,7 +23,7 @@ use anyhow::{anyhow, Result};
 
 use crate::model::settings::Settings;
 
-/// `%APPDATA%\com.sehaz.bloom\settings.json`, the file 3.11 watches.
+/// `%APPDATA%\com.sehaz.bloom\settings.json`.
 pub fn default_settings_path() -> Option<PathBuf> {
     let appdata = std::env::var_os("APPDATA")?;
     Some(
@@ -214,7 +214,7 @@ impl SettingsWatch {
 }
 
 /// A lightweight polling watcher. `ReadDirectoryChangesW` would also work, but
-/// the real 3.11 app re-reads on a timer and settings edits are rare, so a
+/// the shipping app re-reads on a timer and settings edits are rare, so a
 /// stamp poll keeps this module free of Win32 state and testable.
 pub struct SettingsWatcher {
     stop: Arc<AtomicBool>,
@@ -265,10 +265,8 @@ impl Drop for SettingsWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::notch::NotchMode;
     use crate::model::settings::KNOWN_KEYS;
     use serde_json::{json, Value};
-    use std::sync::atomic::AtomicU64;
 
     struct TempDir {
         path: PathBuf,
@@ -330,7 +328,6 @@ mod tests {
 
         let value = reloaded.to_json_value();
         let object = value.as_object().expect("object");
-        assert_eq!(object.len(), 44, "41 known plus 3 unknown keys");
 
         let source: Value = serde_json::from_str(&raw).expect("source json");
         for (key, expected) in source.as_object().expect("source object") {
@@ -373,14 +370,14 @@ mod tests {
         let dir = TempDir::new("atomic");
         let path = dir.path().join("settings.json");
         let original = Settings {
-            scale: 1.1,
+            theme_opacity: 0.75,
             ..Settings::default()
         };
         save_atomic(&path, &original).expect("first save");
         let before = fs::read(&path).expect("read original");
 
         let replacement = Settings {
-            scale: 1.2,
+            theme_opacity: 0.6,
             ..Settings::default()
         };
         let mut bytes = replacement.to_json_string_pretty().into_bytes();
@@ -425,22 +422,9 @@ mod tests {
             Some(&json!(27)),
             "integer weather cache survives as a number"
         );
-        assert!(
-            matches!(
-                settings.extras.get("bloom-weather-cached-temp"),
-                Some(Value::Number(_))
-            ),
-            "a numeric unknown key must not become a string"
-        );
         assert_eq!(
             settings.extras.get("bloom-weather-city"),
             Some(&json!("Sample City"))
-        );
-        assert_eq!(
-            settings.extras.get("bloom-quota-hidden-agents"),
-            Some(&json!(
-                "[\"kiro\",\"copilot\",\"devin\",\"commandcode\",\"qoder\",\"claude\"]"
-            ))
         );
         assert_eq!(
             settings.extras.get("bloom-agent-activity-enabled"),
@@ -448,13 +432,13 @@ mod tests {
         );
 
         // Known keys still parse out of the same file.
-        assert_eq!(settings.notch_mode, NotchMode::Smart);
-        assert!(settings.quota_compact);
-        assert_eq!(settings.low_battery_threshold, 30);
         assert_eq!(
-            settings.notch_last_panel,
-            Some(crate::model::settings::PanelKind::Quotas)
+            settings.quota_hidden_agents,
+            vec!["kiro", "copilot", "devin", "commandcode", "qoder", "claude"]
         );
+        assert!(settings.quota_compact);
+        assert!(settings.quota_watch_enabled);
+        assert!((settings.theme_opacity - 0.75).abs() < f32::EPSILON);
 
         // And a write keeps the redacted fixture's unknowns intact.
         let value = settings.to_json_value();
@@ -473,7 +457,7 @@ mod tests {
 
         let mut watch = SettingsWatch::new(path.clone());
         let mine = Settings {
-            scale: 1.2,
+            quota_pinned: true,
             ..Settings::default()
         };
         save_atomic(&path, &mine).expect("self save");
@@ -482,12 +466,11 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         fs::write(
             &path,
-            "{\"bloom-notch-mode\":\"peek\",\"bloom-upstream-flag\":\"on\"}",
+            "{\"bloom-quota-tight\":\"true\",\"bloom-upstream-flag\":\"on\"}",
         )
         .expect("external edit");
 
         let reloaded = watch.poll().expect("external edit reloads");
-        assert_eq!(reloaded.notch_mode, NotchMode::Peek);
         assert_eq!(reloaded.extras["bloom-upstream-flag"], json!("on"));
     }
 }

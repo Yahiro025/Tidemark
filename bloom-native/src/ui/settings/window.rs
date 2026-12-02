@@ -1,42 +1,35 @@
-//! One `WindowKind::Normal` Settings window: five tabs over typed [`Settings`].
+//! One `WindowKind::Normal` Settings window: three tabs over typed [`Settings`].
 //!
 //! The window is a pure view. It owns a `Settings` draft, mutates it through
 //! [`tabs::apply_edit`], and hands the result to the caller's callbacks; it
 //! never touches the registry, the settings file, or another process, because
 //! `ui/` has no `platform/` access.
 //!
-//! Two constructors exist so `app.rs` keeps compiling while P6-Integrate wires
-//! the full `Entity<Settings>`:
-//!
-//! - [`SettingsWindow::new`] keeps the P2 contract: the three form fields the
-//!   shell always had, with every other tab showing defaults.
-//! - [`SettingsWindow::with_settings`] takes the whole typed `Settings`, plus
-//!   the action hooks and typed save callbacks the finished surface needs.
+//! The pill is the only quota surface, so this window carries no notch mode,
+//! no overlay toggles, and no label probe: every row here maps to a
+//! `bloom-` key the running app reads.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
 use gpui::{
-    div, prelude::*, px, rgb, size, AnyElement, App, Context, Entity, FocusHandle, Focusable,
-    IntoElement, MouseButton, MouseUpEvent, Render, SharedString, TitlebarOptions, Window,
-    WindowBounds, WindowKind, WindowOptions,
+    div, prelude::*, px, rgb, size, AnyElement, App, Context, FocusHandle, Focusable, IntoElement,
+    MouseButton, MouseUpEvent, Render, SharedString, TitlebarOptions, Window, WindowBounds,
+    WindowKind, WindowOptions,
 };
 
-use crate::model::notch::NotchMode;
 use crate::model::settings::Settings;
 use crate::model::theme;
-use crate::ui::text_field::TextField;
 
 use super::tabs::{self, about, Control, EditValue, Group, Row, SettingsTab, TabAction};
 
 pub const WINDOW_W: f32 = 620.0;
-pub const WINDOW_H: f32 = 480.0;
+pub const WINDOW_H: f32 = 560.0;
 
 /// `--bench-settings` arms this immediately before opening the window; the
 /// first `render` records the interval. GPUI 0.2.2 exposes no "first presented
-/// frame" callback, so the root view's first render is the measurable proxy —
-/// it is the frame whose content the capture sees.
+/// frame" callback, so the root view's first render is the measurable proxy.
 static PAINT_ARMED: AtomicBool = AtomicBool::new(false);
 static PAINT_MICROS: AtomicU64 = AtomicU64::new(0);
 static PAINT_ARM: Mutex<Option<Instant>> = Mutex::new(None);
@@ -112,116 +105,6 @@ pub fn window_options(cx: &App) -> WindowOptions {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum NotchModeChoice {
-    #[default]
-    Fixed,
-    Smart,
-    Peek,
-}
-
-impl NotchModeChoice {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Fixed => "Fixed",
-            Self::Smart => "Smart",
-            Self::Peek => "Peek",
-        }
-    }
-
-    pub fn all() -> [Self; 3] {
-        [Self::Fixed, Self::Smart, Self::Peek]
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ThemeOpacityChoice {
-    P80,
-    #[default]
-    P90,
-    P96,
-    P100,
-}
-
-impl ThemeOpacityChoice {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::P80 => "0.80",
-            Self::P90 => "0.90",
-            Self::P96 => "0.96",
-            Self::P100 => "1.00",
-        }
-    }
-
-    pub fn value(self) -> f32 {
-        match self {
-            Self::P80 => 0.80,
-            Self::P90 => 0.90,
-            Self::P96 => 0.96,
-            Self::P100 => 1.00,
-        }
-    }
-
-    pub fn all() -> [Self; 4] {
-        [Self::P80, Self::P90, Self::P96, Self::P100]
-    }
-}
-
-/// The typed settings' notch mode as the P2 chip set.
-pub fn notch_mode_choice(mode: NotchMode) -> NotchModeChoice {
-    match mode {
-        NotchMode::Fixed => NotchModeChoice::Fixed,
-        NotchMode::Smart => NotchModeChoice::Smart,
-        NotchMode::Peek => NotchModeChoice::Peek,
-    }
-}
-
-/// The typed opacity as the nearest P2 chip. The stack slider above it is the
-/// source of truth once the window edits `Settings`; this only seeds the form.
-pub fn theme_opacity_choice(opacity: f64) -> ThemeOpacityChoice {
-    let mut best = ThemeOpacityChoice::P90;
-    let mut distance = f32::MAX;
-    for choice in ThemeOpacityChoice::all() {
-        let gap = (choice.value() - opacity as f32).abs();
-        if gap < distance {
-            distance = gap;
-            best = choice;
-        }
-    }
-    best
-}
-
-/// Plain form data exchanged with the integration layer. Field names match the
-/// settings keys P6 will persist; nothing here reads the filesystem.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct SettingsFormState {
-    pub notch_label: String,
-    pub notch_mode: NotchModeChoice,
-    pub theme_opacity: ThemeOpacityChoice,
-}
-
-pub type SettingsCallback = Box<dyn Fn(&SettingsFormState, &mut Window, &mut App) + 'static>;
-
-/// Save and Apply hooks. Both are optional so the shell renders and edits
-/// before `app.rs` wires persistence.
-#[derive(Default)]
-pub struct SettingsWindowCallbacks {
-    pub on_save: Option<SettingsCallback>,
-    pub on_apply: Option<SettingsCallback>,
-}
-
-impl SettingsWindowCallbacks {
-    pub fn new(
-        on_save: impl Fn(&SettingsFormState, &mut Window, &mut App) + 'static,
-        on_apply: impl Fn(&SettingsFormState, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        Self {
-            on_save: Some(Box::new(on_save)),
-            on_apply: Some(Box::new(on_apply)),
-        }
-    }
-}
-
 pub type SettingsDraftCallback = Box<dyn Fn(&Settings, &mut Window, &mut App) + 'static>;
 
 /// A draft edit or tab switch, reported with the tab it happened on. `app.rs`
@@ -245,7 +128,7 @@ pub struct SettingsActionHooks {
     pub on_import: Option<ActionHook>,
 }
 
-/// Everything [`SettingsWindow::with_settings`] needs beyond the P2 callbacks.
+/// Everything [`SettingsWindow::with_settings`] needs beyond the draft.
 #[derive(Default)]
 pub struct SettingsWindowHooks {
     pub actions: SettingsActionHooks,
@@ -267,98 +150,28 @@ enum PersistKind {
 
 pub struct SettingsWindow {
     focus_handle: FocusHandle,
-    label_field: Entity<TextField>,
-    form: SettingsFormState,
     settings: Settings,
     active_tab: SettingsTab,
-    callbacks: SettingsWindowCallbacks,
     hooks: SettingsWindowHooks,
     status: SharedString,
     dirty: bool,
 }
 
 impl SettingsWindow {
-    /// P2 shell: three form fields, every other tab at its default.
-    pub fn new(
-        form: SettingsFormState,
-        callbacks: SettingsWindowCallbacks,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let settings = Settings {
-            notch_mode: match form.notch_mode {
-                NotchModeChoice::Fixed => NotchMode::Fixed,
-                NotchModeChoice::Smart => NotchMode::Smart,
-                NotchModeChoice::Peek => NotchMode::Peek,
-            },
-            theme_opacity: f64::from(form.theme_opacity.value()),
-            ..Settings::default()
-        };
-        Self::build(
-            form,
-            settings,
-            callbacks,
-            SettingsWindowHooks::default(),
-            cx,
-        )
-    }
-
     /// Full surface: every tab reads and writes `settings`.
     pub fn with_settings(
         settings: Settings,
-        callbacks: SettingsWindowCallbacks,
         hooks: SettingsWindowHooks,
         cx: &mut Context<Self>,
     ) -> Self {
-        let form = SettingsFormState {
-            notch_label: String::new(),
-            notch_mode: notch_mode_choice(settings.notch_mode),
-            theme_opacity: theme_opacity_choice(settings.theme_opacity),
-        };
-        Self::build(form, settings, callbacks, hooks, cx)
-    }
-
-    fn build(
-        form: SettingsFormState,
-        settings: Settings,
-        callbacks: SettingsWindowCallbacks,
-        hooks: SettingsWindowHooks,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let label_field = cx.new(|cx| TextField::new("Type a notch label, or use a CJK IME…", cx));
-        if !form.notch_label.is_empty() {
-            label_field.update(cx, |field, cx| {
-                field.set_text(form.notch_label.clone(), cx);
-            });
-        }
-
-        // TextField notifies on every edit; mirroring it here keeps Save's
-        // snapshot consistent with what the user sees.
-        cx.observe(&label_field, |this, field, cx| {
-            let text = field.read(cx).text().to_string();
-            if this.form.notch_label != text {
-                this.form.notch_label = text;
-                this.status = SharedString::from("Unsaved changes");
-                this.dirty = true;
-                cx.notify();
-            }
-        })
-        .detach();
-
         Self {
             focus_handle: cx.focus_handle(),
-            label_field,
-            form,
             settings,
             active_tab: SettingsTab::General,
-            callbacks,
             hooks,
-            status: SharedString::from("Changes apply to the notch on Apply"),
+            status: SharedString::from("Changes apply to the pill on Apply"),
             dirty: false,
         }
-    }
-
-    pub fn form(&self) -> &SettingsFormState {
-        &self.form
     }
 
     pub fn settings(&self) -> &Settings {
@@ -369,21 +182,13 @@ impl SettingsWindow {
         self.active_tab
     }
 
-    pub fn label_field(&self) -> Entity<TextField> {
-        self.label_field.clone()
-    }
-
-    /// Adopts a settings object after construction. P6-Integrate calls this
-    /// when the live `Entity<Settings>` changes underneath the window.
+    /// Adopts a settings object after construction. `app.rs` calls this when
+    /// the live settings change underneath the window.
     pub fn set_settings(&mut self, settings: Settings, cx: &mut Context<Self>) {
-        self.settings = settings;
-        self.sync_form();
-        cx.notify();
-    }
-
-    fn sync_form(&mut self) {
-        self.form.notch_mode = notch_mode_choice(self.settings.notch_mode);
-        self.form.theme_opacity = theme_opacity_choice(self.settings.theme_opacity);
+        if self.settings != settings {
+            self.settings = settings;
+            cx.notify();
+        }
     }
 
     fn set_status(&mut self, status: &'static str, cx: &mut Context<Self>) {
@@ -426,7 +231,6 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) {
         if tabs::apply_edit(&mut self.settings, key, value) {
-            self.sync_form();
             self.dirty = true;
             let settings = self.settings.clone();
             if let Some(hook) = self.hooks.on_change.as_ref() {
@@ -481,30 +285,19 @@ impl SettingsWindow {
         self.persist(PersistKind::Save, window, cx);
     }
 
-    /// Runs whichever save hooks are wired. The legacy three-field hook runs
-    /// first so the P2 callers keep their exact behaviour, then the typed hook
-    /// writes the whole `Settings`.
+    /// Runs whichever save hook is wired.
     fn persist(&mut self, kind: PersistKind, window: &mut Window, cx: &mut Context<Self>) {
-        let (legacy, typed) = match kind {
-            PersistKind::Apply => (&self.callbacks.on_apply, &self.hooks.on_apply_settings),
-            PersistKind::Save => (&self.callbacks.on_save, &self.hooks.on_save_settings),
+        let hook = match kind {
+            PersistKind::Apply => &self.hooks.on_apply_settings,
+            PersistKind::Save => &self.hooks.on_save_settings,
         };
 
-        let mut hooked = false;
-        if let Some(callback) = legacy {
-            callback(&self.form, window, cx);
-            hooked = true;
-        }
-        if let Some(callback) = typed {
+        if let Some(callback) = hook {
             callback(&self.settings, window, cx);
-            hooked = true;
-        }
-
-        if hooked {
             self.dirty = false;
             self.set_status(
                 match kind {
-                    PersistKind::Apply => "Applied to the notch",
+                    PersistKind::Apply => "Applied to the pill",
                     PersistKind::Save => "Saved",
                 },
                 cx,
@@ -521,7 +314,7 @@ impl SettingsWindow {
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut column = div().flex().flex_col().gap(px(theme::SPACE_1)).w(px(132.0));
+        let mut column = div().flex().flex_col().gap(px(theme::SPACE_1)).w(px(140.0));
         for tab in SettingsTab::ALL {
             let selected = tab == self.active_tab;
             column = column.child(tab_button(
@@ -550,12 +343,6 @@ impl SettingsWindow {
             body = body.child(self.group_view(group, cx));
         }
 
-        // The IME and clipboard probe belongs to About: it is a test surface,
-        // not a setting.
-        if self.active_tab == SettingsTab::About {
-            body = body.child(self.label_section());
-        }
-
         body.into_any_element()
     }
 
@@ -565,8 +352,8 @@ impl SettingsWindow {
             .flex_col()
             .rounded(px(theme::RADIUS_CARD))
             .border_1()
-            .border_color(rgb(theme::PILL_BORDER))
-            .bg(rgb(0x141418))
+            .border_color(rgb(theme::SURFACE_EDGE))
+            .bg(rgb(theme::SURFACE))
             .px(px(theme::SPACE_3))
             .py(px(theme::SPACE_1));
 
@@ -612,11 +399,6 @@ impl SettingsWindow {
                 }),
             ),
             Control::Readout { value, .. } => plain_value(value),
-            Control::Deferred { note } => div()
-                .text_size(px(theme::TYPE_LABEL))
-                .text_color(rgb(theme::TEXT_MUTED))
-                .child(note)
-                .into_any_element(),
         };
 
         div()
@@ -645,23 +427,6 @@ impl SettingsWindow {
                     ),
             )
             .child(control)
-            .into_any_element()
-    }
-
-    fn label_section(&self) -> AnyElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(theme::SPACE_1))
-            .pt(px(theme::SPACE_3))
-            .child(section_label("Notch Label / Test Input (CJK IME)"))
-            .child(self.label_field.clone())
-            .child(
-                div()
-                    .text_size(px(theme::TYPE_LABEL))
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .child("Try Chinese, Japanese, or Korean input, then paste and undo."),
-            )
             .into_any_element()
     }
 
@@ -697,7 +462,7 @@ impl SettingsWindow {
                     .flex_1()
                     .text_size(px(theme::TYPE_LABEL))
                     .text_color(rgb(if self.dirty {
-                        theme::WARN
+                        theme::STRIP_AMBER
                     } else {
                         theme::TEXT_MUTED
                     }))
@@ -736,7 +501,7 @@ impl Render for SettingsWindow {
             .flex_col()
             .gap(px(theme::SPACE_3))
             .p(px(20.0))
-            .bg(rgb(theme::PILL_BG))
+            .bg(rgb(theme::SURFACE))
             .text_color(rgb(theme::TEXT_PRIMARY))
             .text_size(px(theme::TYPE_VALUE))
             .track_focus(&self.focus_handle)
@@ -776,9 +541,9 @@ fn tab_button(
     listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let (background, text) = if selected {
-        (0x14231d, theme::ACCENT)
+        (theme::HOVER_WASH, theme::SELECTION)
     } else {
-        (0x141418, theme::TEXT_MUTED)
+        (theme::SURFACE, theme::TEXT_MUTED)
     };
 
     div()
@@ -802,9 +567,9 @@ fn toggle_chip(
     listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let (border, background, text) = if on {
-        (theme::ACCENT, 0x14231d, theme::ACCENT)
+        (theme::ACCENT, theme::SURFACE, theme::ACCENT)
     } else {
-        (theme::PILL_BORDER, 0x141418, theme::TEXT_MUTED)
+        (theme::SURFACE_EDGE, theme::HOVER_WASH, theme::TEXT_MUTED)
     };
 
     div()
@@ -833,9 +598,9 @@ fn choice_chips(
     for option in options {
         let chosen = *option == value;
         let (border, background, text) = if chosen {
-            (theme::ACCENT, 0x14231d, theme::ACCENT)
+            (theme::ACCENT, theme::SURFACE, theme::ACCENT)
         } else {
-            (theme::PILL_BORDER, 0x141418, theme::TEXT_MUTED)
+            (theme::SURFACE_EDGE, theme::HOVER_WASH, theme::TEXT_MUTED)
         };
         row = row.child(
             div()
@@ -861,6 +626,12 @@ fn choice_chips(
     row.into_any_element()
 }
 
+fn key_hash(key: &str) -> u64 {
+    key.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
 fn stepper(
     key: &'static str,
     value: f64,
@@ -880,9 +651,9 @@ fn stepper(
                   enabled: bool,
                   cx: &mut Context<SettingsWindow>| {
         let (border, text) = if enabled {
-            (theme::PILL_BORDER, theme::TEXT_PRIMARY)
+            (theme::SURFACE_EDGE, theme::TEXT_PRIMARY)
         } else {
-            (0x141418, theme::TEXT_MUTED)
+            (theme::HOVER_WASH, theme::TEXT_MUTED)
         };
         div()
             .id((key, slot))
@@ -891,7 +662,7 @@ fn stepper(
             .rounded(px(theme::RADIUS_BADGE))
             .border_1()
             .border_color(rgb(border))
-            .bg(rgb(0x141418))
+            .bg(rgb(theme::HOVER_WASH))
             .text_size(px(theme::TYPE_VALUE))
             .text_color(rgb(text))
             .cursor_pointer()
@@ -929,9 +700,9 @@ fn action_button(
     listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let (border, background, text) = if primary {
-        (theme::ACCENT, 0x123326, 0xeafff7)
+        (theme::SELECTION, theme::SELECTION, theme::SURFACE)
     } else {
-        (theme::PILL_BORDER, 0x141418, theme::TEXT_PRIMARY)
+        (theme::SURFACE_EDGE, theme::SURFACE, theme::TEXT_PRIMARY)
     };
 
     div()
@@ -955,62 +726,4 @@ fn action_button_for(
     listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     action_button((action.label(), 0u64), action.label(), false, listener)
-}
-
-/// Stable numeric half of an element id. Choice chips share their option text
-/// across controls, so the owning key has to supply the discriminator.
-fn key_hash(key: &str) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in key.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn opacity_choices_cover_the_documented_values() {
-        let values: Vec<f32> = ThemeOpacityChoice::all()
-            .into_iter()
-            .map(ThemeOpacityChoice::value)
-            .collect();
-        assert_eq!(values, vec![0.80, 0.90, 0.96, 1.00]);
-
-        let labels: Vec<&str> = ThemeOpacityChoice::all()
-            .into_iter()
-            .map(ThemeOpacityChoice::label)
-            .collect();
-        assert_eq!(labels, vec!["0.80", "0.90", "0.96", "1.00"]);
-    }
-
-    #[test]
-    fn notch_mode_labels_are_stable() {
-        let labels: Vec<&str> = NotchModeChoice::all()
-            .into_iter()
-            .map(NotchModeChoice::label)
-            .collect();
-        assert_eq!(labels, vec!["Fixed", "Smart", "Peek"]);
-    }
-
-    #[test]
-    fn form_defaults_are_fixed_and_point_nine_opacity() {
-        let form = SettingsFormState::default();
-        assert_eq!(form.notch_mode, NotchModeChoice::Fixed);
-        assert_eq!(form.theme_opacity, ThemeOpacityChoice::P90);
-        assert!(form.notch_label.is_empty());
-    }
-
-    #[test]
-    fn typed_settings_seed_the_legacy_form() {
-        assert_eq!(notch_mode_choice(NotchMode::Smart), NotchModeChoice::Smart);
-        assert_eq!(notch_mode_choice(NotchMode::Peek), NotchModeChoice::Peek);
-        assert_eq!(theme_opacity_choice(0.80), ThemeOpacityChoice::P80);
-        assert_eq!(theme_opacity_choice(0.95), ThemeOpacityChoice::P96);
-        // A stored value between chips snaps to the nearest, never past 1.00.
-        assert_eq!(theme_opacity_choice(1.0), ThemeOpacityChoice::P100);
-    }
 }

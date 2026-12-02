@@ -1,4 +1,4 @@
-//! UI Automation bridge for the Settings window (operator Hard Gate P2).
+//! UI Automation bridge for the Settings window.
 //!
 //! Inspect.exe, Accessibility Insights, and `UIAutomationClient` read a Win32
 //! window by sending `WM_GETOBJECT`. GPUI 0.2.2 does not implement UI
@@ -17,10 +17,9 @@
 //!   forwards `WM_GETOBJECT` to a plain [`Adapter`], which has no visibility
 //!   precondition.
 //!
-//! Both paths expose the same [`SettingsA11yHost::update`] call, so the caller
-//! does not care which one it got. `layer_purity` keeps the reverse edge clean:
-//! this file never names `crate::ui`, and `ui/settings/**` never names this
-//! module — `app.rs` is the only place that joins them.
+//! `layer_purity` keeps the reverse edge clean: this file never names
+//! `crate::ui`, and `ui/settings/**` never names this module — `app.rs` is the
+//! only place that joins them.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -34,10 +33,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, WM_GETOBJECT, WM_NCDESTROY};
 
-use crate::model::notch::NotchMode;
-use crate::model::settings::{Settings, ThemeMode};
+use crate::model::settings::Settings;
 
-/// Subclass id for the visible-window fallback. Distinct from the notch
+/// Subclass id for the visible-window fallback. Distinct from the pill
 /// subclass id in `window.rs` so the two hooks cannot replace each other.
 const SETTINGS_SUBCLASS_ID: usize = 0x0000_B10E;
 
@@ -46,26 +44,21 @@ const TAB_LIST_ID: NodeId = NodeId(2);
 const TAB_ID_BASE: u64 = 10;
 const CONTROL_ID_BASE: u64 = 100;
 
+/// The Settings tabs, in display order. Kept as labels because `ui/` types may
+/// not cross into `platform/`.
+pub const TABS: [&str; 3] = ["General", "Agents & Watch", "About"];
+
 /// One flat read of the Settings window for the accessibility tree.
-///
-/// `app.rs` builds it from the live [`Settings`] on every edit and after every
-/// tab switch; the tab is a label because `ui/` types may not cross into
-/// `platform/`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsA11ySnapshot {
     pub active_tab: &'static str,
-    pub notch_mode: &'static str,
-    pub theme_mode: &'static str,
+    pub hidden_agents: usize,
+    pub pinned: bool,
+    pub watch_enabled: bool,
     pub theme_opacity: f32,
-    pub scale: f32,
     pub time_24h: bool,
-    pub low_battery: u8,
-    pub volume_hud: bool,
-    pub brightness_hud: bool,
-    pub corners_enabled: bool,
-    pub music_mode: bool,
-    pub shelf_persist: bool,
-    pub label_text: String,
+    pub auto_update: bool,
+    pub show_update_indicator: bool,
 }
 
 impl SettingsA11ySnapshot {
@@ -77,36 +70,14 @@ impl SettingsA11ySnapshot {
     pub fn from_settings(settings: &Settings, active_tab: &'static str) -> Self {
         Self {
             active_tab,
-            notch_mode: notch_mode_str(settings.notch_mode),
-            theme_mode: theme_mode_str(settings.theme_mode),
-            theme_opacity: settings.theme_opacity as f32,
-            scale: settings.scale as f32,
+            hidden_agents: settings.quota_hidden_agents.len(),
+            pinned: settings.quota_pinned,
+            watch_enabled: settings.quota_watch_enabled,
+            theme_opacity: settings.theme_opacity,
             time_24h: settings.time_format_24h,
-            low_battery: settings.low_battery_threshold.min(u8::MAX as u32) as u8,
-            volume_hud: settings.volume_overlay_enabled,
-            brightness_hud: settings.brightness_overlay_enabled,
-            corners_enabled: settings.corners_enabled,
-            music_mode: settings.music_mode_enabled,
-            shelf_persist: settings.shelf_persist,
-            label_text: String::new(),
+            auto_update: settings.auto_update,
+            show_update_indicator: settings.show_update_indicator,
         }
-    }
-}
-
-fn notch_mode_str(mode: NotchMode) -> &'static str {
-    match mode {
-        NotchMode::Fixed => "fixed",
-        NotchMode::Smart => "smart",
-        NotchMode::Peek => "peek",
-    }
-}
-
-fn theme_mode_str(mode: ThemeMode) -> &'static str {
-    match mode {
-        ThemeMode::Dark => "dark",
-        ThemeMode::Light => "light",
-        ThemeMode::Custom => "custom",
-        ThemeMode::Adaptive => "adaptive",
     }
 }
 
@@ -128,8 +99,7 @@ fn toggled(role: Role, label: &str, on: bool) -> Node {
 pub fn build_settings_tree(snapshot: &SettingsA11ySnapshot) -> TreeUpdate {
     let mut nodes: Vec<(NodeId, Node)> = Vec::new();
 
-    let tabs = ["General", "Appearance", "Notch", "Overlays", "About"];
-    let tab_ids: Vec<NodeId> = (0..tabs.len())
+    let tab_ids: Vec<NodeId> = (0..TABS.len())
         .map(|index| NodeId(TAB_ID_BASE + index as u64))
         .collect();
 
@@ -137,12 +107,11 @@ pub fn build_settings_tree(snapshot: &SettingsA11ySnapshot) -> TreeUpdate {
     tab_list.set_children(tab_ids.clone());
     nodes.push((TAB_LIST_ID, tab_list));
 
-    for ((id, label), index) in tab_ids.iter().zip(tabs.iter()).zip(0..tabs.len()) {
+    for (id, label) in tab_ids.iter().zip(TABS.iter()) {
         let mut tab = labelled(Role::Tab, label);
         // `selected` is how UIA reports the active tab; the snapshot carries
         // the label, not an index, so the comparison is by localized name.
         tab.set_selected(*label == snapshot.active_tab);
-        let _ = index;
         nodes.push((*id, tab));
     }
 
@@ -155,46 +124,35 @@ pub fn build_settings_tree(snapshot: &SettingsA11ySnapshot) -> TreeUpdate {
         nodes.push((id, node));
     };
 
-    let mut notch_combo = labelled(Role::ComboBox, "Notch mode");
-    notch_combo.set_value(snapshot.notch_mode.to_string());
-    control(notch_combo);
-
-    let mut theme_combo = labelled(Role::ComboBox, "Theme mode");
-    theme_combo.set_value(snapshot.theme_mode.to_string());
-    control(theme_combo);
-
-    let mut opacity = labelled(Role::Slider, "Theme opacity");
+    let mut opacity = labelled(Role::Slider, "Popover opacity");
     opacity.set_numeric_value(f64::from(snapshot.theme_opacity) * 100.0);
     opacity.set_value(format!("{:.0}%", snapshot.theme_opacity * 100.0));
     control(opacity);
 
-    let mut scale = labelled(Role::Slider, "UI and font scale");
-    scale.set_numeric_value(f64::from(snapshot.scale) * 100.0);
-    scale.set_value(format!("{:.0}%", snapshot.scale * 100.0));
-    control(scale);
+    let mut hidden = labelled(Role::Label, "Hidden agents");
+    hidden.set_value(format!("{} hidden", snapshot.hidden_agents));
+    control(hidden);
 
-    let mut low_battery = labelled(Role::Slider, "Low battery threshold");
-    low_battery.set_numeric_value(f64::from(snapshot.low_battery));
-    low_battery.set_value(format!("{}%", snapshot.low_battery));
-    control(low_battery);
-
+    control(toggled(
+        Role::CheckBox,
+        "Keep popover open",
+        snapshot.pinned,
+    ));
+    control(toggled(
+        Role::CheckBox,
+        "Quota-Ready Watch",
+        snapshot.watch_enabled,
+    ));
     control(toggled(Role::CheckBox, "24-hour time", snapshot.time_24h));
-    control(toggled(Role::CheckBox, "Volume HUD", snapshot.volume_hud));
     control(toggled(
         Role::CheckBox,
-        "Brightness HUD",
-        snapshot.brightness_hud,
+        "Automatic updates",
+        snapshot.auto_update,
     ));
     control(toggled(
         Role::CheckBox,
-        "Rounded screen corners",
-        snapshot.corners_enabled,
-    ));
-    control(toggled(Role::CheckBox, "Music mode", snapshot.music_mode));
-    control(toggled(
-        Role::CheckBox,
-        "Keep shelf items",
-        snapshot.shelf_persist,
+        "Update indicator",
+        snapshot.show_update_indicator,
     ));
 
     for button in [
@@ -209,12 +167,8 @@ pub fn build_settings_tree(snapshot: &SettingsA11ySnapshot) -> TreeUpdate {
         control(labelled(Role::Button, button));
     }
 
-    let mut text_input = labelled(Role::TextInput, "Notch label");
-    text_input.set_value(snapshot.label_text.clone());
-    control(text_input);
-
     let mut root = labelled(Role::Window, "Bloom Settings");
-    root.set_description("Native Rust and GPUI settings for the Bloom notch.");
+    root.set_description("Native Rust and GPUI settings for the Bloom taskbar pill.");
     let mut children = vec![TAB_LIST_ID];
     children.extend(control_ids);
     root.set_children(children);
@@ -451,13 +405,13 @@ mod tests {
     fn interactive(role: Role) -> bool {
         matches!(
             role,
-            Role::TextInput | Role::ComboBox | Role::Slider | Role::CheckBox | Role::Button
+            Role::ComboBox | Role::Slider | Role::CheckBox | Role::Button | Role::Label
         )
     }
 
     fn descendants(root: NodeId, nodes: &HashMap<NodeId, Node>) -> Vec<Node> {
         // Breadth-first so the returned order is the document order: the tap
-        // strip must read General, Appearance, Notch, Overlays, About.
+        // strip must read General, Agents & Watch, About.
         let mut found = Vec::new();
         let mut pending = std::collections::VecDeque::from([root]);
         while let Some(id) = pending.pop_front() {
@@ -473,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_accesskit_tree_exposes_ten_plus_named_controls() {
+    fn settings_accesskit_tree_exposes_the_three_tabs_and_every_control() {
         let snapshot = SettingsA11ySnapshot::from_settings(&Settings::default(), "General");
         let update = build_settings_tree(&snapshot);
         let nodes: HashMap<NodeId, Node> = update.nodes.iter().cloned().collect();
@@ -492,8 +446,8 @@ mod tests {
         let labels: Vec<&str> = tabs.iter().filter_map(|tab| tab.label()).collect();
         assert_eq!(
             labels,
-            vec!["General", "Appearance", "Notch", "Overlays", "About"],
-            "every tab is reachable from the window root"
+            TABS.to_vec(),
+            "every tab is reachable from the root"
         );
         assert_eq!(
             tabs.iter()
@@ -519,9 +473,10 @@ mod tests {
                 control.role()
             );
             let state = match control.role() {
-                Role::CheckBox => control.toggled().is_some(),
+                Role::CheckBox | Role::Label => {
+                    control.toggled().is_some() || control.value().is_some()
+                }
                 Role::Slider => control.numeric_value().is_some(),
-                Role::ComboBox | Role::TextInput => control.value().is_some(),
                 Role::Button => true,
                 other => panic!("unexpected interactive role {other:?}"),
             };
@@ -529,34 +484,29 @@ mod tests {
         }
 
         // The states come from the snapshot, not from a fixed literal.
-        let corner = controls
+        let pinned = controls
             .iter()
-            .find(|node| node.label() == Some("Rounded screen corners"))
-            .expect("corners checkbox");
-        assert_eq!(corner.toggled(), Some(Toggled::False));
+            .find(|node| node.label() == Some("Keep popover open"))
+            .expect("pin checkbox");
+        assert_eq!(pinned.toggled(), Some(Toggled::False));
 
         let snapshot = SettingsA11ySnapshot {
-            corners_enabled: true,
-            notch_mode: "smart",
+            pinned: true,
+            watch_enabled: true,
             theme_opacity: 0.5,
             ..snapshot
         };
         let updated = build_settings_tree(&snapshot);
         let nodes: HashMap<NodeId, Node> = updated.nodes.iter().cloned().collect();
         let all = descendants(ROOT_ID, &nodes);
-        let corner = all
+        let pinned = all
             .iter()
-            .find(|node| node.label() == Some("Rounded screen corners"))
-            .expect("corners checkbox after update");
-        assert_eq!(corner.toggled(), Some(Toggled::True));
-        let notch = all
-            .iter()
-            .find(|node| node.label() == Some("Notch mode"))
-            .expect("notch combo box");
-        assert_eq!(notch.value(), Some("smart"));
+            .find(|node| node.label() == Some("Keep popover open"))
+            .expect("pin checkbox after update");
+        assert_eq!(pinned.toggled(), Some(Toggled::True));
         let opacity = all
             .iter()
-            .find(|node| node.label() == Some("Theme opacity"))
+            .find(|node| node.label() == Some("Popover opacity"))
             .expect("opacity slider");
         assert_eq!(opacity.numeric_value(), Some(50.0));
     }
@@ -564,31 +514,23 @@ mod tests {
     #[test]
     fn settings_a11y_snapshot_mirrors_typed_settings() {
         let settings = Settings {
-            notch_mode: NotchMode::Peek,
-            theme_mode: ThemeMode::Adaptive,
+            quota_hidden_agents: vec!["kiro".into(), "qoder".into()],
+            quota_pinned: true,
+            quota_watch_enabled: true,
             theme_opacity: 0.25,
-            scale: 1.2,
             time_format_24h: true,
-            low_battery_threshold: 45,
-            volume_overlay_enabled: false,
-            brightness_overlay_enabled: true,
-            corners_enabled: true,
-            music_mode_enabled: false,
-            shelf_persist: true,
+            auto_update: true,
+            show_update_indicator: false,
             ..Settings::default()
         };
-        let snapshot = SettingsA11ySnapshot::from_settings(&settings, "Appearance");
-        assert_eq!(snapshot.active_tab, "Appearance");
-        assert_eq!(snapshot.notch_mode, "peek");
-        assert_eq!(snapshot.theme_mode, "adaptive");
+        let snapshot = SettingsA11ySnapshot::from_settings(&settings, "Agents & Watch");
+        assert_eq!(snapshot.active_tab, "Agents & Watch");
+        assert_eq!(snapshot.hidden_agents, 2);
+        assert!(snapshot.pinned);
+        assert!(snapshot.watch_enabled);
         assert_eq!(snapshot.theme_opacity, 0.25);
-        assert_eq!(snapshot.scale, 1.2);
         assert!(snapshot.time_24h);
-        assert_eq!(snapshot.low_battery, 45);
-        assert!(!snapshot.volume_hud);
-        assert!(snapshot.brightness_hud);
-        assert!(snapshot.corners_enabled);
-        assert!(!snapshot.music_mode);
-        assert!(snapshot.shelf_persist);
+        assert!(snapshot.auto_update);
+        assert!(!snapshot.show_update_indicator);
     }
 }
