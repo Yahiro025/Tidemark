@@ -26,9 +26,9 @@ use gpui::{
 
 use crate::model::geometry::Rect;
 use crate::model::quota::{
-    agent_arcs, detail_rows, evaluate_quota_watches, left_percent, taskbar_inline_limits,
-    visible_agents, QuotaAgent, QuotaArcs, QuotaInstant, QuotaSnapshot, QuotaState,
-    QuotaWatchEntry, QuotaWatchStatus, ResetClockMode,
+    agent_arcs, detail_rows, evaluate_quota_watches, left_percent, pace_line,
+    taskbar_inline_limits, visible_agents, QuotaAgent, QuotaArcs, QuotaInstant, QuotaSnapshot,
+    QuotaState, QuotaWatchEntry, QuotaWatchStatus, ResetClockMode,
 };
 use crate::model::taskbar::{
     fit_taskbar_stack, strip_layout, taskbar_idle_hidden, Alignment, Interaction, Orientation,
@@ -68,6 +68,10 @@ const LIST_PAD: f32 = 4.0; // top and bottom
 const HERO_MARGIN: f32 = 8.0;
 const HERO_PAD_Y: f32 = 14.0;
 const HERO_HEAD_H: f32 = 52.0;
+/// The pace verdict's own air and line: one 11.5 px verdict between the head
+/// and the breakdown, counted by `hero_height` exactly when painted.
+pub(crate) const PACE_MT: f32 = 8.0;
+pub(crate) const PACE_H: f32 = 16.0;
 const HERO_ROWS_MT: f32 = 12.0;
 const HERO_ROWS_PT: f32 = 10.0;
 const HERO_DIVIDER: f32 = 1.0;
@@ -896,6 +900,9 @@ fn hero_height(state: &PillState) -> f32 {
     let mut height = HERO_PAD_Y * 2.0 + HERO_HEAD_H + 2.0;
     if let Some(agent) = state.inspected() {
         let rows = detail_rows(agent, state.now, state.clock_mode);
+        if pace_line(agent, &rows, state.now).is_some() {
+            height += PACE_MT + PACE_H;
+        }
         if !rows.is_empty() {
             height += HERO_ROWS_MT + HERO_DIVIDER + HERO_ROWS_PT + metric_block_height(&rows);
         }
@@ -2594,6 +2601,114 @@ mod tests {
         assert!(rows[1].used.is_none());
         assert!(!popover::metric_row_stacks(&rows[1]));
         assert!((metric_block_height(&rows) - (2.0 * METRIC_H + METRIC_GAP)).abs() < 0.01);
+    }
+
+    /// One Ok 5h window at 14% with 15720 s to its reset judges RunsOut, so the
+    /// hero paints the pace line. `state.now` is 1_700_000_000 and the reset is
+    /// 2023-11-15T02:35:20Z, exactly 15720 s later.
+    fn pace_state() -> PillState {
+        let mut state = six_visible();
+        state.now = QuotaInstant::from_unix(1_700_000_000);
+        state.selected_id = Some("claude".to_string());
+        let claude = state
+            .agents
+            .iter_mut()
+            .find(|agent| agent.id == "claude")
+            .expect("claude");
+        claude.state = QuotaState::Ok;
+        claude.used = Some(14.0);
+        claude.buckets = vec![QuotaWindow {
+            label: "5h".into(),
+            used: 14.0,
+        }];
+        claude.reset_5h = Some("2023-11-15T02:35:20Z".to_string());
+        state
+    }
+
+    #[test]
+    fn the_pace_line_adds_exactly_its_own_height_to_the_hero() {
+        let paced = pace_state();
+        let agent = paced.inspected().expect("claude");
+        let rows = detail_rows(agent, paced.now, paced.clock_mode);
+        assert!(pace_line(agent, &rows, paced.now).is_some());
+        let tall = hero_height(&paced);
+        // Stale, untouched, and unknown-window readings paint no line: the
+        // hero falls back to the same base height in each case.
+        let mut stale = paced.clone();
+        stale
+            .agents
+            .iter_mut()
+            .find(|agent| agent.id == "claude")
+            .expect("claude")
+            .state = QuotaState::Stale;
+        let mut unused = paced.clone();
+        {
+            let claude = unused
+                .agents
+                .iter_mut()
+                .find(|agent| agent.id == "claude")
+                .expect("claude");
+            claude.used = Some(0.0);
+            claude.buckets = vec![QuotaWindow {
+                label: "5h".into(),
+                used: 0.0,
+            }];
+        }
+        let mut unknown = paced.clone();
+        unknown
+            .agents
+            .iter_mut()
+            .find(|agent| agent.id == "claude")
+            .expect("claude")
+            .buckets = vec![QuotaWindow {
+            label: "Plan credits".into(),
+            used: 14.0,
+        }];
+        for flat in [&stale, &unused, &unknown] {
+            let agent = flat.inspected().expect("claude");
+            let rows = detail_rows(agent, flat.now, flat.clock_mode);
+            assert!(pace_line(agent, &rows, flat.now).is_none());
+            assert!(
+                (tall - hero_height(flat) - (PACE_MT + PACE_H)).abs() < 0.01,
+                "paced hero {tall} vs unpaced {}",
+                hero_height(flat)
+            );
+        }
+    }
+
+    #[test]
+    fn the_pace_line_grows_the_whole_popover_with_the_hero() {
+        let paced = pace_state();
+        // Untouched usage judges nothing but keeps the Ok rows and list, so
+        // the card differs by the pace line alone. (Stale would also add a
+        // list subline, which is a different band.)
+        let mut flat = paced.clone();
+        {
+            let claude = flat
+                .agents
+                .iter_mut()
+                .find(|agent| agent.id == "claude")
+                .expect("claude");
+            claude.used = Some(0.0);
+            claude.buckets = vec![QuotaWindow {
+                label: "5h".into(),
+                used: 0.0,
+            }];
+        }
+        assert!((popover_height(&paced) - popover_height(&flat) - (PACE_MT + PACE_H)).abs() < 0.01);
+    }
+
+    #[gpui::test]
+    async fn opening_the_popover_on_a_paced_agent_paints_without_panicking(
+        cx: &mut TestAppContext,
+    ) {
+        // A real drawn frame through the hero with its pace line and the new
+        // `% left` row cells: a panic in the painter fails the test.
+        let (pill, cx) = cx.add_window_view(|_, _| TaskbarPill::new(pace_state()));
+        cx.update(|window, cx| {
+            pill.update(cx, |pill, cx| pill.set_expanded(true, cx));
+            let _ = window.draw(cx);
+        });
     }
 
     #[test]

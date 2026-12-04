@@ -13,9 +13,9 @@ use gpui::{
 };
 
 use crate::model::quota::{
-    agent_name, detail_rows, last_verified_label, left_percent, popover_footer_label,
-    primary_row_for, reading_age_label, row_subline, QuotaAgent, QuotaInstant, QuotaState,
-    QuotaWatchStatus, ResetClockMode, ResetCreditStatus,
+    agent_name, detail_rows, last_verified_label, left_percent, pace_line, popover_footer_label,
+    primary_row_for, reading_age_label, row_subline, PaceTone, QuotaAgent, QuotaInstant,
+    QuotaState, QuotaWatchStatus, ResetClockMode, ResetCreditStatus,
 };
 use crate::model::theme;
 use crate::ui::marks::{agent_mark, icon, INK, INK_DARK};
@@ -37,8 +37,16 @@ const READING_W: f32 = super::meter::LIGHT_METER_W + 8.0 + PCT_W;
 /// One hero meter row's label column: every grouped window (`5h`, `Week`) and
 /// every short ungrouped label shares the meter's line.
 const HERO_LABEL_W: f32 = 82.0;
-/// A hero row's right-aligned percent.
-const HERO_PCT_W: f32 = 36.0;
+/// A hero row's right-aligned percent cell: the value plus muted `left`.
+/// Measured with PIL over tidemark-native/assets/fonts at the exact sizes
+/// and weights: `100%` at 11.5 px Inter SemiBold is 31.59 px, `left` at
+/// 10.5 px Inter Regular is 15.62 px, plus the 3 px gap is 50.21 px, so 52 px
+/// leaves under 2 px of slack. The reset column keeps the rest: hero content
+/// is 376 px (428 card minus 2 outer border, 16 body padding, 2 hero border,
+/// 32 hero padding) minus 82 label, 8, 118 meter, 8, 52 pct and 8 gaps, which
+/// leaves 100 px flat and 90 px grouped (10 px indent) against the widest
+/// stripped reset `30 May 10:46 AM` at 10.5 px Inter Regular (87.04 px).
+const HERO_PCT_W: f32 = 52.0;
 /// The odometer's digit cell. Inter's tabular figure at 25 px advances 15 px,
 /// and the half pixel of slack keeps `100%` from clipping or touching.
 const DIGIT_W: f32 = 15.5;
@@ -970,9 +978,12 @@ impl TaskbarPill {
                             self.state.ticker_t.active(now_ms),
                         ))
                         .child(
+                            // One phrase with the number: 13 px body ink, so
+                            // `85% left` reads whole. Still inside the 52 px
+                            // head: name line 13 + 3 gap + 30 number line.
                             div()
-                                .text_size(px(12.0))
-                                .text_color(rgb(theme::CARD_DARK_MUTED))
+                                .text_size(px(13.0))
+                                .text_color(rgb(theme::CARD_DARK_INK_BODY))
                                 .child("left"),
                         )
                         .when(agent.state == QuotaState::Stale, |element| {
@@ -1063,6 +1074,29 @@ impl TaskbarPill {
             // counts the same wrapped lines, so nothing is cut in practice.
             .overflow_hidden()
             .child(head);
+        // One pace verdict under the head: the same call and inputs the height
+        // model counts, so the card never clips it or leaves a gap. GPUI only
+        // ellipsizes text laid out at a definite width, hence w_full.
+        if let Some(line) = pace_line(agent, &rows, self.state.now) {
+            let tone = match line.tone {
+                PaceTone::Ok => theme::DARK_OK,
+                PaceTone::Warn => theme::DARK_AMBER,
+                PaceTone::Danger => theme::DARK_RED,
+            };
+            card = card.child(
+                div()
+                    .mt(px(super::PACE_MT))
+                    .h(px(super::PACE_H))
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_shrink_0()
+                    .text_size(px(11.5))
+                    .text_color(rgb(tone))
+                    .truncate()
+                    .whitespace_nowrap()
+                    .child(line.text),
+            );
+        }
 
         if !rows.is_empty() {
             let groups = group_metric_rows(&rows);
@@ -1270,11 +1304,28 @@ impl TaskbarPill {
                 div()
                     .w(px(HERO_PCT_W))
                     .flex_shrink_0()
-                    .text_right()
-                    .text_size(px(11.5))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::CARD_DARK_INK_STRONG))
-                    .child(row.value.clone()),
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .justify_end()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(11.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::CARD_DARK_INK_STRONG))
+                            .child(row.value.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme::CARD_DARK_CAPTION))
+                            .child("left"),
+                    ),
             );
         if let Some(reset) = row.reset.clone() {
             meter_line = meter_line.child(
@@ -1966,6 +2017,7 @@ mod tests {
                 .unwrap_or_else(|| "40447".to_string()),
             reset: None,
             reset_clock: None,
+            reset_at: None,
         }
     }
 
@@ -2189,9 +2241,12 @@ mod tests {
             inner - fixed
         );
         // The hero's shared line still leaves room for a full reset sentence.
-        let hero_inner = crate::ui::taskbar::POPOVER_W - 2.0 - 32.0;
+        // Hero content is the card minus its own border and padding on top of
+        // the outer border and body padding: 428 - 2 - 16 - 2 - 32 = 376.
+        let hero_inner = crate::ui::taskbar::POPOVER_W - 2.0 - 16.0 - 2.0 - 32.0;
         let hero_fixed = HERO_LABEL_W + 8.0 + meter_w + 8.0 + HERO_PCT_W + 8.0;
-        assert!(hero_inner - hero_fixed >= 110.0);
+        // Grouped rows indent 10 px, so the grouped reset column is tightest.
+        assert!(hero_inner - hero_fixed - 10.0 >= 87.1);
         // A failed row's reason gets the same inner width minus its label
         // column and gap: definite, so overlong reasons ellipsize. Still
         // positive on a compact card.
@@ -2227,5 +2282,36 @@ mod tests {
         assert!(crate::model::quota::row_subline(&failed, now).is_some());
         assert_eq!(row_extra_height(&failed, now), 0.0);
         assert_eq!(row_extra_height(&QuotaAgent::waiting("codex"), now), 0.0);
+    }
+
+    #[test]
+    fn the_hero_pct_cell_fits_100_percent_left_and_keeps_the_reset_column() {
+        // Widths measured with PIL (`ImageFont.truetype(path).getlength`)
+        // over tidemark-native/assets/fonts at the painted sizes and weights:
+        // `100%` at 11.5 px SemiBold is 31.59, `left` at 10.5 px Regular is
+        // 15.62, plus the 3 px gap is 50.21. The widest stripped reset is
+        // `30 May 10:46 AM` at 10.5 px Regular at 87.04 px; countdowns top out
+        // near `23h 59m` at 43.99 px, so the wall date rules.
+        use crate::ui::taskbar::meter::{
+            SEGMENTS as METER_SEGMENTS, SEGMENT_GAP as METER_GAP, SEGMENT_W as METER_W,
+        };
+        let meter_w = METER_SEGMENTS as f32 * METER_W + (METER_SEGMENTS - 1) as f32 * METER_GAP;
+        assert_eq!(meter_w, 118.0);
+        let pct_cell = HERO_PCT_W;
+        assert!(
+            pct_cell >= 50.3,
+            "pct cell {pct_cell} px must hold `100% left` at 50.21 px"
+        );
+        // Hero content: 428 card minus 2 outer border, 16 body padding,
+        // 2 hero border and 32 hero padding. A row is indent (0 flat, 10
+        // grouped) + 82 label + 8 + 118 meter + 8 + pct + 8 + reset.
+        let hero_inner = crate::ui::taskbar::POPOVER_W - 2.0 - 16.0 - 2.0 - 32.0;
+        assert_eq!(hero_inner, 376.0);
+        let reset_flat = hero_inner - (HERO_LABEL_W + 8.0 + meter_w + 8.0 + HERO_PCT_W + 8.0);
+        let reset_grouped = reset_flat - 10.0;
+        assert!(
+            reset_grouped >= 87.1,
+            "grouped reset column {reset_grouped} px must hold 87.04 px"
+        );
     }
 }

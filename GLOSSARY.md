@@ -35,6 +35,9 @@ A local signal that a provider just completed work, prompting a single-provider 
 **Reading age**:
 Elapsed time since a quota snapshot was observed by its provider or local source. Re-reading an unchanged cache never resets reading age.
 
+**Pace line**:
+The one-line judgment under the hero card head that compares usage so far with an even spend to the reset, where burn rate 1.0 means the budget lasts exactly to the window end. It names the most constraining judged window, and stays absent when no window can be judged.
+
 ### Surfaces and Placement
 
 **Seam**:

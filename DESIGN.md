@@ -79,7 +79,7 @@ Warm cream is the reading surface. Slate water reads healthy until amber or red.
 - **Selection:** slate `#5b717f` underline under the selected mark.
 - **Control hover:** warm wash `#f2efec`.
 - **Track:** `#e2e0dd` for an empty ring; stone `#bbb5ae` for a failed ring.
-- **Hero card:** charcoal `#24272a`, with mist `#8ba8b6` for healthy usage.
+- **Hero card:** charcoal `#24272a`, with mist `#8ba8b6` for healthy usage. The pace line uses the dark card ok, amber and red tokens for its tone.
 
 **The Usage Colour Rule.** Slate, amber and red encode measured usage at the 70% and 90% thresholds. Agent artwork keeps its own identity colours, so a mark's colour does not imply quota health. A failed agent keeps a dim stone track and adds one small red dot, never a full ring.
 
@@ -128,7 +128,7 @@ Arc length is remaining headroom, while the band colour still grades consumption
 
 ### Popover
 
-The popover names the selected agent, shows the dark hero card with its large percent left, then one flat row per agent: label, meter, percent left and reset on the right. The hero pairs the countdown with the exact reset time. The footer says `Just checked` while the newest reading is under a minute old, then `Checked Nm ago` under an hour and `Checked Nh ago` beyond. There is no global failure count; a failed row explains itself.
+The popover names the selected agent, shows the dark hero card with its large percent left, then one flat row per agent: label, meter, percent left and reset on the right. The hero head prints `N% left` with `left` at 13 px body ink, and each hero meter row prints `N% left` plus its reset on the right: the countdown, or the wall time when the clock setting is on. Directly under the head sits a one-line pace line, 8 px below the head and 16 px high, set at 11.5 px in the dark card ok, amber or red tone with ellipsis when long, and absent when no window can be judged. The hero pairs the countdown with the exact reset time. The footer says `Just checked` while the newest reading is under a minute old, then `Checked Nm ago` under an hour and `Checked Nh ago` beyond. There is no global failure count; a failed row explains itself.
 
 ### Motion
 

@@ -1006,6 +1006,8 @@ pub struct QuotaMetricRow {
     pub value: String,
     pub reset: Option<String>,
     pub reset_clock: Option<String>,
+    /// The instant behind `reset`; None when only text is known.
+    pub reset_at: Option<QuotaInstant>,
 }
 
 /// The detail card's rows for `mode`, in the reference's order.
@@ -1061,6 +1063,7 @@ pub fn detail_rows(
                     value,
                     reset: reset_text(instant, detail.reset_text.as_deref()),
                     reset_clock: instant.map(|at| wall_clock(at, now)),
+                    reset_at: instant,
                 }
             })
             .collect();
@@ -1085,6 +1088,7 @@ pub fn detail_rows(
                     value: format!("{}%", left_percent(window.used)),
                     reset: reset_text(instant, fallback),
                     reset_clock: instant.map(|at| wall_clock(at, now)),
+                    reset_at: instant,
                 }
             })
             .collect();
@@ -1102,6 +1106,7 @@ pub fn detail_rows(
                 value: used.map_or("—".to_string(), |used| format!("{}%", left_percent(used))),
                 reset: reset_text(instant, None),
                 reset_clock: instant.map(|at| wall_clock(at, now)),
+                reset_at: instant,
             }];
         }
     }
@@ -1116,6 +1121,7 @@ pub fn detail_rows(
             value: format!("{}%", left_percent(used)),
             reset: reset_text(instant, agent.reset_label.as_deref()),
             reset_clock: instant.map(|at| wall_clock(at, now)),
+            reset_at: instant,
         }];
     }
 
@@ -1126,6 +1132,7 @@ pub fn detail_rows(
             value: text.to_string(),
             reset: None,
             reset_clock: None,
+            reset_at: None,
         }];
     }
 
@@ -1147,6 +1154,212 @@ pub fn primary_row_for<'a>(
             .iter()
             .find(|row| row.used.map(clamp_percent) == Some(used)),
         None => rows.iter().find(|row| row.reset.is_some()),
+    }
+}
+
+// MARK: Pace
+
+/// A window calendar span in seconds, from the row label. Grouped labels read
+/// the window part (`Gemini Models / Week` reads as week). Anything without a
+/// known window (`Plan credits`, a `Weekly` group header) has no pace.
+fn span_secs(label: &str) -> Option<i64> {
+    const OVER_31_DAYS: f64 = 31.0 * 86_400.0;
+    let window = label
+        .rsplit(" / ")
+        .next()
+        .unwrap_or(label)
+        .trim()
+        .to_ascii_lowercase();
+    match window.as_str() {
+        "week" | "weekly" => Some(604_800),
+        "day" | "daily" => Some(86_400),
+        "month" | "monthly" => Some(2_592_000),
+        _ => {
+            let (digits, factor) = window
+                .strip_suffix('h')
+                .map(|digits| (digits, 3_600.0))
+                .or_else(|| window.strip_suffix('m').map(|digits| (digits, 60.0)))?;
+            let value: f64 = digits.parse().ok()?;
+            if !value.is_finite() || value <= 0.0 || value * factor > OVER_31_DAYS {
+                return None;
+            }
+            Some((value * factor).round() as i64)
+        }
+    }
+}
+
+/// Where one judged window lands against an even spend to its reset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pace {
+    Spent,
+    Lasts { spare: u32 },
+    Tight,
+    RunsOut { in_secs: i64, early_secs: i64 },
+}
+
+/// One judged row: its verdict, its projected spend for ties, how long the
+/// operator would sit locked out, and the countdown it was judged against.
+struct Judged {
+    pace: Pace,
+    projected: Option<f64>,
+    blackout: i64,
+    left_secs: i64,
+}
+
+/// Burns a row window against an even spend to its reset, the SRE burn rate
+/// idea where 1.0 lasts exactly to the end. None when the row says nothing
+/// about pace: no countdown, a full window away, an untouched window, noise
+/// under 5% of the span, or no percentage at all.
+///
+/// Each reader returns one reset instant at which the whole window empties
+/// (Codex `reset_at` beside `limit_window_seconds`, OpenCode `resetsAt`), so
+/// the window began one span before it. A provider that slid its readout
+/// would read pessimistic here. `month` is 30 d while billing months run 28
+/// to 31, so a verdict within a few percent of the 90 or 105 line can flip.
+fn window_pace(used: f64, span: i64, left_secs: i64) -> Option<Judged> {
+    if left_secs <= 0 || left_secs > span {
+        return None;
+    }
+    let used = clamp_percent(used);
+    let whole = whole_percent(used);
+    if whole == 0 {
+        return None;
+    }
+    if whole >= 100 {
+        return Some(Judged {
+            pace: Pace::Spent,
+            projected: None,
+            blackout: left_secs,
+            left_secs,
+        });
+    }
+    let elapsed = span - left_secs;
+    if elapsed * 20 < span {
+        return None;
+    }
+    let projected = used * span as f64 / elapsed as f64;
+    if projected <= 90.0 {
+        return Some(Judged {
+            pace: Pace::Lasts {
+                spare: (100.0 - projected).round() as u32,
+            },
+            projected: Some(projected),
+            blackout: 0,
+            left_secs,
+        });
+    }
+    if projected <= 105.0 {
+        return Some(Judged {
+            pace: Pace::Tight,
+            projected: Some(projected),
+            blackout: 0,
+            left_secs,
+        });
+    }
+    let in_secs = (elapsed as f64 * (100.0 - used) / used).round() as i64;
+    Some(Judged {
+        pace: Pace::RunsOut {
+            in_secs,
+            early_secs: left_secs - in_secs,
+        },
+        projected: Some(projected),
+        blackout: left_secs - in_secs,
+        left_secs,
+    })
+}
+
+/// The pace line colour: headroom, watch, or about to run dry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaceTone {
+    Ok,
+    Warn,
+    Danger,
+}
+
+/// The hero card one line pace verdict.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaceLine {
+    pub text: String,
+    pub tone: PaceTone,
+}
+
+/// The hero card pace line: the judged window with the longest lockout, or
+/// the fullest projected spend when nothing locks out. Ties keep the first
+/// row. None when the agent is not Ok, or when no row carries both a
+/// percentage and a reset instant.
+pub fn pace_line(
+    agent: &QuotaAgent,
+    rows: &[QuotaMetricRow],
+    now: QuotaInstant,
+) -> Option<PaceLine> {
+    if agent.state != QuotaState::Ok {
+        return None;
+    }
+    let mut best: Option<(&QuotaMetricRow, Judged)> = None;
+    for row in rows {
+        let (Some(used), Some(reset_at)) = (row.used, row.reset_at) else {
+            continue;
+        };
+        let judged = span_secs(&row.label)
+            .and_then(|span| window_pace(used, span, reset_at.unix - now.unix));
+        let Some(judged) = judged else { continue };
+        let take = match &best {
+            None => true,
+            Some((_, current)) if judged.blackout > current.blackout => true,
+            Some((_, current))
+                if judged.blackout == 0
+                    && current.blackout == 0
+                    && judged.projected.unwrap_or(0.0) > current.projected.unwrap_or(0.0) =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if take {
+            best = Some((row, judged));
+        }
+    }
+    let (row, judged) = best?;
+    let label = row.label.trim();
+    let at = |secs: i64| QuotaInstant::from_unix(now.unix + secs);
+    match judged.pace {
+        Pace::Spent => Some(PaceLine {
+            text: format!("{label} \u{00b7} spent until it resets"),
+            tone: PaceTone::Danger,
+        }),
+        Pace::Lasts { spare } => Some(PaceLine {
+            text: format!("{label} \u{00b7} on pace, ~{spare}% spare at reset"),
+            tone: PaceTone::Ok,
+        }),
+        Pace::Tight => Some(PaceLine {
+            text: format!("{label} \u{00b7} on pace, uses it all by reset"),
+            tone: PaceTone::Ok,
+        }),
+        Pace::RunsOut {
+            in_secs,
+            early_secs,
+        } => {
+            let early = countdown_text(at(early_secs), now);
+            if in_secs < 120 {
+                Some(PaceLine {
+                    text: format!("{label} \u{00b7} about to run out, {early} before reset"),
+                    tone: PaceTone::Danger,
+                })
+            } else {
+                let tone = if in_secs * 4 < judged.left_secs {
+                    PaceTone::Danger
+                } else {
+                    PaceTone::Warn
+                };
+                Some(PaceLine {
+                    text: format!(
+                        "{label} \u{00b7} empty in {}, {early} before reset",
+                        countdown_text(at(in_secs), now)
+                    ),
+                    tone,
+                })
+            }
+        }
     }
 }
 
@@ -2136,6 +2349,7 @@ mod tests {
                 value: "8%".to_string(),
                 reset: None,
                 reset_clock: None,
+                reset_at: None,
             },
             QuotaMetricRow {
                 label: "Week".to_string(),
@@ -2143,6 +2357,7 @@ mod tests {
                 value: "22%".to_string(),
                 reset: Some("resets in 3h".to_string()),
                 reset_clock: None,
+                reset_at: None,
             },
         ];
         let mut devin = QuotaAgent::waiting("devin");
@@ -2195,6 +2410,374 @@ mod tests {
         assert_eq!(
             row_subline(&bare, now).as_deref(),
             Some("Stale \u{00b7} showing last verified reading")
+        );
+    }
+
+    /// A row with `used` and a reset `reset_in_secs` after `now_unix`.
+    fn paced(label: &str, used: f64, reset_in_secs: i64, now_unix: i64) -> QuotaMetricRow {
+        QuotaMetricRow {
+            label: label.to_string(),
+            used: Some(used),
+            value: format!("{}%", left_percent(used)),
+            reset: None,
+            reset_clock: None,
+            reset_at: Some(QuotaInstant::from_unix(now_unix + reset_in_secs)),
+        }
+    }
+
+    fn ok_agent(id: &str) -> QuotaAgent {
+        let mut agent = QuotaAgent::waiting(id);
+        agent.state = QuotaState::Ok;
+        agent
+    }
+
+    #[test]
+    fn pace_span_reads_the_window_part_and_rejects_the_rest() {
+        for (label, expected) in [
+            ("5h", Some(18_000)),
+            ("Week", Some(604_800)),
+            ("week", Some(604_800)),
+            ("Weekly", Some(604_800)),
+            ("day", Some(86_400)),
+            ("month", Some(2_592_000)),
+            ("24h", Some(86_400)),
+            ("90m", Some(5_400)),
+            ("1.5h", Some(5_400)),
+            ("Gemini Models / Week", Some(604_800)),
+            ("Weekly \u{00b7} Fable", None),
+            ("Plan credits", None),
+            ("0h", None),
+            ("abc", None),
+            ("32d", None),
+            ("800h", None),
+        ] {
+            assert_eq!(span_secs(label), expected, "{label}");
+        }
+        // 744h is exactly 31 days so it passes; one hour more does not.
+        assert_eq!(span_secs("744h"), Some(2_678_400));
+        assert_eq!(span_secs("745h"), None);
+    }
+
+    #[test]
+    fn pace_skips_rows_it_cannot_judge() {
+        let span = 18_000;
+        // A past reset or a reset past the span says nothing.
+        assert!(window_pace(14.0, span, 0).is_none());
+        assert!(window_pace(14.0, span, -60).is_none());
+        assert!(window_pace(14.0, span, span + 1).is_none());
+        // Untouched windows say nothing: 0.4 rounds to a whole 0.
+        assert!(window_pace(0.0, span, 15_720).is_none());
+        assert!(window_pace(0.4, span, 15_720).is_none());
+        // Noise under 5% of the span: elapsed 100, 100 * 20 < 18000.
+        assert!(window_pace(50.0, span, span - 100).is_none());
+    }
+
+    #[test]
+    fn pace_verdicts_match_the_contract() {
+        let now = QuotaInstant::from_unix(1_700_000_000);
+        let agent = ok_agent("codex");
+        let line = |rows: &[QuotaMetricRow]| pace_line(&agent, rows, now).expect("line");
+
+        // 5h at 14% with 262m left: elapsed 38m, projected 14*300/38 = 110.5.
+        // in = round(2280*86/14) = 14006 (3h 53m), early = 15720-14006 = 1714
+        // (29m). Warn: 14006*4 = 56024 > 15720.
+        let judged = window_pace(14.0, 18_000, 15_720).expect("judged");
+        assert_eq!(
+            judged.pace,
+            Pace::RunsOut {
+                in_secs: 14_006,
+                early_secs: 1_714
+            }
+        );
+        assert_eq!(judged.blackout, 1_714);
+        let said = line(&[paced("5h", 14.0, 15_720, now.unix)]);
+        assert_eq!(said.text, "5h \u{00b7} empty in 3h 53m, 29m before reset");
+        assert_eq!(said.tone, PaceTone::Warn);
+
+        // Week at 15% with 155h left: elapsed 13h, projected
+        // 15*168/13 = 193.8. in = round(46800*85/15) = 265200 (3d 1h),
+        // early = 558000-265200 = 292800 (3d 9h). Warn: 265200*4 > 558000.
+        let judged = window_pace(15.0, 604_800, 558_000).expect("judged");
+        assert_eq!(
+            judged.pace,
+            Pace::RunsOut {
+                in_secs: 265_200,
+                early_secs: 292_800
+            }
+        );
+        let said = line(&[paced("Week", 15.0, 558_000, now.unix)]);
+        assert_eq!(
+            said.text,
+            "Week \u{00b7} empty in 3d 1h, 3d 9h before reset"
+        );
+        assert_eq!(said.tone, PaceTone::Warn);
+
+        // Week at 20% with 3d left: elapsed 4d, projected 20*7/4 = 35.0,
+        // spare round(100-35) = 65.
+        let judged = window_pace(20.0, 604_800, 259_200).expect("judged");
+        assert_eq!(judged.pace, Pace::Lasts { spare: 65 });
+        let said = line(&[paced("Week", 20.0, 259_200, now.unix)]);
+        assert_eq!(said.text, "Week \u{00b7} on pace, ~65% spare at reset");
+        assert_eq!(said.tone, PaceTone::Ok);
+
+        // 5h at 50% with 2.5h left: elapsed 2.5h, projected 50*5/2.5 = 100.
+        let judged = window_pace(50.0, 18_000, 9_000).expect("judged");
+        assert_eq!(judged.pace, Pace::Tight);
+        assert_eq!(judged.blackout, 0);
+        let said = line(&[paced("5h", 50.0, 9_000, now.unix)]);
+        assert_eq!(said.text, "5h \u{00b7} on pace, uses it all by reset");
+        assert_eq!(said.tone, PaceTone::Ok);
+
+        // A spent window locks out the full countdown.
+        let judged = window_pace(100.0, 18_000, 9_000).expect("judged");
+        assert_eq!(judged.pace, Pace::Spent);
+        assert_eq!(judged.blackout, 9_000);
+        let said = line(&[paced("5h", 100.0, 9_000, now.unix)]);
+        assert_eq!(said.text, "5h \u{00b7} spent until it resets");
+        assert_eq!(said.tone, PaceTone::Danger);
+
+        // 5h at 99% with 2.5h left: elapsed 2.5h, projected 99*2 = 198.
+        // in = round(9000*1/99) = 91 < 120, early = 9000-91 = 8909 (2h 28m).
+        let judged = window_pace(99.0, 18_000, 9_000).expect("judged");
+        assert_eq!(
+            judged.pace,
+            Pace::RunsOut {
+                in_secs: 91,
+                early_secs: 8_909
+            }
+        );
+        let said = line(&[paced("5h", 99.0, 9_000, now.unix)]);
+        assert_eq!(
+            said.text,
+            "5h \u{00b7} about to run out, 2h 28m before reset"
+        );
+        assert_eq!(said.tone, PaceTone::Danger);
+    }
+
+    #[test]
+    fn pace_selection_prefers_the_longest_lockout() {
+        let now = QuotaInstant::from_unix(1_700_000_000);
+        let agent = ok_agent("codex");
+        let line = |rows: &[QuotaMetricRow]| pace_line(&agent, rows, now).expect("line");
+
+        // Spent (blackout 200000) beats RunsOut (blackout 1714).
+        let said = line(&[
+            paced("5h", 14.0, 15_720, now.unix),
+            paced("Week", 100.0, 200_000, now.unix),
+        ]);
+        assert_eq!(said.text, "Week \u{00b7} spent until it resets");
+
+        // Larger blackout wins even when its `in` is later: week early 292800
+        // with in 265200 beats 5h early 6825 with in 2235.
+        let said = line(&[
+            paced("5h", 80.0, 9_060, now.unix),
+            paced("Week", 15.0, 558_000, now.unix),
+        ]);
+        assert_eq!(
+            said.text,
+            "Week \u{00b7} empty in 3d 1h, 3d 9h before reset"
+        );
+
+        // All Lasts picks the fullest projected spend: day 60.0 beats week 35.
+        let said = line(&[
+            paced("Week", 20.0, 259_200, now.unix),
+            paced("Day", 30.0, 43_200, now.unix),
+        ]);
+        assert_eq!(said.text, "Day \u{00b7} on pace, ~40% spare at reset");
+
+        // Ties keep the first row: same span, spend and countdown.
+        let said = line(&[
+            paced("week", 20.0, 259_200, now.unix),
+            paced("Weekly", 20.0, 259_200, now.unix),
+        ]);
+        assert_eq!(said.text, "week \u{00b7} on pace, ~65% spare at reset");
+    }
+
+    #[test]
+    fn pace_needs_an_ok_agent_with_a_judged_row() {
+        let now = QuotaInstant::from_unix(1_700_000_000);
+        let rows = vec![paced("5h", 14.0, 15_720, now.unix)];
+        for state in [QuotaState::Stale, QuotaState::Failed, QuotaState::Waiting] {
+            let mut agent = ok_agent("codex");
+            agent.state = state;
+            assert!(pace_line(&agent, &rows, now).is_none(), "{state:?}");
+        }
+        let agent = ok_agent("codex");
+        // No rows, or rows with no percentage, no instant, or no window.
+        assert!(pace_line(&agent, &[], now).is_none());
+        assert!(pace_line(
+            &agent,
+            &[QuotaMetricRow {
+                label: "5h".to_string(),
+                used: None,
+                value: "n/a".to_string(),
+                reset: None,
+                reset_clock: None,
+                reset_at: Some(QuotaInstant::from_unix(now.unix + 15_720)),
+            }],
+            now
+        )
+        .is_none());
+        assert!(pace_line(
+            &agent,
+            &[QuotaMetricRow {
+                label: "5h".to_string(),
+                used: Some(14.0),
+                value: "86%".to_string(),
+                reset: None,
+                reset_clock: None,
+                reset_at: None,
+            }],
+            now
+        )
+        .is_none());
+        assert!(pace_line(
+            &agent,
+            &[paced("Plan credits", 33.0, 15_720, now.unix)],
+            now
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn detail_rows_fills_reset_at_for_bucket_and_detail_rows() {
+        let snapshot = agents(ALL_11);
+        let now = instant("2026-12-01T16:00:00Z");
+        // Opendesign has two windows and a 5h reset but no details: the 5h
+        // row carries the instant, the week row carries none.
+        let opendesign = agent(&snapshot, "opendesign");
+        let rows = detail_rows(opendesign, now, ResetClockMode::Countdown);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].label, "5h");
+        assert_eq!(rows[0].reset_at, Some(instant("2026-12-01T15:00:00Z")));
+        assert_eq!(rows[1].label, "Week");
+        assert_eq!(rows[1].reset_at, None);
+        // Claude details carry their own instants per row.
+        let claude = agent(&snapshot, "claude");
+        let rows = detail_rows(claude, now, ResetClockMode::Countdown);
+        let session = rows
+            .iter()
+            .find(|row| row.label == "Session")
+            .expect("session row");
+        assert_eq!(session.used, Some(42.0));
+        assert_eq!(session.reset_at, Some(instant("2026-12-01T17:30:00Z")));
+    }
+
+    #[test]
+    fn pace_prints_the_full_grouped_label() {
+        // `span_secs` still reads the window part (`Week` = 604800), but the
+        // line prints the full row label so two groups sharing a window stay
+        // apart. Same spend as the plain week RunsOut: projected 193.8,
+        // in 265200 (3d 1h), early 292800 (3d 9h), Warn (265200*4 >= 558000).
+        let now = QuotaInstant::from_unix(1_700_000_000);
+        let agent = ok_agent("codex");
+        let rows = vec![paced("Gemini Models / Week", 15.0, 558_000, now.unix)];
+        let said = pace_line(&agent, &rows, now).expect("line");
+        assert_eq!(
+            said.text,
+            "Gemini Models / Week \u{00b7} empty in 3d 1h, 3d 9h before reset"
+        );
+        assert_eq!(said.tone, PaceTone::Warn);
+    }
+
+    #[test]
+    fn pace_edges_hold_at_the_boundaries() {
+        // Elapsed exactly 5% of the span is judged: elapsed 500,
+        // 500 * 20 = 10000 which is not below the span. Projected
+        // 10*10000/500 = 200, in = round(500*90/10) = 4500,
+        // early = 9500-4500 = 5000. One second less left is noise.
+        assert_eq!(
+            window_pace(10.0, 10_000, 9_500).map(|judged| judged.pace),
+            Some(Pace::RunsOut {
+                in_secs: 4_500,
+                early_secs: 5_000
+            })
+        );
+        assert!(window_pace(10.0, 10_000, 9_501).is_none());
+        // The whole span left means nothing elapsed; past it means stale.
+        assert!(window_pace(10.0, 10_000, 10_000).is_none());
+        assert!(window_pace(10.0, 10_000, 10_001).is_none());
+        // Projected exactly 90 is Lasts with spare round(100-90) = 10;
+        // exactly 105 is Tight; 105.25 runs out with in = round(231600/42.1)
+        // = 5501 and early = 6000-5501 = 499.
+        assert_eq!(
+            window_pace(45.0, 10_000, 5_000).map(|judged| judged.pace),
+            Some(Pace::Lasts { spare: 10 })
+        );
+        assert_eq!(
+            window_pace(42.0, 10_000, 6_000).map(|judged| judged.pace),
+            Some(Pace::Tight)
+        );
+        assert_eq!(
+            window_pace(42.1, 10_000, 6_000).map(|judged| judged.pace),
+            Some(Pace::RunsOut {
+                in_secs: 5_501,
+                early_secs: 499
+            })
+        );
+        // `whole_percent` rounds half away from zero: 99.4 -> 99 is judged
+        // but not Spent, 99.5 -> 100 is Spent; 0.4 -> 0 is nothing, 0.5 -> 1
+        // is judged with projected 0.5*10000/5000 = 1.0, spare 99.
+        assert_eq!(whole_percent(99.4), 99);
+        assert_eq!(whole_percent(99.5), 100);
+        assert_eq!(whole_percent(0.4), 0);
+        assert_eq!(whole_percent(0.5), 1);
+        assert!(!matches!(
+            window_pace(99.4, 10_000, 5_000).expect("judged").pace,
+            Pace::Spent
+        ));
+        assert_eq!(
+            window_pace(99.5, 10_000, 5_000).expect("judged").pace,
+            Pace::Spent
+        );
+        assert!(window_pace(0.4, 10_000, 5_000).is_none());
+        assert_eq!(
+            window_pace(0.5, 10_000, 5_000).expect("judged").pace,
+            Pace::Lasts { spare: 99 }
+        );
+
+        // in_secs 119 vs 120 on a real `5h` label (span 18000), used 99 so
+        // in = elapsed/99 exactly: 11781/99 = 119 with left 6219 and early
+        // 6100 (1h 42m); 11880/99 = 120 with left 6120 and early 6000
+        // (1h 40m). in 120 reads "2m", and 120*4 = 480 < 6120 is Danger.
+        let now = QuotaInstant::from_unix(1_700_000_000);
+        let agent = ok_agent("codex");
+        let line = |rows: &[QuotaMetricRow]| pace_line(&agent, rows, now).expect("line");
+        let said = line(&[paced("5h", 99.0, 6_219, now.unix)]);
+        assert_eq!(
+            said.text,
+            "5h \u{00b7} about to run out, 1h 42m before reset"
+        );
+        assert_eq!(said.tone, PaceTone::Danger);
+        let said = line(&[paced("5h", 99.0, 6_120, now.unix)]);
+        assert_eq!(said.text, "5h \u{00b7} empty in 2m, 1h 40m before reset");
+        assert_eq!(said.tone, PaceTone::Danger);
+
+        // Tone edge with used 50 (in = elapsed): left 14400, elapsed 3600,
+        // projected 250, in 3600, early 10800. in*4 = 14400 equals left, so
+        // not below it: Warn. One second less left also raises in by one
+        // (3601*4 = 14404, still not below 14399), so it stays Warn; one
+        // second more left (elapsed 3599) drops in*4 = 14396 below 14401,
+        // which is Danger. All three print the same countdowns.
+        let said = line(&[paced("5h", 50.0, 14_400, now.unix)]);
+        assert_eq!(said.text, "5h \u{00b7} empty in 1h, 3h before reset");
+        assert_eq!(said.tone, PaceTone::Warn);
+        let said = line(&[paced("5h", 50.0, 14_399, now.unix)]);
+        assert_eq!(said.text, "5h \u{00b7} empty in 1h, 3h before reset");
+        assert_eq!(said.tone, PaceTone::Warn);
+        let said = line(&[paced("5h", 50.0, 14_401, now.unix)]);
+        assert_eq!(said.text, "5h \u{00b7} empty in 1h, 3h before reset");
+        assert_eq!(said.tone, PaceTone::Danger);
+
+        // Equal nonzero blackouts keep the first row: both run out with
+        // early 292800, so the plain week label wins over the grouped one.
+        let said = line(&[
+            paced("Week", 15.0, 558_000, now.unix),
+            paced("Gemini Models / Week", 15.0, 558_000, now.unix),
+        ]);
+        assert_eq!(
+            said.text,
+            "Week \u{00b7} empty in 3d 1h, 3d 9h before reset"
         );
     }
 }
