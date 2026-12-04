@@ -1179,6 +1179,15 @@ pub struct InlineLimit {
     pub used: u32,
 }
 
+impl InlineLimit {
+    /// The share still available, which is what the capsule prints. The ring
+    /// beside it already fills `100 - used`, so number and arc now agree. The
+    /// colour band keeps grading `used`, so green still means healthy.
+    pub fn left(&self) -> u32 {
+        100u32.saturating_sub(self.used)
+    }
+}
+
 /// The hover capsule's readout, ported from `quotaView.ts taskbarInlineLimits`:
 /// both short and weekly windows when reported, then a single window, then the
 /// agent's own headline percentage, then its basis caption.
@@ -1619,6 +1628,45 @@ mod tests {
         assert_eq!(band_for(70.0), QuotaBand::Amber);
         assert_eq!(band_for(89.9), QuotaBand::Amber);
         assert_eq!(band_for(90.0), QuotaBand::Red);
+    }
+
+    #[test]
+    fn the_capsule_prints_what_is_left_and_keeps_grading_what_is_used() {
+        let mut claude = QuotaAgent::waiting("claude");
+        claude.state = QuotaState::Ok;
+        claude.buckets = vec![
+            QuotaWindow {
+                label: "5h".into(),
+                used: 0.0,
+            },
+            QuotaWindow {
+                label: "week".into(),
+                used: 14.0,
+            },
+        ];
+        let summary = taskbar_inline_limits(&claude);
+        let left: Vec<(&str, u32)> = summary
+            .items
+            .iter()
+            .map(|limit| (limit.label, limit.left()))
+            .collect();
+        assert_eq!(left, [("5 hours", 100), ("Weekly", 86)]);
+        // A nearly spent window prints a small number but still grades red.
+        let spent = InlineLimit {
+            label: "Weekly",
+            used: 96,
+        };
+        assert_eq!(spent.left(), 4);
+        assert_eq!(band_for(spent.used as f64), QuotaBand::Red);
+        // A malformed reading above 100 never underflows.
+        assert_eq!(
+            InlineLimit {
+                label: "Weekly",
+                used: 130
+            }
+            .left(),
+            0
+        );
     }
 
     #[test]

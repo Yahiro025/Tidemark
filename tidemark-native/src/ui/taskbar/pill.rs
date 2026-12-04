@@ -491,7 +491,7 @@ impl TaskbarPill {
     }
 
     /// The readout revealed by the hover capsule: a hairline divider, then
-    /// one column per limit, a large used percentage over its window name.
+    /// one column per limit, a large remaining percentage over its window name.
     /// The mark beside it already names the agent, so the readout carries
     /// only the numbers.
     fn readout(&self, agent: &QuotaAgent, expand: f32) -> AnyElement {
@@ -554,7 +554,7 @@ impl TaskbarPill {
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(rgb(band_text(limit.used as f64)))
                                 .whitespace_nowrap()
-                                .child(format!("{}%", limit.used)),
+                                .child(format!("{}%", limit.left())),
                         )
                         .child(
                             div()

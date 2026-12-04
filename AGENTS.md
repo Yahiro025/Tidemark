@@ -104,6 +104,7 @@ These are the mistakes a new session makes without help.
 - Clicking an agent mark selects that agent and opens the popover; clicking the same mark again closes it. The rest of the pill toggles the popover.
 - The popover keeps the countdown and shows the exact reset time under it: a 12-hour clock the same day, and the date in front of that clock on a later day.
 - Healthy usage reads slate water (`theme::ACCENT`; mist `theme::DARK_OK` on the dark hero card), warn and danger unchanged. The selection underline is slate. A failed agent shows a dim stone track plus a red dot, never a full ring; its popover row prints the reason, ellipsized to the row edge. The hero number prints `{}%` with no gap.
+- The hover capsule beside a mark prints the percent still left in each window (`InlineLimit::left`, `100 - used`), matching the ring arc. Its colour still follows the used band, so green means healthy and a small red number means nearly spent. The popover rows and hero card still print percent used.
 - The tray icon is the embedded `tidemark.ico` (resource 1, `tidemark-native/src/platform/tray.rs`): no procedural drawer, no dark/light swap.
 - Settings is a frameless macOS-style window with sidebar icons and native `window_control_area` drag/min/max/close. Removed rows: update indicator, automatic updates, reset to defaults, export/import; those keys still round-trip in the file. It opens centered on the work area (`platform::window::center_on_work_area`); closing clears the window slot and drops the a11y host.
 
