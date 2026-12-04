@@ -26,6 +26,15 @@ The last successful reading retained after a newer attempt fails, with its age a
 The coding client that manages its own credentials and renews them when possible.
 _Avoid_: widget-managed login
 
+**Local quota push**:
+A quota snapshot delivered directly from a provider's local file, log, or status-line relay without making a network request.
+
+**Activity trigger**:
+A local signal that a provider just completed work, prompting a single-provider refresh without carrying quota numbers itself.
+
+**Reading age**:
+Elapsed time since a quota snapshot was observed by its provider or local source. Re-reading an unchanged cache never resets reading age.
+
 ### Surfaces and Placement
 
 **Seam**:
@@ -34,6 +43,15 @@ _Avoid_: separate notch mode, detached inspector
 
 **Taskbar Focus**:
 The docked presentation that places a two-line readout inside the primary bottom taskbar beside the notification area and opens a detail popup above it.
+
+**Pill**:
+The warm cream (`#faf8f5`) capsule painted inside the Windows taskbar. It shows one agent mark per visible agent, each with its usage ring; healthy rings are slate water, warn amber, danger red. A failed agent keeps a dim stone track with one small red dot.
+
+**Agent quota popover**:
+The panel that opens upward from the pill. It names the selected agent, shows the dark hero card with its big percent, and lists one flat row per agent: label, usage bar, percent, reset on the right. A failed row prints its reason, ellipsized to the row edge.
+
+**Tidemark**:
+The name of the desktop shell. The pill, the popover, and Settings are its quota UI.
 
 **Top bar**:
 An application bar or taskbar reserved along the top edge of the primary display (such as MyDockFinder) that shrinks the desktop work area below the physical top edge of the monitor.

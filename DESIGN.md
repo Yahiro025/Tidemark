@@ -1,20 +1,22 @@
 ---
 name: Agent Quota
-description: Seam's quiet matte-black quota overview, painted on the CPU for Windows.
+description: Tidemark's warm taskbar pill and Agent quota popover, drawn with GPUI on Windows.
 colors:
-  surface: "#000000"
-  selection: "#101010"
-  control-hover: "#141414"
-  divider: "#181818"
-  text: "#f4f2f6"
-  secondary: "#b9b3c1"
-  muted: "#a19aa9"
-  error: "#f4b2ab"
-  stale: "#edc28b"
-  usage-normal: "#32d74b"
-  usage-warning: "#ffb340"
-  usage-critical: "#ff453a"
-  ring-track: "#ffffff26"
+  surface: "#faf8f5"
+  selection: "#5b717f"
+  control-hover: "#f2efec"
+  divider: "#e6e4e1"
+  text: "#24272a"
+  secondary: "#5d5f62"
+  muted: "#5d5f62"
+  error: "#dc2626"
+  stale: "#b45309"
+  usage-normal: "#5b717f"
+  usage-warning: "#bb641c"
+  usage-critical: "#dc2626"
+  ring-track: "#e2e0dd"
+  hero-card: "#24272a"
+  hero-healthy: "#8ba8b6"
 typography:
   title: { fontFamily: "Inter", fontSize: "12.5px", fontWeight: 500 }
   number: { fontFamily: "Inter", fontSize: "11.5px", fontWeight: 600 }
@@ -69,27 +71,27 @@ The established Orbit identity survives in bundled Inter, authentic marks, fine 
 
 ## Colors
 
-Pure black is the reading surface; small tonal lifts identify selection and controls without introducing glass. The frontmatter is normative. The sidecar's synthesized tonal ramps are documentation previews, not additional native colours.
+Warm cream is the reading surface; slate water reads healthy usage until amber or red. The frontmatter is normative.
 
 ### Primary
 
-- **Normal usage green:** quota arc below 70%.
+- **Normal usage slate:** quota arc and bars below 70% (`theme::ACCENT`; mist `theme::DARK_OK` on the dark hero card).
 - **Warning amber:** quota arc and healthy reading value from 70%.
 - **Critical red:** quota arc and healthy reading value from 90%.
 
 ### Neutral
 
-- **Surface:** fully opaque black throughout rail and overview.
-- **Selection:** selected or hovered agent cell and refresh hover.
-- **Control hover:** pin/close hover and pinned state.
-- **Divider:** inset line above selected detail.
-- **Text:** primary numbers, names and emphasized controls.
+- **Surface:** warm cream `#faf8f5` pill on every taskbar; charcoal `#24272a` hero card in the popover.
+- **Selection:** slate underline under the selected mark.
+- **Control hover:** warm wash over cream rows.
+- **Divider:** hairline edge over cream.
+- **Text:** ink primary numbers, names and emphasized controls.
 - **Secondary:** header and inline detail.
 - **Muted:** quota basis, reset captions and refresh status.
-- **Ring track:** low-alpha white inside the opaque surface.
+- **Ring track:** dim stone over cream; a failed agent keeps the stone track and adds one small red dot, never a full ring.
 - **Error / Stale:** warm text for failure detail and last-good age.
 
-**The Usage Colour Rule.** Green, amber and red encode measured usage at the 70% and 90% thresholds. Agent artwork keeps its own identity colours; a mark's colour does not imply quota health. The Bloom hover card has an opaque matte `#090a0d` surface and `#121316` usage rows. Its meters use provider colours, label values as remaining, and mark consumed quota with stripes. It shows reported session, weekly and named Fable windows separately, with countdowns and even-pace markers only when their reset and duration are known. Credit balances, reported or computed from explicit used and limit figures, sit above the usage rows beside a compact remaining, pace and used legend. Displayed balances use at most two decimal places without showing small positive amounts as zero. Verified banked resets show count and reported expiry; the card never redeems them. Claude prefers live account usage. Matching credential-bound history is labeled last verified, with current reset availability unknown; status-line snapshots cannot identify their account and never receive another account's grants. Missing provider data is not invented. The meter and percentage ease together to a changed reading. Opposing arcs travel around the card in provider and accent colours; protected mode uses neutral arcs. Reduced motion, keyboard focus, and browsers without motion-path support keep the arcs static.
+**The Usage Colour Rule.** Slate, amber and red encode measured usage at the 70% and 90% thresholds. Agent artwork keeps its own identity colours; a mark's colour does not imply quota health. The Agent quota popover hero is charcoal `#24272A`; its healthy band is mist, and its meters use band colours. It shows reported session, weekly and named Fable windows separately, with countdowns and even-pace markers only when their reset and duration are known. Credit balances, reported or computed from explicit used and limit figures, sit above the usage rows beside a compact remaining, pace and used legend. Displayed balances use at most two decimal places without showing small positive amounts as zero. Verified banked resets show count and reported expiry; the card never redeems them. Claude prefers live account usage. Matching credential-bound history is labeled last verified, with current reset availability unknown; status-line snapshots cannot identify their account and never receive another account's grants. Missing provider data is not invented. The meter and percentage ease together to a changed reading. Reduced motion keeps the arcs static.
 
 ## Typography
 

@@ -192,5 +192,5 @@ with open(path, 'w') as f: json.dump(settings, f)
 - All boolean values are strings (`"true"` / `"false"`) for consistency with the file 3.11 wrote.
 - `auto-hide` mode values in `bloom-dock-mode` and `bloom-notch-mode` are legacy aliases for `smart` — they are mapped automatically.
 - Changing `bloom-scale` resizes and re-anchors the notch immediately.
-- Settings → General → Reset to Defaults is the 3.11 control: it removes every `bloom-` key from `settings.json` (except the `bloom-first-run` / `bloom-app-version` lifecycle sentinels) and restarts Bloom, keeping pinned apps (`pinned_apps.json`) and uploaded icons (`custom_icons/`). In 4.0 the control is visible but its reset hook is not wired yet, so it does nothing until that cleanup lands.
+- Settings → General → Reset to Defaults is the 3.11 control: it removes every `bloom-` key from `settings.json` (except the `bloom-first-run` / `bloom-app-version` lifecycle sentinels) and restarts Bloom, keeping pinned apps (`pinned_apps.json`) and uploaded icons (`custom_icons/`). The 4.0 Settings window shows no reset row; those keys still round-trip in the file untouched.
 - Theme changes (`bloom-theme-*`) are read from `settings.json` and applied to the notch on the next frame; all five theme keys are expected to be in sync.
