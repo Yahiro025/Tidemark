@@ -44,7 +44,7 @@ export const Question:React.FC<{title?:string}>=({title=SHOTS[0].title})=>{
  const f=useCurrentFrame();const arrival=ramp(f,0,86);const exit=ramp(f,145,180);
  const scale=mix(1.75,1,arrival)*(1-.90*exit);const x=mix(1770,1410,arrival)-631*exit;
  return <AbsoluteFill style={{overflow:'hidden'}}><Stage/>
-  <div style={{position:'absolute',left:112,top:84,fontFamily:'Inter',fontSize:24,letterSpacing:4,color:'#a19aa9',opacity:ramp(f,10,40)*(1-exit)}}>AGENT QUOTA · INSIDE BLOOM</div>
+  <div style={{position:'absolute',left:112,top:84,fontFamily:'Inter',fontSize:24,letterSpacing:4,color:'#a19aa9',opacity:ramp(f,10,40)*(1-exit)}}>TIDEMARK</div>
   <div style={{opacity:1-exit}}><Title text={title} top={332} size={106} delay={30}/></div>
   <div style={{position:'absolute',left:x-450,top:90+exit*111,width:900,height:900,transform:`perspective(2000px) rotateY(${mix(mix(-55,-16,arrival),0,exit)}deg) rotateX(${mix(mix(24,7,arrival),0,exit)}deg) scale(${scale})`,transformOrigin:'center',filter:`drop-shadow(0 55px 70px #0008)`}}>
    <svg width="900" height="900" viewBox="0 0 900 900">
@@ -136,8 +136,8 @@ export const Space:React.FC<{title?:string}>=({title=SHOTS[7].title})=>{
 export const End:React.FC<{title?:string}>=({title=SHOTS[8].title})=>{
  const f=useCurrentFrame();return <AbsoluteFill><Stage horizon={.5}/>
  <Img src={staticFile('textures/rest.png')} style={{position:'absolute',width:280,left:820,top:0}}/>
- <Title text="Agent Quota" center top={290} size={126} delay={12}/>
- <div style={{position:'absolute',top:455,width:'100%',textAlign:'center',fontFamily:'Inter',fontSize:44,color:'#a19aa9',opacity:ramp(f,24,58)}}>Inside Bloom.</div>
+ <Title text="Tidemark Quota" center top={290} size={126} delay={12}/>
+ <div style={{position:'absolute',top:455,width:'100%',textAlign:'center',fontFamily:'Inter',fontSize:44,color:'#a19aa9',opacity:ramp(f,24,58)}}>Inside Tidemark.</div>
  <Title text={title} center top={662} size={88} delay={45}/>
  </AbsoluteFill>;
 };

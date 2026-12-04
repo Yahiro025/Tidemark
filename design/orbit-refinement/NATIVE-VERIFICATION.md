@@ -67,8 +67,8 @@ with frozen illustrative data, rather than a capture of live account values.
 ## Installed executable
 
 The original workspace executable was backed up under
-`.debug-launch/agentquota-before-orbit-*.exe` before replacement. Only processes
-whose executable path exactly matched this workspace's `agentquota.exe` were
+`.debug-launch/tidemark-quota-before-orbit-*.exe` before replacement. Only processes
+whose executable path exactly matched this workspace's `tidemark-quota.exe` were
 stopped. No coding-agent processes were targeted.
 
 The final verified binary replaced the workspace executable and was restarted

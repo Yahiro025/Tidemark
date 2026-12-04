@@ -1,6 +1,6 @@
 # Delivery verification — 2026-10-26
 
-The deliverables are `out/Bloom-One-Notch-Away.mp4` and `out/Bloom-One-Notch-Away-SFX.mp4`.
+The deliverables are `out/Tidemark-One-Notch-Away.mp4` and `out/Tidemark-One-Notch-Away-SFX.mp4`.
 
 | Check | Evidence / result |
 |---|---|
@@ -16,7 +16,7 @@ The deliverables are `out/Bloom-One-Notch-Away.mp4` and `out/Bloom-One-Notch-Awa
 | Music timing | 120 BPM edited bed; estimated source grid residual maximum 48.3ms. This is not a claim of perfect transient detection. |
 | Editable project parity | Eight imported-vs-original representative 1080p frames: zero differing pixels. This verifies picture reconstruction, not GUI export on Windows. |
 | Source validation | Video project's TypeScript check passes. Product source was not changed for video production. |
-| Licensing | Downloaded Mixkit music and four SFX listed with source and license URLs in `credits.txt`; Inter, marks, Bloom and Shotcraft provenance retained. No audio synthesis. |
+| Licensing | Downloaded Mixkit music and four SFX listed with source and license URLs in `credits.txt`; Inter, marks, Tidemark and Shotcraft provenance retained. No audio synthesis. |
 
 The film is an editorial demonstration using real frontend screenshots and fictional backend state. It does not establish live native OS, network, device, account or performance behavior. Perspective travel, visualizer choreography and cursor sequences are authored animation. The Clawd prompt was a reference for ambition and process; the user explicitly requested a 90-second product motion-graphics film, so its mascot, no-text rule and 60-second duration do not apply.
 

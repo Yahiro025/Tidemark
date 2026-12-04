@@ -1,6 +1,6 @@
 # Room to build
 
-An original 60-second product film for Agent Quota inside Bloom.
+An original 60-second product film for Tidemark.
 
 ## Hook
 
@@ -13,10 +13,10 @@ Closing thought: **Room to build.**
 ## Brief and decisions
 
 - Audience: developers using more than one coding agent. Purpose: a polished launch/demo film.
-- Product: Agent Quota, demonstrated in the current Bloom integration. Do not imply Bloom was created by this project or that the standalone has been removed.
+- Product: Tidemark Quota, demonstrated in the current Tidemark integration. Do not imply Tidemark was created by this project or that the standalone has been removed.
 - Mode: original autonomous creation. The user requested storyboard first, then full production. No Ink Press reskin.
 - Master: 1920 x 1080, 30 fps, exactly 60 seconds, H.264/AAC stereo. Also deliver an SFX-only edition and editable source.
-- Pipeline: Remotion + the actual local Bloom frontend captured at high resolution, original vector macro photography and 2.5D camera work, then FFmpeg audio mastering and encoding.
+- Pipeline: Remotion + the actual local Tidemark frontend captured at high resolution, original vector macro photography and 2.5D camera work, then FFmpeg audio mastering and encoding.
 - The supplied Clawd prompt is a reference for ambition, originality, care, and QA. Its mascot, plot, text ban, and mandatory film-only 3D pipeline are not requirements for this product film. Use concise product copy and readable UI.
 - Data: frozen fictional demonstration readings only. No accounts, desktop documents, credentials, live usage, or personal media.
 - Audio: licensed downloaded music and foley from the Shotcraft asset library, with original source URLs and licenses retained. No audio synthesis in code.
@@ -43,7 +43,7 @@ Motion: precise, deliberate, calm. Premium 42–48-frame camera arrivals, bezier
 | 6 | 34–41 / 1020–1229 | A staged 92% reading produces the real urgent quota alert. Clicking opens the relevant selected agent. | Alert close-up grows into overview. Red belongs only to the critical reading. | A heads-up. / Before the limit. | One low impact, no alarm or flashing. |
 | 7 | 41–48 / 1230–1439 | Show a stale reading with last-good context, refresh, then a healthy snapshot. | Front-on for accuracy. A close crop keeps status and controls readable. | Refresh. / Keep your bearings. | Click, brief transition, soft landing on fresh data. |
 | 8 | 48–54 / 1440–1619 | Close the panel; the quiet resting notch remains at the top of an original empty desktop. | Pull back to show the space returned to the user. Warm sculpted horizon. | Always there. / Out of your way. | Music eases; one soft close. |
-| 9 | 54–60 / 1620–1799 | Agent Quota title, Inside Bloom, and the product at rest. The circular motif resolves beside it. Final image holds. | Locked symmetrical end frame, black and white. | Agent Quota / Inside Bloom. / Room to build. | Resolution, natural tail, no fade to a black dead frame. |
+| 9 | 54–60 / 1620–1799 | Tidemark Quota title, Inside Tidemark, and the product at rest. The circular motif resolves beside it. Final image holds. | Locked symmetrical end frame, black and white. | Tidemark Quota / Inside Tidemark. / Room to build. | Resolution, natural tail, no fade to a black dead frame. |
 
 ## Shotcraft mapping and references
 

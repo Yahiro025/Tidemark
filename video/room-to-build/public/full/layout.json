@@ -4,7 +4,7 @@
     "y": 0,
     "width": 140,
     "height": 36,
-    "selector": "div.bloom",
+    "selector": "div.tidemark",
     "elements": {}
   },
   "calendar": {
@@ -12,7 +12,7 @@
     "y": 0,
     "width": 480,
     "height": 273,
-    "selector": "div.bloom",
+    "selector": "div.tidemark",
     "elements": {
       "timer": {
         "x": 278.03125,
@@ -39,7 +39,7 @@
     "y": 0,
     "width": 480,
     "height": 273,
-    "selector": "div.bloom",
+    "selector": "div.tidemark",
     "elements": {
       "timer": {
         "x": 278.03125,
@@ -66,7 +66,7 @@
     "y": 0,
     "width": 480,
     "height": 273,
-    "selector": "div.bloom",
+    "selector": "div.tidemark",
     "elements": {
       "timer": {
         "x": 278.03125,
@@ -93,7 +93,7 @@
     "y": 0,
     "width": 340,
     "height": 120,
-    "selector": "div.bloom",
+    "selector": "div.tidemark",
     "elements": {
       "art": {
         "x": 12,
@@ -114,7 +114,7 @@
     "y": 0,
     "width": 300,
     "height": 132,
-    "selector": "div.bloom",
+    "selector": "div.tidemark",
     "elements": {}
   },
   "music-paused": {
@@ -122,7 +122,7 @@
     "y": 0,
     "width": 300,
     "height": 132,
-    "selector": "div.bloom",
+    "selector": "div.tidemark",
     "elements": {}
   },
   "shelf-dropzone": {
@@ -130,7 +130,7 @@
     "y": 0,
     "width": 380,
     "height": 130,
-    "selector": "div.bloom",
+    "selector": "div.tidemark",
     "elements": {}
   },
   "shelf-files": {
@@ -138,7 +138,7 @@
     "y": 0,
     "width": 380,
     "height": 176,
-    "selector": "div.bloom",
+    "selector": "div.tidemark",
     "elements": {
       "tile0": {
         "x": 26,
@@ -159,7 +159,7 @@
     "y": 0,
     "width": 380,
     "height": 190,
-    "selector": "div.bloom",
+    "selector": "div.tidemark",
     "elements": {
       "tile0": {
         "x": 26,
@@ -186,7 +186,7 @@
     "y": 0,
     "width": 140,
     "height": 36,
-    "selector": "div.bloom",
+    "selector": "div.tidemark",
     "elements": {}
   },
   "overview": {
@@ -194,7 +194,7 @@
     "y": 0,
     "width": 350,
     "height": 300,
-    "selector": "div.bloom",
+    "selector": "div.tidemark",
     "elements": {}
   },
   "controls": {
@@ -202,7 +202,7 @@
     "y": 0,
     "width": 350,
     "height": 230,
-    "selector": "div.bloom",
+    "selector": "div.tidemark",
     "elements": {}
   },
   "controls-volume": {
@@ -210,7 +210,7 @@
     "y": 0,
     "width": 350,
     "height": 230,
-    "selector": "div.bloom",
+    "selector": "div.tidemark",
     "elements": {}
   },
   "wifi": {
@@ -218,7 +218,7 @@
     "y": 0,
     "width": 350,
     "height": 300,
-    "selector": "div.bloom",
+    "selector": "div.tidemark",
     "elements": {}
   },
   "bluetooth": {
@@ -226,7 +226,7 @@
     "y": 0,
     "width": 350,
     "height": 300,
-    "selector": "div.bloom",
+    "selector": "div.tidemark",
     "elements": {}
   },
   "hardware": {
@@ -234,7 +234,7 @@
     "y": 0,
     "width": 480,
     "height": 273,
-    "selector": "div.bloom",
+    "selector": "div.tidemark",
     "elements": {
       "timer": {
         "x": 278.03125,

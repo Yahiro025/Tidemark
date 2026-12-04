@@ -7,10 +7,10 @@ export const FULL_SHOTS=[
  {id:'connect',from:1260,duration:240,label:'Wi-Fi and Bluetooth',title:'Your connections.\nWithin reach.'},
  {id:'status',from:1500,duration:240,label:'Weather and hardware',title:'The little things.\nAlready in view.'},
  {id:'edges',from:1740,duration:210,label:'Edge controls and app mixer',title:'Less digging.\nMore doing.'},
- {id:'quotas',from:1950,duration:360,label:'Agent Quota',title:'Seven agents.\nOne clear view.'},
+ {id:'quotas',from:1950,duration:360,label:'Tidemark Quota',title:'Seven agents.\nOne clear view.'},
  {id:'overview',from:2310,duration:150,label:'Live activity Overview',title:'Everything happening.\nOne quiet place.'},
  {id:'personal',from:2460,duration:120,label:'Personalization',title:'Make it yours.'},
- {id:'end',from:2580,duration:120,label:'Bloom with Agent Quota',title:'Room for your day.'},
+ {id:'end',from:2580,duration:120,label:'Tidemark',title:'Room for your day.'},
 ] as const;
 export const FULL_TOTAL=2700;
 export const FULL_SFX=[
@@ -36,5 +36,5 @@ export const FULL_SFX=[
  {shot:8,offset:210,src:'switch-click-quick.mp3',volume:.45,duration:16,label:'Model detail'},
  {shot:9,offset:40,src:'swoosh-slow.mp3',volume:.24,duration:70,label:'Ensemble converge'},
  {shot:10,offset:78,src:'switch-click-quick.mp3',volume:.42,duration:16,label:'Settings choice'},
- {shot:11,offset:10,src:'impact-deep-whoosh.mp3',volume:.19,duration:105,label:'Bloom resolution'},
+ {shot:11,offset:10,src:'impact-deep-whoosh.mp3',volume:.19,duration:105,label:'Tidemark resolution'},
 ].map(s=>({...s,from:FULL_SHOTS[s.shot].from+s.offset}));

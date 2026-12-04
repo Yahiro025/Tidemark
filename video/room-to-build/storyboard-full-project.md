@@ -1,6 +1,6 @@
 # One notch away
 
-**90-second motion-graphics film for the complete Bloom + Agent Quota desktop companion.** This supersedes the archived quota-only draft. The user selected 90 seconds and requested much stronger motion graphics.
+**90-second motion-graphics film for the complete Tidemark desktop companion.** This supersedes the archived quota-only draft. The user selected 90 seconds and requested much stronger motion graphics.
 
 ## Hook
 
@@ -8,11 +8,11 @@
 
 Start so close to the notch that its rounded edge reads like a sculpted physical object. A crane move reveals its familiar shape. That one black surface opens into music, focus, files, controls, and agent quotas. The visual idea is many capabilities gathering into one coherent place.
 
-End line: **Bloom. Room for your day.** Supporting identity: **With Agent Quota.**
+End line: **Tidemark. Room for your day.** Supporting identity: **With Tidemark Quota.**
 
 ## Production direction
 
-- Whole non-dock companion: adaptive notch/live activities, music/visualizer, calendar/Pomodoro, shelf, command center, Wi-Fi/Bluetooth, weather/battery/hardware widgets, volume/brightness overlays and app mixer, Agent Quota, Overview, and personalization. Prior project direction preserves the user's existing dock.
+- Whole non-dock companion: adaptive notch/live activities, music/visualizer, calendar/Pomodoro, shelf, command center, Wi-Fi/Bluetooth, weather/battery/hardware widgets, volume/brightness overlays and app mixer, Tidemark Quota, Overview, and personalization. Prior project direction preserves the user's existing dock.
 - Actual project frontend screenshots and extracted elements; fictional media, file names, networks, devices and system readings. No live accounts, personal files or OS settings changes. Mock file paths are intercepted, not read from disk.
 - Interactions in the film are authored demonstrations that sequence captured before/after states. They are not a live screen recording. Shelf masks match the measured native scroll viewport without claiming a filmed native scroll.
 - Remotion 2.5D camera work, original vector stages and motion graphics, then FFmpeg mastering and QA. The Clawd prompt sets ambition and rigor; its mascot, plot, text ban and film-only pipeline do not apply.
@@ -36,7 +36,7 @@ End line: **Bloom. Room for your day.** Supporting identity: **With Agent Quota.
 | 9 | 65–77 / 1950–2309 | Seven agent quotas, selected details, reset display, model breakdown and critical usage. | Rings resolve into the quota space; captured selection/reset/groups states follow the cursor, then a staged hover demonstrates the critical strip. | Seven agents. / One clear view. Ring arrival and UI clicks. |
 | 10 | 77–82 / 2310–2459 | Overview gathers music, timer, shelf and quota activity. | Previously seen surfaces form an ensemble, rearrange independently, then converge into the real Overview. | Everything happening. / One quiet place. Build and convergence hit. |
 | 11 | 82–86 / 2460–2579 | Notch preferences, with a complete Media Layout row and a Classic → Compact choice. | The settings slice settles; a click selects Compact and the actual compact player appears beneath the copy. | Make it yours. Tactile settings click. |
-| 12 | 86–90 / 2580–2699 | Bloom with Agent Quota. Resting companion returns space to the user. | Feature ensemble resolves into one notch; clean brand hold for at least 1.5 seconds. | Bloom. / Room for your day. / With Agent Quota. Musical resolution. |
+| 12 | 86–90 / 2580–2699 | Tidemark. Resting companion returns space to the user. | Feature ensemble resolves into one notch; clean brand hold for at least 1.5 seconds. | Tidemark. / Room for your day. / With Tidemark Quota. Musical resolution. |
 
 ## Shotcraft mapping
 

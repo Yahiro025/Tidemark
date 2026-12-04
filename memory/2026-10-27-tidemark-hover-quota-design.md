@@ -1,4 +1,4 @@
-# Bloom quota companion bubble
+# Tidemark quota companion bubble
 
 Date: 2026-10-27  
 Status: APPROVED DESIGN BASELINE (2026-10-27); implementation is a separate next step  
@@ -6,9 +6,9 @@ Mode: Builder
 
 ## Promise
 
-On an ordinary hover of Bloom's collapsed status notch, a small companion surface shows the most-used reported agent and its five-hour and weekly quota windows. Each ring stays paired with its own reset. One click opens Agent Quotas on that same agent.
+On an ordinary hover of Tidemark's collapsed status notch, a small companion surface shows the most-used reported agent and its five-hour and weekly quota windows. Each ring stays paired with its own reset. One click opens Agent Quotas on that same agent.
 
-The design signature is a precise pair of live rings attached to Bloom's notch rhythm. The time and music stay in the notch. The existing urgent alert keeps its current job and behavior.
+The design signature is a precise pair of live rings attached to Tidemark's notch rhythm. The time and music stay in the notch. The existing urgent alert keeps its current job and behavior.
 
 ## Approved direction and invariants
 
@@ -41,7 +41,7 @@ Agent Quotas panel, same agent selected
 
 Use one capsule with a compact identity row and two balanced ring cells. Give the rings equal visual weight. Keep each period label and reset directly associated with its ring. The ring arc encodes percent used; the number shows the reported percent. Keep the existing green, amber, and red usage thresholds. Keep an em dash inside an unavailable ring, never a zero.
 
-The surface should feel like a small quota instrument. Use alignment, a clean split between the two windows, and Bloom's own material to give it character. Do not add nested cards, ornamental icons, a decorative glow, or repeated agent identity tiles.
+The surface should feel like a small quota instrument. Use alignment, a clean split between the two windows, and Tidemark's own material to give it character. Do not add nested cards, ornamental icons, a decorative glow, or repeated agent identity tiles.
 
 ## Selection and quota semantics
 
@@ -53,7 +53,7 @@ Add a small, additive local-helper data contract. Each quota window, including a
 - numeric `used` for a finite pool when the reader reports it; omit or mark unlimited pools as ineligible;
 - optional `resetAt` or `resetText` for that exact window.
 
-Keep the display `label` and the existing detail rows. Populate period and reset fields from structured source data in the helper. Do not parse a formatted value string or guess a weekly reset from an agent-level five-hour reset. Prefer `resetAt` for the local countdown. If a source only provides `resetText`, show that text with a `resets` prefix and do not parse it. A provider without either reset still contributes its usage; its reset caption is omitted. These are optional fields in Bloom's local helper protocol. No provider endpoint, credential, or polling change is needed.
+Keep the display `label` and the existing detail rows. Populate period and reset fields from structured source data in the helper. Do not parse a formatted value string or guess a weekly reset from an agent-level five-hour reset. Prefer `resetAt` for the local countdown. If a source only provides `resetText`, show that text with a `resets` prefix and do not parse it. A provider without either reset still contributes its usage; its reset caption is omitted. These are optional fields in Tidemark's local helper protocol. No provider endpoint, credential, or polling change is needed.
 
 Selection is deterministic:
 
@@ -69,28 +69,28 @@ For a grouped pool, the selected window also owns the reset shown in that cell. 
 
 ## Visual treatment
 
-- Use a single, horizontally balanced capsule. Target approximately 308 by 92 CSS pixels, with the complete surface and shadow measured after Bloom's scale is applied.
+- Use a single, horizontally balanced capsule. Target approximately 308 by 92 CSS pixels, with the complete surface and shadow measured after Tidemark's scale is applied.
 - In the identity row, show the authentic agent mark and the familiar agent name. Show a concise `Stale` treatment when using a last-good reading.
 - In each ring cell, show the 30 to 34 pixel ring, its `5h` or `Week` label, the percentage, and the reset caption. Use tabular numerals so values do not shift the layout.
-- Reuse Bloom's `--bloom-bg-expanded`, `--bloom-text`, and `--bloom-text-muted` theme variables, the ring treatment inside `QuotaPanel`, `AgentMark`, and the existing quota color thresholds. If the ring is private to `QuotaPanel`, extract a shared presentation component rather than duplicate its meaning. Do not force the standalone Agent Quota app's pure-black surface into Bloom's light or user-selected themes.
-- Keep the UI typeface inherited from Bloom. Use readable contrast for every label. Keep the agent name and percentage at least 14 px, period and reset text at least 12 px, and reset text at a minimum 4.5:1 contrast against the actual surface.
+- Reuse Tidemark's `--tidemark-bg-expanded`, `--tidemark-text`, and `--tidemark-text-muted` theme variables, the ring treatment inside `QuotaPanel`, `AgentMark`, and the existing quota color thresholds. If the ring is private to `QuotaPanel`, extract a shared presentation component rather than duplicate its meaning. Do not force the standalone Agent Quota app's pure-black surface into Tidemark's light or user-selected themes.
+- Keep the UI typeface inherited from Tidemark. Use readable contrast for every label. Keep the agent name and percentage at least 14 px, period and reset text at least 12 px, and reset text at a minimum 4.5:1 contrast against the actual surface.
 - Use one subtle internal divider only if needed to separate the two window cells.
 - For available widths below 284 CSS pixels, switch the two cells to compact stacked rows, preserving both rings, labels, values, and resets. Truncate only the visible agent name; keep its full name in the accessible label.
-- Give the button an accessible name that includes the full agent name, each period's reported percentage or `not reported`, each available reset, and stale age when relevant. Expose that name to accessibility tools while the bubble is present. Bloom deliberately keeps the native overlay focus-free, and the collapsed notch has no keyboard tab stop. Keep this bubble pointer-first; do not promise keyboard focus entry or add a shortcut for this feature. Touch keeps the existing tap-to-open route. Preserve the Quotas panel's current keyboard behavior without claiming a new keyboard entry path.
+- Give the button an accessible name that includes the full agent name, each period's reported percentage or `not reported`, each available reset, and stale age when relevant. Expose that name to accessibility tools while the bubble is present. Tidemark deliberately keeps the native overlay focus-free, and the collapsed notch has no keyboard tab stop. Keep this bubble pointer-first; do not promise keyboard focus entry or add a shortcut for this feature. Touch keeps the existing tap-to-open route. Preserve the Quotas panel's current keyboard behavior without claiming a new keyboard entry path.
 
 ## Appearance, placement, and dismissal
 
 - Show only while the main notch is visible, collapsed, and in status mode. Do not show over an open panel, announcement, hidden notch, or a different activity view.
 - Reveal immediately on the existing notch hover start; add no new dwell delay. Reuse the current 800 ms interaction grace for dismissal. The notch, bubble, and the small corridor between them act as one pointer region. Both DOM and native pointer-leave handlers must honor that union before releasing notch hover.
 - Anchor to the measured visible notch rectangle, including any urgent-alert expansion. First avoid the notch and urgent strip, then the shelf and music bubbles, then status tooltips. Search downward from the centered position in small increments; clamp each candidate to the host monitor and test it again for collisions after clamping. Freeze the first clear position for the rest of that hover session; recalculate only after a new hover or a monitor/window-bounds change. If no collision-free position fits, suppress the bubble for that hover and leave the existing Quotas entry route available.
-- Clamp the full painted and interactive bounds to the monitor hosting the notch, including the shadow. Preserve Bloom's existing top-edge relationship with MyDockFinder and the Windows taskbar. Do not hard-code the primary monitor when the notch is on another monitor.
-- Include the bubble ref and its painted bounds in Bloom's existing `reportNotchRect`, native window region, and resize measurements. Pointer movement from notch to bubble must not pass through to the dock.
+- Clamp the full painted and interactive bounds to the monitor hosting the notch, including the shadow. Preserve Tidemark's existing top-edge relationship with MyDockFinder and the Windows taskbar. Do not hard-code the primary monitor when the notch is on another monitor.
+- Include the bubble ref and its painted bounds in Tidemark's existing `reportNotchRect`, native window region, and resize measurements. Pointer movement from notch to bubble must not pass through to the dock.
 - Keep the urgent strip in its current position and preserve its contents and click behavior. It may mention a different urgent agent than the bubble. Clicking the bubble selects its displayed agent; clicking the alert retains the alert's existing selection behavior. Opening Agent Quotas closes the bubble.
 - Keep passive hover focus-free. The bubble is one semantic button for pointer activation with the accessible name above. Do not autofocus or move focus on hover, and do not add a keyboard shortcut or entry path. Leave the existing Quotas panel keyboard behavior unchanged. Touch users keep the existing tap-to-open Quotas route.
 
 ## Motion
 
-- Reuse Bloom's reveal timing and spring character, with a restrained opacity fade and only a few pixels of vertical travel. Start near full size to avoid popping a large surface from a tiny scale.
+- Reuse Tidemark's reveal timing and spring character, with a restrained opacity fade and only a few pixels of vertical travel. Start near full size to avoid popping a large surface from a tiny scale.
 - Respect `prefers-reduced-motion` by removing travel and ring interpolation.
 - Animate a changed ring arc and its number together once per snapshot. Do not pulse, loop, or count every second.
 - Refresh reset countdown captions once per minute. Use the current local countdown formatting. A past reset reads `now`; absent resets have no caption.
@@ -128,20 +128,20 @@ At five seconds, the user sees who is most used and both reset horizons. At five
 
 ## Existing patterns and implementation boundaries
 
-Bloom already provides the side activity bubble pattern in `bloom/src/App.tsx` and `bloom/src/App.css`, including theme variables, animation, `reportNotchRect`, and native hit-region measurement. The current geometry list tracks the shelf and music bubble refs, so the quota bubble must join that same path. The notch itself is not a keyboard tab stop and the native window stays `NOACTIVATE`; keep this feature pointer-first rather than describing a keyboard path the app does not provide.
+Tidemark already provides the side activity bubble pattern in `tidemark/src/App.tsx` and `tidemark/src/App.css`, including theme variables, animation, `reportNotchRect`, and native hit-region measurement. The current geometry list tracks the shelf and music bubble refs, so the quota bubble must join that same path. The notch itself is not a keyboard tab stop and the native window stays `NOACTIVATE`; keep this feature pointer-first rather than describing a keyboard path the app does not provide.
 
 The quota UI already provides `QuotaWindow`, `QuotaGroup`, `QuotaDetail`, `AgentMark`, the quota ring, ring thresholds, `quotaView.ts`, the Quotas panel, and urgent-alert selection. The full quota panel remains the detailed comparison surface.
 
 An earlier concept review flagged a percentage and reset being paired across different periods as a P1 trust failure. This design carries that lesson into the bubble with an exact per-window reset association: [prior critique](../.impeccable/critique/2026-10-16T02-09-03Z__design-notch-overview.md).
 
-The root `DESIGN.md` documents the standalone Agent Quota Seam renderer. Its usage colors and identity rules apply to the quota data. Its pure-black material and native geometry do not replace Bloom's own theme or overlay behavior.
+The root `DESIGN.md` documents the standalone Agent Quota Seam renderer. Its usage colors and identity rules apply to the quota data. Its pure-black material and native geometry do not replace Tidemark's own theme or overlay behavior.
 
 The quota protocol currently transmits resets in detail rows and an agent-level five-hour reset. It does not attach a reset or canonical period to each structured window. The bubble requires the additive per-window contract above so each reset can be proven to belong to the ring it labels.
 
 ## NOT in scope
 
 - Replacing, consolidating, or changing the urgent alert strip.
-- Adding Bloom's dock or changing the installed dock, MyDockFinder, or Windows taskbar behavior.
+- Adding Tidemark's dock or changing the installed dock, MyDockFinder, or Windows taskbar behavior.
 - Adding quota providers, provider API calls, credentials, polling intervals, or background work.
 - Replacing the full Agent Quotas panel or changing its current selection, refresh, or reset-display settings.
 - Substituting daily, monthly, count-based, or unlimited readings for the requested five-hour and weekly windows.
@@ -165,26 +165,26 @@ Synthesized from this review. These are design tasks only; no application code c
 
 - [ ] **T1 (P1, human: ~3h / CC+gstack: ~25min)** - Quota protocol - Add canonical period and exact reset fields to each top-level and grouped window; omit unlimited pools from numeric candidates.
   - Surfaced by: Selection semantics - the current protocol cannot guarantee that a ring's reset belongs to its winning pool.
-  - Files: `quota/quota.go`, provider readers under `quota/`, `quota/service_protocol.go`, `quota/service.go`, `bloom/src/quota/protocol.ts`.
+  - Files: `quota/quota.go`, provider readers under `quota/`, `quota/service_protocol.go`, `quota/service.go`, `tidemark/src/quota/protocol.ts`.
   - Verify: fixtures prove finite 0% differs from unlimited, top-level and grouped resets remain paired, and old snapshots without optional fields still parse.
 - [ ] **T2 (P1, human: ~3h / CC+gstack: ~20min)** - Quota selection - Add a pure representative and ring view model with deterministic ranking, stale handling, empty states, and hover-session identity locking.
   - Surfaced by: Pass 1 and Pass 2 - the draft lacked a precise ranking and state contract.
-  - Files: `bloom/src/quota/quotaView.ts`, related quota view tests, `bloom/src/App.tsx`.
+  - Files: `tidemark/src/quota/quotaView.ts`, related quota view tests, `tidemark/src/App.tsx`.
   - Verify: numeric zero, absent periods, grouped buckets, ties, unsupported periods, stale/failed readings, pending snapshots, and identity stability.
 - [ ] **T3 (P1, human: ~4h / CC+gstack: ~30min)** - Companion capsule - Render the paired rings, matched reset captions, states, theme, reduced-motion behavior, and accessible label.
   - Surfaced by: Pass 1, Pass 3, Pass 4, Pass 5, and Pass 6 - the visual hierarchy and behavior needed concrete rules.
-  - Files: `bloom/src/App.tsx`, `bloom/src/App.css`, `bloom/src/quota/QuotaPeek.tsx`, `bloom/src/quota/QuotaPeek.css`, `bloom/src/quota/quotaView.ts`.
+  - Files: `tidemark/src/App.tsx`, `tidemark/src/App.css`, `tidemark/src/quota/QuotaPeek.tsx`, `tidemark/src/quota/QuotaPeek.css`, `tidemark/src/quota/quotaView.ts`.
   - Verify: visual states in light/dark themes; labels, stale, dashes, contrast, accessible name, and reduced motion.
 - [ ] **T4 (P1, human: ~3h / CC+gstack: ~25min)** - Placement and navigation - Measure the bubble with the notch, preserve a continuous hit region, avoid side activities and tooltips, clamp to the host monitor, and open the same selected agent.
   - Surfaced by: Pass 6 and existing geometry review - the bubble must stay clickable and visible under real pointer movement.
-  - Files: `bloom/src/App.tsx`, `bloom/src-tauri/src/window_region.rs` or the existing geometry owner, targeted end-to-end specs.
+  - Files: `tidemark/src/App.tsx`, `tidemark/src-tauri/src/window_region.rs` or the existing geometry owner, targeted end-to-end specs.
   - Verify: native pointer sweep and click at top-edge coordinates, music/shelf/urgent overlap, narrow monitor, and 100/125/150/200% DPI.
 
 ## NOT in scope for this review
 
 - Application implementation, packaging, installation, or live desktop changes. This pass updates the design document only.
 - Generating mockups. The gstack design binary is unavailable in this environment; no hand-built mockup was substituted.
-- Rewriting the root `DESIGN.md`, which documents the standalone native Agent Quota widget rather than Bloom's overlay design system.
+- Rewriting the root `DESIGN.md`, which documents the standalone native Agent Quota widget rather than Tidemark's overlay design system.
 
 ## Design review scorecard
 
@@ -194,7 +194,7 @@ Synthesized from this review. These are design tasks only; no application code c
 | 2. Interaction state coverage | 5/10 | 9/10 | Added explicit loading, partial, stale, failed, unsupported, update, and click behavior. |
 | 3. User journey and emotional arc | 6/10 | 9/10 | Added a six-step journey and five-second, five-minute, long-use goals. |
 | 4. AI slop risk | 8/10 | 9/10 | One necessary interactive capsule; specific data hierarchy and motion; no generic dashboard patterns. No mockup pixels were available to inspect. |
-| 5. Design system alignment | 6/10 | 9/10 | Bound the surface to Bloom theme variables and reused quota marks, ring, thresholds, and button styling. |
+| 5. Design system alignment | 6/10 | 9/10 | Bound the surface to Tidemark theme variables and reused quota marks, ring, thresholds, and button styling. |
 | 6. Responsive and accessibility | 5/10 | 8/10 | Added narrow layout, monitor/DPI bounds, an explicit pointer-first boundary, accessible naming, contrast, and reduced-motion behavior. |
 | 7. Unresolved decisions | Not scored | 0 open | Design choices are resolved in this draft. Final user approval remains the Office Hours gate before implementation. |
 
@@ -204,7 +204,7 @@ Pass 4 evidence: classifier `OPERATE`. Hard-rejection patterns: none in the writ
 
 | Litmus | Result | Evidence |
 |---|---|---|
-| Bloom and quota are recognizable at first glance | Yes | The notch remains the anchor; an authentic agent mark, name, and two explicit quota periods identify the payload. |
+| Tidemark and quota are recognizable at first glance | Yes | The notch remains the anchor; an authentic agent mark, name, and two explicit quota periods identify the payload. |
 | One strong visual anchor | Yes | The two live quota rings carry the glance. |
 | Understandable by scanning | Yes | The name, `5h`, `Week`, percentages, and reset captions are specified in that order. |
 | Each section has one job | Yes | The capsule reports one representative; the full panel remains the comparison surface. |

@@ -1,5 +1,5 @@
 {
-  "name": "agent-quota-room-to-build",
+  "name": "tidemark-room-to-build",
   "private": true,
   "type": "module",
   "scripts": {

@@ -7,7 +7,7 @@ export const SHOTS = [
  {id:'attention',from:1020,duration:210,title:'A heads-up.\nBefore the limit.',label:'Critical usage'},
  {id:'refresh',from:1230,duration:210,title:'Refresh.\nStay in flow.',label:'Stale to fresh'},
  {id:'space',from:1440,duration:180,title:'Always there.\nOut of your way.',label:'Return to focus'},
- {id:'end',from:1620,duration:180,title:'Room to build.',label:'Agent Quota inside Bloom'},
+ {id:'end',from:1620,duration:180,title:'Room to build.',label:'Tidemark'},
 ] as const;
 export const TOTAL=1800;
 export const SFX=[

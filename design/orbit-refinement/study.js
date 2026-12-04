@@ -38,7 +38,7 @@ const state = {
   scene: 'normal', desktop: 'dark', compact: false, selected: 'claude',
   pinned: { A: false, B: false, C: false }, open: { A: true, B: true, C: true },
   clocks: new Set(), groups: false, recovery: false, refreshing: false, refreshed: false,
-  preferred: saved('agentquota-refinement-choice', 'A'), notes: saved('agentquota-refinement-notes'),
+  preferred: saved('tidemark-quota-refinement-choice', 'A'), notes: saved('tidemark-quota-refinement-notes'),
   status: '', reveal: '',
 };
 const tone = value => value >= 90 ? 'danger' : value >= 70 ? 'warning' : 'healthy';
@@ -137,7 +137,7 @@ function comparison() {
 function render(restoreFocus = true) {
   const old = document.activeElement;
   const identity = restoreFocus && old && old !== document.body ? { id: old.id, action: old.dataset.action, agent: old.dataset.id, variant: old.dataset.v, footprint: old.dataset.value } : null;
-  document.getElementById('app').innerHTML = `<div class="study-shell"><header class="study-header"><a class="product-name" href="/">Agent Quota<span class="version-note">Design study</span></a><a class="original-link" href="http://127.0.0.1:4187/" target="_blank" rel="noopener">Original concepts${icon('right')}</a></header><div class="study-title"><div><h1>Small presence.<br>Clear picture.</h1><p>A quieter companion for the way you work.</p></div><div class="study-intent"><span>A / Orbit is your preferred base.</span><p>Three refinements. One familiar purpose.<br>Every agent, a little easier to read.</p></div></div><nav class="study-navigation" aria-label="Compare concepts">${conceptTabs()}</nav>${controls()}${state.compare ? comparison() : studio()}<section class="feedback-section" aria-labelledby="feedback-title"><div><h2 id="feedback-title">What should we keep?</h2><p>Orbit is the foundation. Note the details you like<br>or the parts you would combine.</p><span class="local-note">Notes stay in this browser.</span></div><div class="feedback-input"><label class="sr-only" for="design-notes">Design feedback</label><textarea id="design-notes" rows="3" placeholder="The rail from Orbit, the compact tab from Focus…"></textarea><div><span>Working direction: <b>${concepts[state.preferred]?.name || 'Orbit'}</b></span><button class="save-notes" data-action="save-notes">Save notes${icon('check')}</button></div></div></section><footer class="study-footer"><p>Interactive design prototypes · sample data · no live account reads</p><p>Inter · existing agent marks · original quota thresholds</p></footer><div class="announcement" role="status" aria-live="polite">${state.status}</div></div>`;
+  document.getElementById('app').innerHTML = `<div class="study-shell"><header class="study-header"><a class="product-name" href="/">Tidemark<span class="version-note">Design study</span></a><a class="original-link" href="http://127.0.0.1:4187/" target="_blank" rel="noopener">Original concepts${icon('right')}</a></header><div class="study-title"><div><h1>Small presence.<br>Clear picture.</h1><p>A quieter companion for the way you work.</p></div><div class="study-intent"><span>A / Orbit is your preferred base.</span><p>Three refinements. One familiar purpose.<br>Every agent, a little easier to read.</p></div></div><nav class="study-navigation" aria-label="Compare concepts">${conceptTabs()}</nav>${controls()}${state.compare ? comparison() : studio()}<section class="feedback-section" aria-labelledby="feedback-title"><div><h2 id="feedback-title">What should we keep?</h2><p>Orbit is the foundation. Note the details you like<br>or the parts you would combine.</p><span class="local-note">Notes stay in this browser.</span></div><div class="feedback-input"><label class="sr-only" for="design-notes">Design feedback</label><textarea id="design-notes" rows="3" placeholder="The rail from Orbit, the compact tab from Focus…"></textarea><div><span>Working direction: <b>${concepts[state.preferred]?.name || 'Orbit'}</b></span><button class="save-notes" data-action="save-notes">Save notes${icon('check')}</button></div></div></section><footer class="study-footer"><p>Interactive design prototypes · sample data · no live account reads</p><p>Inter · existing agent marks · original quota thresholds</p></footer><div class="announcement" role="status" aria-live="polite">${state.status}</div></div>`;
   document.getElementById('scene').value = state.scene;
   document.getElementById('desktop').value = state.desktop;
   document.getElementById('design-notes').value = state.notes;
@@ -175,8 +175,8 @@ document.addEventListener('click', event => {
     case 'clock': state.clocks.has(id) ? state.clocks.delete(id) : state.clocks.add(id); break;
     case 'groups': state.groups = !state.groups; break;
     case 'recovery': state.recovery = !state.recovery; break;
-    case 'choose': state.preferred = variant; persist('agentquota-refinement-choice', variant); state.status = `${concepts[variant].name} saved locally as the working direction.`; break;
-    case 'save-notes': persist('agentquota-refinement-notes', state.notes); state.status = 'Design notes saved in this browser.'; break;
+    case 'choose': state.preferred = variant; persist('tidemark-quota-refinement-choice', variant); state.status = `${concepts[variant].name} saved locally as the working direction.`; break;
+    case 'save-notes': persist('tidemark-quota-refinement-notes', state.notes); state.status = 'Design notes saved in this browser.'; break;
     case 'refresh':
       if (state.refreshing) return;
       state.refreshing = true;

@@ -36,7 +36,7 @@ export const NotchHook:React.FC<{title?:string}>=({title=FULL_SHOTS[0].title})=>
  </div>
  <Title text={title} center top={110} size={108} delay={108}/>
  <div style={{opacity:r(f,158,190)}}>{['music','calendar','controls'].map((src,i)=><Picture key={src} src={src} x={130+i*580} y={760} w={500} rotY={(i-1)*-10} rotX={10}/>)}</div>
- <Eyebrow text="BLOOM + AGENT QUOTA"/>
+ <Eyebrow text="TIDEMARK"/>
  </AbsoluteFill>;
 };
 
@@ -140,18 +140,18 @@ export const PersonalWorld:React.FC<{title?:string}>=({title=FULL_SHOTS[10].titl
  </AbsoluteFill>;
 };
 
-export const BloomEnd:React.FC<{title?:string}>=({title=FULL_SHOTS[11].title})=>{
+export const TidemarkEnd:React.FC<{title?:string}>=({title=FULL_SHOTS[11].title})=>{
  const f=useCurrentFrame();return <AbsoluteFill><Stage light horizon={.5}/>
  {['music','calendar','shelf','controls'].map((src,i)=>{const p=r(f,0+i*2,40+i*2,move);return <Picture key={src} src={src} x={m([-450,350,1150,1850][i],880,p)} y={m(790,0,p)} w={m(450,160,p)} rotZ={m([-15,-6,6,15][i],0,p)} opacity={1-r(f,25,50)}/>})}
  <Picture src="rest" x={820} y={0} w={280} opacity={r(f,25,48)}/>
- <Img src={staticFile('bloom.svg')} style={{position:'absolute',left:889,top:250,width:142,height:142,opacity:r(f,8,32)}}/>
- <Title text="Bloom" light center top={430} size={128} delay={18}/>
+ <Img src={staticFile('tidemark.svg')} style={{position:'absolute',left:820,top:265,width:280,height:120,opacity:r(f,8,32)}}/>
+ <Title text="Tidemark" light center top={430} size={128} delay={18}/>
  <Title text={title} light center top={620} size={78} delay={30}/>
- <div style={{position:'absolute',top:790,width:'100%',textAlign:'center',fontSize:38,color:'#6a676e',opacity:r(f,32,58)}}>With Agent Quota.</div>
+ <div style={{position:'absolute',top:790,width:'100%',textAlign:'center',fontSize:38,color:'#6a676e',opacity:r(f,32,58)}}>With Tidemark Quota.</div>
  </AbsoluteFill>;
 };
 
-export const FULL_SCENES=[NotchHook,MusicWorld,FocusWorld,ShelfWorld,ControlsWorld,ConnectionsWorld,StatusWorld,EdgesWorld,QuotasWorld,OverviewWorld,PersonalWorld,BloomEnd];
+export const FULL_SCENES=[NotchHook,MusicWorld,FocusWorld,ShelfWorld,ControlsWorld,ConnectionsWorld,StatusWorld,EdgesWorld,QuotasWorld,OverviewWorld,PersonalWorld,TidemarkEnd];
 const Transition:React.FC<{i:number;children:React.ReactNode}>=({i,children})=>{
  const f=useCurrentFrame(),p=r(f,0,20,move);const Previous=FULL_SCENES[Math.max(0,i-1)];let clip:string|undefined;
  if([1,8].includes(i))clip=`inset(${(1-p)*45}% ${(1-p)*35}% ${(1-p)*45}% ${(1-p)*35}% round ${30*(1-p)}px)`;

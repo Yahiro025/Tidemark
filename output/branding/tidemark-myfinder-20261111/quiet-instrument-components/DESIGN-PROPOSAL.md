@@ -1,4 +1,4 @@
-﻿# Bloom — Quiet Instrument interaction proposal
+﻿# Tidemark — Quiet Instrument interaction proposal
 
 Approved direction: Quiet Instrument aesthetic moodboard, selected by Bennett. This is a separate design study; it does not approve or implement changes in the running app.
 
@@ -29,17 +29,17 @@ Approved direction: Quiet Instrument aesthetic moodboard, selected by Bennett. T
 - Keep Inter; tabular numerals for percentage, clock and resets.
 - Flat quota rows: name and percent, thin usage bar, reset aligned right, footer “Just checked”; no global failure count.
 - Failure / waiting / stale remain distinct; stale retains the last good value; unknown values are never invented zeros.
-- No new activation, Escape, click-outside or global keyboard behavior is proposed for Bloom's focus-free surface.
+- No new activation, Escape, click-outside or global keyboard behavior is proposed for Tidemark's focus-free surface.
 - The keyboard controls in the independent HTML document do not prove native focus-free accessibility.
 - Proposed normal-settings surface colors require contrast verification in the real settings window before adoption.
 
 ## Existing source / adoption ownership
-- bloom/package.json: React, framer-motion, lucide-react are declared project dependencies. No new component or animation package is needed.
-- bloom/src/quota/useSlidingPad.ts: measured selection pad with resize/initial-mount instant placement and reduced motion.
-- bloom/src/quota/QuotaPanel.tsx: QuotaHoverCard, AnimatePresence, useReducedMotion, flat detail composition.
-- bloom/src/quota/QuotaSpace.css: opaque quota surface, semantic data colors, selection animation.
-- bloom/src/components/EdgeSurface.tsx and EdgeSurface.css: one contour rendering owner; preserve ownership.
-- bloom/src/Settings.tsx and Settings.css: restyle existing controls rather than adding another settings component library.
+- tidemark/package.json: React, framer-motion, lucide-react are declared project dependencies. No new component or animation package is needed.
+- tidemark/src/quota/useSlidingPad.ts: measured selection pad with resize/initial-mount instant placement and reduced motion.
+- tidemark/src/quota/QuotaPanel.tsx: QuotaHoverCard, AnimatePresence, useReducedMotion, flat detail composition.
+- tidemark/src/quota/QuotaSpace.css: opaque quota surface, semantic data colors, selection animation.
+- tidemark/src/components/EdgeSurface.tsx and EdgeSurface.css: one contour rendering owner; preserve ownership.
+- tidemark/src/Settings.tsx and Settings.css: restyle existing controls rather than adding another settings component library.
 
 ## Library provenance and limits
 UI/UX Pro Max is a searchable guidance library, not a downloadable UI component kit.
@@ -47,13 +47,13 @@ Verified matches:
 - styles.csv: minimalism-and-swiss-style / Minimalism & Swiss Style.
 - ux-guidelines.csv: Easing Functions, Reduced Motion, Excessive Motion.
 - quick-reference.md: interruptible/cancellable transitions, immediate state feedback, tabular numerals, semantic colors.
-The automatic system generator also returned landing-page scaffolding and unrelated font/color suggestions; those are rejected for this desktop surface. React stack searches returned no verified match after the one permitted retry; stack-specific mapping here comes from the actual Bloom source, not a fabricated database result.
+The automatic system generator also returned landing-page scaffolding and unrelated font/color suggestions; those are rejected for this desktop surface. React stack searches returned no verified match after the one permitted retry; stack-specific mapping here comes from the actual Tidemark source, not a fabricated database result.
 
-The standalone preview uses native HTML/CSS/Web Animations to demonstrate the proposed feel without installing dependencies. In Bloom, reuse the existing Framer Motion and CSS equivalents. It does not constitute a product implementation or native interaction verification.
+The standalone preview uses native HTML/CSS/Web Animations to demonstrate the proposed feel without installing dependencies. In Tidemark, reuse the existing Framer Motion and CSS equivalents. It does not constitute a product implementation or native interaction verification.
 
 
 
-## Apply the same language across Bloom
+## Apply the same language across Tidemark
 | Surface | Treatment | Behavior |
 | --- | --- | --- |
 | Resting notch | Existing centered opaque-black housing; sharp Inter status text, clock inside | Preserve content-width housing and agent-mark cycling; main integration work owns shape and native hit geometry |

@@ -1,10 +1,10 @@
-BLOOM + AGENT QUOTA — ONE NOTCH AWAY
+TIDEMARK — ONE NOTCH AWAY
 Original concept, storyboard, animation, and edit for this project.
 
-Real interface: the local Bloom 3.10.0 companion and Agent Quota integration.
-Bloom source: GPL-3.0-only (bloom/package.json). Interface captures use fictional demo readings.
+Real interface: the local Tidemark companion and its quota integration.
+Tidemark source: GPL-3.0-only (tidemark/LICENSE). Interface captures use fictional demo readings.
 Provider marks are shown to identify the supported services, with no implication of endorsement.
-Mark provenance is retained at ../../internal/marks/assets/ATTRIBUTION.md and ../../bloom/src/quota/marks/ATTRIBUTION.md.
+Mark provenance is retained at ../../tidemark-native/assets/marks/ATTRIBUTION.md.
 Codex vector macro: existing LobeHub Icons paths, MIT; license copied to public/LOBEHUB-MIT-LICENSE.txt.
 Inter font: project-bundled Inter, SIL Open Font License. Original font source: https://github.com/rsms/inter
 

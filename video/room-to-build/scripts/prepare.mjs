@@ -1,12 +1,7 @@
 import fs from 'node:fs';
 import {execFileSync} from 'node:child_process';
-const s=fs.readFileSync('../../bloom/src/quota/marks/index.tsx','utf8');
-const p=s.match(/const markCodex =\s*"([^"]+)/)[1];
-const g=s.match(/const markCodexGlyph =\s*"([^"]+)/)[1];
-fs.writeFileSync('public/codex-mark.svg',`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="12" fill="white"/><defs><linearGradient id="c" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#B1A7FF"/><stop offset=".5" stop-color="#7A9DFF"/><stop offset="1" stop-color="#3941FF"/></linearGradient></defs><path d="${p}" fill="url(#c)"/><path d="${g}" fill="white"/></svg>`);
-fs.copyFileSync('../../internal/marks/assets/LOBEHUB-MIT-LICENSE.txt','public/LOBEHUB-MIT-LICENSE.txt');
-const licenses=fs.readdirSync('../../internal/text/assets').filter(f=>/license|ofl/i.test(f));
-for(const file of licenses)fs.copyFileSync('../../internal/text/assets/'+file,'public/fonts/'+file);
+const s=fs.readFileSync('../../tidemark-native/assets/marks/chatgpt.svg','utf8');
+fs.writeFileSync('public/codex-mark.svg',s.replace('fill="currentColor"','fill="white"'));
 const crops={
  'overview-row':['overview',12,60,462,72],
  'codex-row':['codex',12,60,462,72],

@@ -2,7 +2,7 @@ import subprocess,json,re,hashlib
 from pathlib import Path
 from PIL import Image,ImageDraw
 ROOT=Path('out'); Q=ROOT/'qa'/'final';Q.mkdir(parents=True,exist_ok=True)
-files=[ROOT/'Bloom-One-Notch-Away.mp4',ROOT/'Bloom-One-Notch-Away-SFX.mp4']
+files=[ROOT/'Tidemark-One-Notch-Away.mp4',ROOT/'Tidemark-One-Notch-Away-SFX.mp4']
 def call(args):
     p=subprocess.run(args,capture_output=True,text=True)
     if p.returncode: raise RuntimeError(p.stderr)
