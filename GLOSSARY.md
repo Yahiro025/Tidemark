@@ -1,4 +1,4 @@
-# Agent Quota
+# Tidemark
 
 Usage limits for the coding agents a person already uses and signs in to.
 
@@ -56,10 +56,18 @@ The name of the desktop shell. The pill, the popover, and Settings are its quota
 **Top bar**:
 An application bar or taskbar reserved along the top edge of the primary display (such as MyDockFinder) that shrinks the desktop work area below the physical top edge of the monitor.
 
+### Names
+
+**Bloom (former name)**:
+The name used before Tidemark for the app and its data folders. Persisted names are migrated once at boot; see `AGENTS.md`.
+
+**agent-quota (former name)**:
+The name used before Tidemark for the quota crate, the helper binary, and the GitHub repo. The repo keeps that name until it is renamed outside the code.
+
 ### Media
 
 **Lyrics**:
-The words of the currently playing track. Synced lyrics carry a time for each line; unsynced lyrics have none. Bloom has lyrics only for Spotify tracks.
+The words of the currently playing track. Synced lyrics carry a time for each line; unsynced lyrics have none. Tidemark has lyrics only for Spotify tracks.
 _Avoid_: captions, subtitles
 
 **Lyrics section**:

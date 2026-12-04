@@ -1,5 +1,5 @@
 ---
-name: Agent Quota
+name: Tidemark
 description: Tidemark's warm taskbar pill and Agent quota popover, drawn with GPUI on Windows.
 colors:
   surface: "#faf8f5"
@@ -48,7 +48,7 @@ components:
   logo-tile: { size: "18px" }
 ---
 
-# Design System: Agent Quota
+# Design System: Tidemark
 
 ## Overview
 

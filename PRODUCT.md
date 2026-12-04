@@ -25,8 +25,8 @@ Windows desktop. Tidemark keeps the native Windows taskbar and paints its pill i
 ## Capabilities and Constraints
 
 - Agents: Claude, Kiro, Codex, Open Design, Copilot, Devin, Antigravity, Grok Bot, Command Code, Qoder, and OpenCode. A missing or failed reader shows as failed with a reason. The others keep working.
-- The only quota UI is the Tidemark taskbar pill. Do not launch a floating `agentquota.exe` window.
-- `agentquota.exe` is a console binary for `--print`, `--quota-service` (tests), and the Claude and Antigravity hooks. Tidemark never spawns it at runtime.
+- The only quota UI is the Tidemark taskbar pill. Do not launch a floating `tidemark-quota.exe` window.
+- `tidemark-quota.exe` is a console binary for `--print`, `--quota-service` (tests), and the Claude and Antigravity hooks. Tidemark never spawns it at runtime.
 - The pill is focus-free: no activation, no Escape, no click-outside dismissal.
 - Credentials are read-only. They are not cached and not written to logs.
 - Quota rows are flat: a usage bar and percent beside the label, the reset on the right. The footer says "Just checked" while the newest reading is under 60 s old, then "Checked Nm ago". There is no global "1 failed" count.
@@ -43,7 +43,7 @@ The desktop shell is named Tidemark. This repository is the quota module that Ti
 
 - `AGENTS.md` and `docs/specs/2026-10-13-agent-quota-widget-design.md` describe the readers and the widget contract.
 - `docs/superpowers/specs/2026-10-28-centered-housing-notch-design.md` records the centered housing.
-- `bloom/README.md` is Bloom's public description. It is not a claim about who uses the quota notch.
+- `tidemark/README.md` is Tidemark's public description. It is not a claim about who uses the quota notch.
 - No testimonials, pricing, or usage benchmarks are on hand. Do not invent them.
 
 ## Product Principles
@@ -51,5 +51,5 @@ The desktop shell is named Tidemark. This repository is the quota module that Ti
 - The pill is for a glance while coding, not a second application.
 - One agent's failure stays that agent's failure.
 - Credentials are read, never kept.
-- Closing Bloom gives the Windows desktop back.
+- Closing Tidemark gives the Windows desktop back.
 - The housing stays out of the way of the windows already on screen.
