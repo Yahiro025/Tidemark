@@ -61,8 +61,6 @@ pub struct Feel {
     pub enter_rise_px: f32,
     /// How far it tucks back toward the pill on exit.
     pub exit_tuck_px: f32,
-    /// The watch stage's horizontal travel.
-    pub stage_slide_px: f32,
 }
 
 impl FeelTone {
@@ -79,7 +77,6 @@ impl FeelTone {
                 row_glide_ms: 150,
                 enter_rise_px: 8.0,
                 exit_tuck_px: 6.0,
-                stage_slide_px: 8.0,
             },
             FeelTone::Soft => Feel {
                 fast_ms: 150,
@@ -92,7 +89,6 @@ impl FeelTone {
                 row_glide_ms: 220,
                 enter_rise_px: 6.0,
                 exit_tuck_px: 6.0,
-                stage_slide_px: 8.0,
             },
             FeelTone::Lively => Feel {
                 fast_ms: 80,
@@ -105,7 +101,6 @@ impl FeelTone {
                 row_glide_ms: 130,
                 enter_rise_px: 8.0,
                 exit_tuck_px: 6.0,
-                stage_slide_px: 12.0,
             },
         }
     }
@@ -396,7 +391,6 @@ mod tests {
         assert_eq!(soft.row_glide_ms, 220);
         assert_eq!(soft.enter_rise_px, 6.0);
         assert_eq!(soft.exit_tuck_px, 6.0);
-        assert_eq!(soft.stage_slide_px, 8.0);
         // An exit is always shorter than the entrance it mirrors.
         assert!(soft.exit_base_ms < soft.base_ms);
         // The soft tone is slower than the crisp one it replaced, but never

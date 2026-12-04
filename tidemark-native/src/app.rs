@@ -450,7 +450,6 @@ pub fn run(cx: &mut App, options: RunOptions, boot: Boot) -> anyhow::Result<()> 
     }
     pill_state.hidden = settings.hidden_agents();
     pill_state.pinned = settings.quota_pinned;
-    pill_state.watch_enabled = settings.quota_watch_enabled;
     pill_state.utc_offset_secs = utc_offset;
     pill_state.now = snapshot_now(&pill_state.agents);
     pill_state.reduced_motion = window::reduced_motion();
@@ -1004,9 +1003,8 @@ fn settings_hooks(
 fn apply_settings(target: &PillTarget, settings: &Settings, cx: &mut App) {
     let hidden = settings.hidden_agents();
     let pinned = settings.quota_pinned;
-    let watch = settings.quota_watch_enabled;
     target.pill.update(cx, |pill, cx| {
-        pill.set_preferences(hidden, pinned, watch, cx);
+        pill.set_preferences(hidden, pinned, cx);
     });
     let state = target.pill.read(cx).state().clone();
     if needs_reanchor(&state, window::window_scale(target.hwnd)) {
@@ -1646,33 +1644,6 @@ async fn run_shot_all(
     select_for_proof(cx, &target, "opendesign");
     settle(cx, 420).await;
     capture_proof(cx, &target, &dir, "05-popover-opendesign.png", Some(8.0)).await;
-
-    // 6. Claude with the Quota-Ready Watch focus stage open. The stage is
-    //    enabled for the capture only and never persisted.
-    let _ = cx.update(|cx| {
-        target.pill.update(cx, |pill, cx| {
-            pill.select("claude", cx);
-            let hidden = pill.state().hidden.clone();
-            let pinned = pill.state().pinned;
-            pill.set_preferences(hidden, pinned, true, cx);
-            if !pill.state().watch_stage_open {
-                pill.toggle_watch_stage_for_proof(cx);
-            }
-        });
-    });
-    settle(cx, 420).await;
-    capture_proof(cx, &target, &dir, "06-popover-claude-watch.png", Some(8.0)).await;
-
-    // Back, re-open mid-close, then Back again. A recording of this path
-    // exercises the same state transitions without moving the user's pointer.
-    for delay in [70, 90, 280] {
-        let _ = cx.update(|cx| {
-            target
-                .pill
-                .update(cx, |pill, cx| pill.toggle_watch_stage_for_proof(cx))
-        });
-        settle(cx, delay).await;
-    }
 
     let degraded = cx
         .update(|cx| {

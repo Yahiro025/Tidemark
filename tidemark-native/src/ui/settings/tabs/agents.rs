@@ -1,4 +1,4 @@
-//! Agents & Watch: which agents the pill draws and the Quota-Ready Watch.
+//! Agents: which agents the pill draws.
 
 use crate::model::quota::{agent_name, QUOTA_AGENT_IDS};
 use crate::model::settings::Settings;
@@ -40,18 +40,6 @@ pub fn groups(settings: &Settings) -> Vec<Group> {
                 Control::Toggle {
                     key: "tidemark-quota-pinned",
                     value: settings.quota_pinned,
-                },
-            )],
-        },
-        Group {
-            title: "Watch",
-            caption: "",
-            rows: vec![row(
-                "Quota-ready watch",
-                "Alert once when every restricting window of an agent has quota left",
-                Control::Toggle {
-                    key: "tidemark-quota-watch-enabled",
-                    value: settings.quota_watch_enabled,
                 },
             )],
         },

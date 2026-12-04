@@ -71,7 +71,6 @@ All additions are off by default. Enable them from Settings; values are stored a
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `tidemark-quota-watch-enabled` | `"true"` / `"false"` | `"false"` | Notify when a watched quota is confirmed below its limit by a fresh reading. |
 | `tidemark-shelf-batch-enabled` | `"true"` / `"false"` | `"false"` | Enable explicit shelf grouping and batch drag-out. |
 | `tidemark-presentation-enabled` | `"true"` / `"false"` | `"false"` | Enable the session-only presentation privacy controls. |
 | `tidemark-wda-capture-exclusion` | `"true"` / `"false"` | `"false"` | Opt in to experimental Windows capture exclusion while presentation privacy is active. |

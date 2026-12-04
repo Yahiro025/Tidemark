@@ -16,7 +16,6 @@ pub mod pill;
 pub mod popover;
 pub mod ring;
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
@@ -26,9 +25,8 @@ use gpui::{
 
 use crate::model::geometry::Rect;
 use crate::model::quota::{
-    agent_arcs, detail_rows, evaluate_quota_watches, left_percent, pace_line,
-    taskbar_inline_limits, visible_agents, QuotaAgent, QuotaArcs, QuotaInstant, QuotaSnapshot,
-    QuotaState, QuotaWatchEntry, QuotaWatchStatus, ResetClockMode,
+    agent_arcs, detail_rows, left_percent, pace_line, taskbar_inline_limits, visible_agents,
+    QuotaAgent, QuotaArcs, QuotaInstant, QuotaSnapshot, QuotaState, ResetClockMode,
 };
 use crate::model::taskbar::{
     fit_taskbar_stack, strip_layout, taskbar_idle_hidden, Alignment, Interaction, Orientation,
@@ -47,8 +45,7 @@ pub const PILL_TITLE: &str = "Agent quota";
 /// clip.
 pub const POPOVER_W: f32 = 428.0;
 
-/// The popover's maximum height before content is clipped. Tall enough for the
-/// Antigravity group header plus the watch stage without trimming either.
+/// The popover's maximum height before content is clipped.
 pub const POPOVER_MAX_H: f32 = 760.0;
 
 /// The gap between the pill and the card, the reference's 8px.
@@ -258,11 +255,6 @@ pub struct PillState {
     pub previous_arcs: Vec<(String, QuotaArcs)>,
     /// The control under the pointer button right now, by id.
     pub pressed_id: Option<String>,
-    /// Watch disclosure, from the collapsed row to the open controls.
-    pub watch_stage_t: Tween,
-    pub watches: HashMap<String, QuotaWatchEntry>,
-    pub watch_enabled: bool,
-    pub watch_stage_open: bool,
     /// Start of the refresh spin, in milliseconds.
     pub refresh_started_ms: Option<i64>,
     pub reduced_motion: bool,
@@ -296,10 +288,6 @@ impl Default for PillState {
             ticker_t: Tween::settled(0.0),
             previous_arcs: Vec::new(),
             pressed_id: None,
-            watch_stage_t: Tween::settled(0.0),
-            watches: HashMap::new(),
-            watch_enabled: false,
-            watch_stage_open: false,
             refresh_started_ms: None,
             reduced_motion: false,
             now_ms: 0,
@@ -412,7 +400,6 @@ impl PillState {
             || self.open_t.active(self.now_ms)
             || self.selected_bar_t.active(self.now_ms)
             || self.card_h_t.active(self.now_ms)
-            || self.watch_stage_t.active(self.now_ms)
             || (self.popover_visible() && self.motion() && (self.refreshing() || self.any_busy()))
     }
 
@@ -614,30 +601,6 @@ impl PillState {
         self.card_h_t = Tween::settled(previous_h);
         self.card_h_t
             .to_curve(target, self.now_ms, duration_ms, curve, self.motion());
-    }
-
-    /// Watch and Back share one reversible position. The destination control is
-    /// live on the click frame, even when the previous transition is unfinished.
-    pub fn watch_stage_paint(&self) -> (f32, f32) {
-        let openness = self.watch_stage_t.value(self.now_ms);
-        let distance = if self.watch_stage_open {
-            1.0 - openness
-        } else {
-            -openness
-        };
-        let slide = if self.reduced_motion {
-            0.0
-        } else {
-            distance * feel().stage_slide_px
-        };
-        (slide, 1.0 - 0.25 * distance.abs())
-    }
-
-    pub fn watch_status(&self, id: &str) -> QuotaWatchStatus {
-        self.watches
-            .get(id)
-            .map(|entry| entry.status)
-            .unwrap_or(QuotaWatchStatus::Idle)
     }
 
     fn snapshot_arcs(&mut self) {
@@ -953,14 +916,7 @@ fn hero_height(state: &PillState) -> f32 {
             }
             height += notes;
         }
-        if state.watch_enabled {
-            height += WATCH_MARGIN
-                + if state.watch_stage_open {
-                    watch_stage_height(agent)
-                } else {
-                    WATCH_ROW_H
-                };
-        }
+        height += WATCH_MARGIN + WATCH_ROW_H;
     }
     height
 }
@@ -1007,13 +963,6 @@ fn metric_block_height(rows: &[crate::model::quota::QuotaMetricRow]) -> f32 {
             height
         }
     }
-}
-
-/// The focus stage's height: the back row, the agent card, and the arm button.
-/// The card holds a 26 px head (mark + two text lines) above a 12 px window
-/// summary, inside 7 px of vertical padding.
-fn watch_stage_height(_agent: &QuotaAgent) -> f32 {
-    20.0 + 8.0 + 7.0 + 26.0 + 4.0 + 12.0 + 7.0 + 8.0 + 26.0
 }
 
 /// The popover card's logical width.
@@ -1309,11 +1258,6 @@ impl TaskbarPill {
             self.state.hovered_id = None;
         }
         self.state.selected_id = self.state.selected().map(|agent| agent.id.clone());
-        if self.state.watch_enabled {
-            let evaluation =
-                evaluate_quota_watches(&self.state.watches, &self.state.agents, self.state.now_ms);
-            self.state.watches = evaluation.next;
-        }
         mark_data_complete(&self.state.agents);
         // A new reading rolls from the number on screen to the new one.
         self.state.sync_ticker(true);
@@ -1381,34 +1325,23 @@ impl TaskbarPill {
             self.state.leaving.clear();
             self.state.open_t = Tween::settled(self.state.open_t.to);
             self.state.fill_t = Tween::settled(1.0);
-            self.state.watch_stage_t = Tween::settled(f32::from(self.state.watch_stage_open));
             self.state.selected_bar_t = Tween::settled(self.state.selected_bar_t.to);
             self.state.card_h_t = Tween::settled(self.state.card_h_t.to);
             self.state.ticker_t = Tween::settled(self.state.ticker_t.to);
         }
     }
 
-    pub fn set_preferences(
-        &mut self,
-        hidden: Vec<String>,
-        pinned: bool,
-        watch_enabled: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if self.state.hidden != hidden
-            || self.state.pinned != pinned
-            || self.state.watch_enabled != watch_enabled
-        {
+    pub fn set_preferences(&mut self, hidden: Vec<String>, pinned: bool, cx: &mut Context<Self>) {
+        if self.state.hidden != hidden || self.state.pinned != pinned {
             self.state.now_ms = unix_now_ms();
             let previous_h = self.state.displayed_popover_height();
-            let geometry = self.state.hidden != hidden || self.state.watch_enabled != watch_enabled;
+            let geometry = self.state.hidden != hidden;
             self.state.hidden = hidden;
             self.state.selected_id = self.state.selected().map(|agent| agent.id.clone());
             self.state.pinned = pinned;
-            self.state.watch_enabled = watch_enabled;
             if geometry {
-                // Hiding an agent refolds the marks, and enabling the watch
-                // adds a section: both move geometry without a select.
+                // Hiding an agent refolds the marks, moving geometry without a
+                // select.
                 self.state.snap_selected_bar();
                 self.state.glide_card_height(previous_h);
                 self.changed();
@@ -1455,8 +1388,6 @@ impl TaskbarPill {
         }
         self.state.now_ms = unix_now_ms();
         if expanded && !self.state.popover_visible() {
-            self.state.watch_stage_open = false;
-            self.state.watch_stage_t = Tween::settled(0.0);
             // Every open starts collapsed: the hover target is the selected
             // row plus `+N more`, and the snap below measures that card.
             // A `+N` open instead lands unfolded and pinned, so the snap
@@ -1695,33 +1626,6 @@ impl TaskbarPill {
         self.state.pressed_id.as_deref() == Some(id)
     }
 
-    /// The watch stage's transition: sliding in from the row it replaces, or
-    /// back out toward it. Reduced motion keeps the crossfade only.
-    fn set_watch_stage(&mut self, open: bool, cx: &mut Context<Self>) {
-        if self.state.watch_stage_open == open {
-            return;
-        }
-        self.state.now_ms = unix_now_ms();
-        let previous_h = self.state.displayed_popover_height();
-        self.state.watch_stage_open = open;
-        self.state.watch_stage_t.to_curve(
-            f32::from(open),
-            self.state.now_ms,
-            feel().base_ms,
-            if self.state.reduced_motion {
-                Curve::EaseFade
-            } else {
-                Curve::EaseOut
-            },
-            true,
-        );
-        // The focus stage is taller than the collapsed row, so the card glides
-        // to its new height instead of stretching in one frame.
-        self.state.glide_card_height(previous_h);
-        self.changed();
-        cx.notify();
-    }
-
     pub fn toggle_clock(&mut self, cx: &mut Context<Self>) {
         self.state.clock_mode = self.state.clock_mode.toggled();
         cx.notify();
@@ -1734,33 +1638,6 @@ impl TaskbarPill {
         self.state.pinned = pinned;
         self.changed();
         cx.notify();
-    }
-
-    fn arm_watch(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.state
-            .watches
-            .insert(id.to_string(), QuotaWatchEntry::armed());
-        self.changed();
-        cx.notify();
-    }
-
-    fn disarm_watch(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.state
-            .watches
-            .insert(id.to_string(), QuotaWatchEntry::default());
-        self.changed();
-        cx.notify();
-    }
-
-    fn toggle_watch_stage(&mut self, cx: &mut Context<Self>) {
-        let open = !self.state.watch_stage_open;
-        self.set_watch_stage(open, cx);
-    }
-
-    /// The passive proof opens the watch stage without a pointer. Same state
-    /// change a click makes, so the capture shows the real panel.
-    pub fn toggle_watch_stage_for_proof(&mut self, cx: &mut Context<Self>) {
-        self.toggle_watch_stage(cx);
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2142,26 +2019,6 @@ mod tests {
     }
 
     #[test]
-    fn arming_a_watch_waits_and_a_ready_reading_disarms_it() {
-        let mut state = six_visible();
-        state.watch_enabled = true;
-        state
-            .watches
-            .insert("codex".to_string(), QuotaWatchEntry::armed());
-        assert_eq!(state.watch_status("codex"), QuotaWatchStatus::Armed);
-
-        // Codex reports 5h 9% and week 40%: every restricting window is under
-        // 100%, so the evaluation flips it to ready.
-        let evaluation = evaluate_quota_watches(&state.watches, &state.agents, 1_000);
-        assert_eq!(evaluation.newly_ready, vec!["codex".to_string()]);
-        assert_eq!(evaluation.next["codex"].status, QuotaWatchStatus::Ready);
-
-        // A second evaluation has nothing left to flip.
-        let again = evaluate_quota_watches(&evaluation.next, &state.agents, 2_000);
-        assert!(again.newly_ready.is_empty());
-    }
-
-    #[test]
     fn the_capsule_takes_the_hover_reserve_only_while_a_readout_is_open() {
         let mut state = six_visible();
         let resting = pill_width(&state, 400.0).0;
@@ -2392,10 +2249,6 @@ mod tests {
             popover_height(&state),
             2.0 + HEADER_H + rows + HERO_MARGIN + hero_height(&state) + footer
         );
-
-        // The watch row and the focus stage each replace the other, and the
-        // stage is the taller of the two.
-        assert!(watch_stage_height(state.inspected().expect("selected")) > WATCH_ROW_H);
 
         // A hero card with two metric rows carries its head, both rows, and the
         // watch row without overrunning the card.
@@ -2632,8 +2485,14 @@ mod tests {
         // Two headers over two short rows each, one group gap between them.
         let block = GROUP_HEAD_H * 2.0 + GROUP_GAP + 4.0 * (METRIC_GAP + METRIC_H);
         assert!((metric_block_height(&rows) - block).abs() < 0.01);
-        let head =
-            2.0 + HERO_PAD_Y * 2.0 + HERO_HEAD_H + HERO_ROWS_MT + HERO_DIVIDER + HERO_ROWS_PT;
+        let head = 2.0
+            + HERO_PAD_Y * 2.0
+            + HERO_HEAD_H
+            + HERO_ROWS_MT
+            + HERO_DIVIDER
+            + HERO_ROWS_PT
+            + WATCH_MARGIN
+            + WATCH_ROW_H;
         assert!((hero_height(&state) - (head + block)).abs() < 0.01);
     }
 
@@ -2998,26 +2857,6 @@ mod tests {
     }
 
     #[test]
-    fn reversing_watch_preserves_the_current_position_and_restores_the_row() {
-        let mut state = six_visible();
-        state.watch_stage_open = true;
-        state
-            .watch_stage_t
-            .to_curve(1.0, 0, feel().base_ms, Curve::EaseOut, true);
-        state.now_ms = 80;
-        let before = state.watch_stage_t.value(80);
-        assert!(before > 0.0 && before < 1.0);
-        state.watch_stage_open = false;
-        state
-            .watch_stage_t
-            .to_curve(0.0, 80, feel().base_ms, Curve::EaseOut, true);
-        assert_eq!(before, state.watch_stage_t.value(80));
-        assert!(state.watch_stage_paint().0 < 0.0);
-        state.now_ms += feel().base_ms;
-        assert_eq!(state.watch_stage_paint(), (0.0, 1.0));
-    }
-
-    #[test]
     fn the_visual_capsule_breathes_inside_a_region_that_never_thrashes() {
         let mut state = six_visible();
         state.now_ms = 0;
@@ -3145,28 +2984,6 @@ mod tests {
         state.snap_card_height();
         assert!((state.card_h_t.value(0) - popover_height(&state)).abs() < 0.01);
         assert!(!state.card_h_t.active(0));
-    }
-
-    #[test]
-    fn the_card_height_glides_when_the_watch_stage_toggles() {
-        let mut state = six_visible();
-        state.expanded = true;
-        state.watch_enabled = true;
-        state.now_ms = 0;
-        state.selected_id = Some("codex".to_string());
-        state.snap_card_height();
-        let collapsed = popover_height(&state);
-
-        // The same state change `toggle_watch_stage` makes, then its glide.
-        state.watch_stage_open = true;
-        state.glide_card_height(collapsed);
-        let staged = popover_height(&state);
-        assert!(staged > collapsed, "the focus stage is taller than the row");
-        assert!(state.card_h_t.active(0));
-        state.now_ms = feel().base_ms;
-        assert!((state.displayed_popover_height() - staged).abs() < 0.01);
-        assert!(!state.card_h_t.active(state.now_ms));
-        assert!(state.region_popover_height() + 1e-3 >= state.displayed_popover_height());
     }
 
     /// A pill over `six_visible()` with the named readings and the odometer
@@ -3746,13 +3563,9 @@ mod tests {
                     );
                 }
 
-                // Open popover with watch stage active
                 let mut open = hovered.clone();
                 open.expanded = true;
                 open.open_t = Tween::settled(1.0);
-                open.watch_enabled = true;
-                open.watch_stage_open = true;
-                open.watch_stage_t = Tween::settled(1.0);
                 assert_eq!(
                     window_envelope(&open, scale),
                     Some(env),

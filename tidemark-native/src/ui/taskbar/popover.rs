@@ -3,7 +3,7 @@
 //! Ported from `20253ea:tidemark/src/quota/QuotaPanel.tsx` in its `menu` mode plus
 //! `QuotaSpace.css` (`.qs`, `.qs-header`, `.qs-menu-rows`, `.qs-display`) and
 //! `myfinder.css` (`.qs-menu-*`). One flat row per visible agent, a dark hero
-//! card for the selected agent, the `Quota-Ready Watch` section, and a
+//! card for the selected agent, its passive `Quota-Ready Watch` status line, and a
 //! two-button footer.
 //!
 
@@ -14,8 +14,8 @@ use gpui::{
 
 use crate::model::quota::{
     agent_name, detail_rows, last_verified_label, left_percent, pace_line, popover_footer_label,
-    primary_row_for, reading_age_label, row_subline, PaceTone, QuotaAgent, QuotaInstant,
-    QuotaState, QuotaWatchStatus, ResetClockMode, ResetCreditStatus,
+    primary_row_for, quota_watch_status, reading_age_label, row_subline, PaceTone, QuotaAgent,
+    QuotaInstant, QuotaState, QuotaWatchStatus, ResetClockMode, ResetCreditStatus,
 };
 use crate::model::theme;
 use crate::ui::marks::{agent_mark, icon, INK, INK_DARK};
@@ -559,7 +559,7 @@ impl TaskbarPill {
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_y_scroll()
-                    .child(self.hero(cx))
+                    .child(self.hero())
                     .child(
                         div()
                             .id("quota-agent-list")
@@ -880,7 +880,7 @@ impl TaskbarPill {
     }
 
     /// One reading, its reset, and the windows that explain it.
-    fn hero(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn hero(&self) -> AnyElement {
         let Some(agent) = self.state.inspected() else {
             return div().into_any_element();
         };
@@ -1241,9 +1241,7 @@ impl TaskbarPill {
             );
         }
 
-        if self.state.watch_enabled {
-            card = card.child(self.watch_section(agent, cx));
-        }
+        card = card.child(self.watch_section(agent));
 
         card.into_any_element()
     }
@@ -1406,319 +1404,42 @@ impl TaskbarPill {
             .into_any_element()
     }
 
-    /// `Quota-Ready Watch`: collapsed row, or the focus stage with its arm
-    /// button. Ported from `QuotaWatchSection.tsx`.
-    fn watch_section(&self, agent: &QuotaAgent, cx: &mut Context<Self>) -> AnyElement {
-        let status = self.state.watch_status(&agent.id);
-        let (slide, fade) = self.state.watch_stage_paint();
-        if !self.state.watch_stage_open {
-            let icon_name = if status == QuotaWatchStatus::Ready {
-                "check"
-            } else {
-                "bell"
-            };
-            return div()
-                .mt(px(super::WATCH_MARGIN))
-                .flex_shrink_0()
-                .relative()
-                .left(px(slide))
-                .opacity(fade)
-                .child(
-                    div()
-                        .id("quota-watch-row")
-                        .relative()
-                        .top(px(
-                            if self.is_pressed("quota-watch-row") && !self.state.reduced_motion {
-                                1.0
-                            } else {
-                                0.0
-                            },
-                        ))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .h(px(super::WATCH_ROW_H))
-                        .flex_shrink_0()
-                        .px(px(8.0))
-                        .rounded(px(theme::RADIUS_BADGE))
-                        .cursor_pointer()
-                        .text_color(rgb(theme::CARD_DARK_INK_STRONG))
-                        .tooltip(tip("Open watch controls".into()))
-                        .when(self.is_pressed("quota-watch-row"), |element| {
-                            element.bg(alpha(0xffffff, 0.14))
-                        })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|pill, _: &MouseDownEvent, _window, cx| {
-                                cx.stop_propagation();
-                                pill.set_pressed(Some("quota-watch-row".to_string()), cx);
-                            }),
-                        )
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(|pill, _: &MouseUpEvent, _window, cx| {
-                                cx.stop_propagation();
-                                pill.set_pressed(None, cx);
-                                pill.toggle_watch_stage(cx);
-                            }),
-                        )
-                        .on_hover(cx.listener(|pill, hovered: &bool, _window, cx| {
-                            if !*hovered && pill.is_pressed("quota-watch-row") {
-                                pill.set_pressed(None, cx);
-                            }
-                        }))
-                        .child(div().flex_shrink_0().child(icon(
-                            icon_name,
-                            13.0,
-                            theme::CARD_DARK_INK_STRONG,
-                        )))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_1()
-                                .text_size(px(12.0))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .child("Quota-Ready Watch"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(rgb(theme::CARD_DARK_MUTED))
-                                .child(status.label()),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_color(rgb(theme::CARD_DARK_MUTED))
-                                .child(icon("chevron-right", 13.0, theme::CARD_DARK_MUTED)),
-                        ),
-                )
-                .into_any_element();
-        }
-
-        let window_summary = if !agent.buckets.is_empty() {
-            agent
-                .buckets
-                .iter()
-                .map(|window| format!("{}: {}%", window.label, left_percent(window.used)))
-                .collect::<Vec<_>>()
-                .join(" \u{00b7} ")
+    fn watch_section(&self, agent: &QuotaAgent) -> AnyElement {
+        let status = quota_watch_status(agent);
+        let icon_name = if status == QuotaWatchStatus::Ready {
+            "check"
         } else {
-            match agent.used_percent() {
-                Some(used) => format!("Left: {}%", left_percent(used)),
-                None => "No active usage percentage yet".to_string(),
-            }
+            "bell"
         };
-        let button_label = match status {
-            QuotaWatchStatus::Ready => "Ready (Disarmed) \u{00b7} Re-arm",
-            QuotaWatchStatus::Armed => "Disarm Watch",
-            QuotaWatchStatus::Idle => "Arm Watch",
-        };
-        let arm_tip: gpui::SharedString = match status {
-            QuotaWatchStatus::Ready => "Re-arm this watch".into(),
-            QuotaWatchStatus::Armed => "Disarm this watch".into(),
-            QuotaWatchStatus::Idle => "Arm a one-time alert when quota is available".into(),
-        };
-        let back_pressed = self.is_pressed("quota-watch-back");
-        let arm_pressed = self.is_pressed("quota-watch-arm");
-        let shift = |pressed: bool| {
-            if pressed && !self.state.reduced_motion {
-                1.0
-            } else {
-                0.0
-            }
-        };
-
         div()
-            .relative()
-            .left(px(slide))
-            .overflow_hidden()
-            .opacity(fade)
             .mt(px(super::WATCH_MARGIN))
-            .flex()
-            .flex_col()
             .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
             .gap(px(8.0))
+            .h(px(super::WATCH_ROW_H))
+            .px(px(8.0))
+            .rounded(px(theme::RADIUS_BADGE))
+            .text_color(rgb(theme::CARD_DARK_INK_STRONG))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .h(px(20.0))
                     .flex_shrink_0()
-                    .child(
-                        div()
-                            .id("quota-watch-back")
-                            .relative()
-                            .top(px(shift(back_pressed)))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .px(px(6.0))
-                            .py(px(3.0))
-                            .rounded(px(theme::RADIUS_ICON_BTN))
-                            .cursor_pointer()
-                            .text_size(px(11.0))
-                            .text_color(rgb(theme::CARD_DARK_INK_STRONG))
-                            .when(back_pressed, |element| {
-                                element.bg(alpha(0xffffff, 0.14))
-                            })
-                            .tooltip(tip("Back to watch status".into()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|pill, _: &MouseDownEvent, _window, cx| {
-                                    cx.stop_propagation();
-                                    pill.set_pressed(Some("quota-watch-back".to_string()), cx);
-                                }),
-                            )
-                            .on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(|pill, _: &MouseUpEvent, _window, cx| {
-                                    cx.stop_propagation();
-                                    pill.set_pressed(None, cx);
-                                    pill.toggle_watch_stage(cx);
-                                }),
-                            )
-                            .on_hover(cx.listener(|pill, hovered: &bool, _window, cx| {
-                                if !*hovered && pill.is_pressed("quota-watch-back") {
-                                    pill.set_pressed(None, cx);
-                                }
-                            }))
-                            .child(icon("arrow-left", 12.0, theme::CARD_DARK_INK_STRONG))
-                            .child("Back"),
-                    )
-                    .child(
-                        div()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(alpha(0xffffff, 0.08))
-                            .text_size(px(10.5))
-                            .text_color(rgb(theme::CARD_DARK_MUTED))
-                            .child(status.label()),
-                    ),
+                    .child(icon(icon_name, 13.0, theme::CARD_DARK_INK_STRONG)),
             )
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .flex_shrink_0()
-                    .gap(px(4.0))
-                    .px(px(8.0))
-                    .py(px(7.0))
-                    .rounded(px(theme::RADIUS_BADGE))
-                    .bg(alpha(0xffffff, 0.06))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(9.0))
-                            .h(px(26.0))
-                            .flex_shrink_0()
-                            .child(agent_mark(&agent.id, 20.0, INK_DARK))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .gap(px(1.0))
-                                    .child(
-                                        div()
-                                            .h(px(13.0))
-                                            .flex_shrink_0()
-                                            .line_height(px(13.0))
-                                            .text_size(px(11.5))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme::CARD_DARK_INK_STRONG))
-                                            .whitespace_nowrap()
-                                            .child(format!("{} Ready Watch", agent_name(&agent.id))),
-                                    )
-                                    .child(
-                                        div()
-                                            .h(px(12.0))
-                                            .flex_shrink_0()
-                                            .line_height(px(12.0))
-                                            .text_size(px(10.0))
-                                            .text_color(rgb(theme::CARD_DARK_MUTED))
-                                            .whitespace_nowrap()
-                                            .child(
-                                                "One alert when every limited window still has quota left.",
-                                            ),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .h(px(12.0))
-                            .flex_shrink_0()
-                            .line_height(px(12.0))
-                            .text_size(px(10.5))
-                            .text_color(rgb(theme::CARD_DARK_MUTED))
-                            .whitespace_nowrap()
-                            .child(window_summary),
-                    ),
-            )
-            .child(
-                div()
-                    .id("quota-watch-arm")
-                    .relative()
-                    .top(px(shift(arm_pressed)))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(6.0))
-                    .w_full()
-                    .h(px(26.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(alpha(0xffffff, 0.14))
-                    .bg(alpha(0xffffff, 0.08))
-                    .cursor_pointer()
-                    .text_size(px(11.5))
+                    .flex_1()
+                    .text_size(px(12.0))
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgb(theme::CARD_DARK_INK_STRONG))
-                    .when(arm_pressed, |element| {
-                        element.bg(alpha(0xffffff, 0.2))
-                    })
-                    .tooltip(tip(arm_tip))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|pill, _: &MouseDownEvent, _window, cx| {
-                            cx.stop_propagation();
-                            pill.set_pressed(Some("quota-watch-arm".to_string()), cx);
-                        }),
-                    )
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener({
-                            let id = agent.id.clone();
-                            move |pill, _: &MouseUpEvent, _window, cx| {
-                                cx.stop_propagation();
-                                pill.set_pressed(None, cx);
-                                let status = pill.state.watch_status(&id);
-                                if status == QuotaWatchStatus::Armed {
-                                    pill.disarm_watch(&id, cx);
-                                } else {
-                                    pill.arm_watch(&id, cx);
-                                }
-                            }
-                        }),
-                    )
-                    .on_hover(cx.listener(|pill, hovered: &bool, _window, cx| {
-                        if !*hovered && pill.is_pressed("quota-watch-arm") {
-                            pill.set_pressed(None, cx);
-                        }
-                    }))
-                    .when(status == QuotaWatchStatus::Ready, |element| {
-                        element.child(icon("check", 13.0, theme::CARD_DARK_INK_STRONG))
-                    })
-                    .child(button_label),
+                    .child("Quota-Ready Watch"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(theme::CARD_DARK_MUTED))
+                    .child(status.label()),
             )
             .into_any_element()
     }

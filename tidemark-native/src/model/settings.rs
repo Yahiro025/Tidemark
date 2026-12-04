@@ -23,11 +23,10 @@ pub const TIDEMARK_BUILD_VERSION: &str = "5.0.0-dev";
 /// The keys this build reads and writes. Everything else is preserved in
 /// [`Settings::extras`], including every setting the old notch shell owned:
 /// moving it there keeps the value on disk instead of deleting it.
-pub const KNOWN_KEYS: [&str; 11] = [
+pub const KNOWN_KEYS: [&str; 10] = [
     "tidemark-quota-hidden-agents",
     "tidemark-quota-compact",
     "tidemark-quota-pinned",
-    "tidemark-quota-watch-enabled",
     "tidemark-theme-opacity",
     "tidemark-auto-update",
     "tidemark-show-update-indicator",
@@ -75,8 +74,6 @@ pub struct Settings {
     pub quota_compact: bool,
     /// `tidemark-quota-pinned`: the popover stays open until it is dismissed.
     pub quota_pinned: bool,
-    /// `tidemark-quota-watch-enabled`: the Quota-Ready Watch UI is offered.
-    pub quota_watch_enabled: bool,
     /// `tidemark-theme-opacity`: the popover surface's alpha, 0.1..=1.0.
     pub theme_opacity: f32,
     // System, kept because the tray, About tab, and update dot read them.
@@ -97,7 +94,6 @@ impl Default for Settings {
             quota_hidden_agents: Vec::new(),
             quota_compact: false,
             quota_pinned: false,
-            quota_watch_enabled: false,
             theme_opacity: 0.96,
 
             auto_update: false,
@@ -151,7 +147,6 @@ impl Settings {
             quota_hidden_agents: parse_hidden_agents(get("tidemark-quota-hidden-agents")),
             quota_compact: flag("tidemark-quota-compact", false),
             quota_pinned: flag("tidemark-quota-pinned", false),
-            quota_watch_enabled: flag("tidemark-quota-watch-enabled", false),
             theme_opacity: clamp_f32(get("tidemark-theme-opacity"), 0.1, 1.0, 0.96),
 
             auto_update: flag("tidemark-auto-update", false),
@@ -174,7 +169,6 @@ impl Settings {
             "tidemark-quota-hidden-agents": hidden_agents_json(&self.quota_hidden_agents),
             "tidemark-quota-compact": bool_str(self.quota_compact),
             "tidemark-quota-pinned": bool_str(self.quota_pinned),
-            "tidemark-quota-watch-enabled": bool_str(self.quota_watch_enabled),
             "tidemark-theme-opacity": float_str(self.theme_opacity),
 
             "tidemark-auto-update": bool_str(self.auto_update),
@@ -283,12 +277,12 @@ mod tests {
 
     #[test]
     fn settings_known_keys_have_defaults() {
-        assert_eq!(KNOWN_KEYS.len(), 11);
+        assert_eq!(KNOWN_KEYS.len(), 10);
         let unique: BTreeSet<&str> = KNOWN_KEYS.iter().copied().collect();
-        assert_eq!(unique.len(), 11, "known keys must be unique");
+        assert_eq!(unique.len(), 10, "known keys must be unique");
 
         let defaults = Settings::default_map();
-        assert_eq!(defaults.len(), 11);
+        assert_eq!(defaults.len(), 10);
         for key in KNOWN_KEYS {
             assert!(defaults.contains_key(key), "no default for {key}");
         }
@@ -304,7 +298,7 @@ mod tests {
         assert_eq!(parsed.to_json_value(), Settings::default().to_json_value());
         assert_eq!(
             parsed.to_json_value().as_object().map(Map::len),
-            Some(11),
+            Some(10),
             "a default settings write carries all known keys"
         );
     }
@@ -328,7 +322,10 @@ mod tests {
         );
         assert!(settings.quota_compact);
         assert!(!settings.quota_pinned);
-        assert!(settings.quota_watch_enabled);
+        assert_eq!(
+            settings.extras["tidemark-quota-watch-enabled"],
+            json!("true")
+        );
         assert!((settings.theme_opacity - 0.75).abs() < f32::EPSILON);
         // A key this build no longer owns stays on disk untouched.
         assert_eq!(settings.extras["tidemark-notch-mode"], json!("smart"));
@@ -341,6 +338,7 @@ mod tests {
         );
         assert_eq!(written["tidemark-quota-compact"], json!("true"));
         assert_eq!(written["tidemark-theme-opacity"], json!("0.75"));
+        assert_eq!(written["tidemark-quota-watch-enabled"], json!("true"));
         assert_eq!(written["tidemark-notch-mode"], json!("smart"));
     }
 
@@ -358,10 +356,9 @@ mod tests {
 
     #[test]
     fn settings_accepts_string_and_json_values() {
-        let raw = r#"{"tidemark-quota-compact":true,"tidemark-quota-watch-enabled":"false","tidemark-theme-opacity":0.9}"#;
+        let raw = r#"{"tidemark-quota-compact":true,"tidemark-theme-opacity":0.9}"#;
         let settings = Settings::from_json_str(raw).expect("mixed forms parse");
         assert!(settings.quota_compact);
-        assert!(!settings.quota_watch_enabled);
         assert!((settings.theme_opacity - 0.9).abs() < 1e-6);
         assert_eq!(
             settings.to_json_value()["tidemark-quota-compact"],

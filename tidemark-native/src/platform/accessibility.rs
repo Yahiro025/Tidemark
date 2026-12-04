@@ -64,7 +64,6 @@ enum ControlId {
     AgentQoder,
     AgentOpencode,
     KeepOpen,
-    Watch,
     Version,
     Clock,
     Restart,
@@ -91,7 +90,7 @@ const AGENT_CONTROLS: [ControlId; 11] = [
 
 /// The Settings tabs, in display order. Kept as labels because `ui/` types may
 /// not cross into `platform/`. Must match `SettingsTab::label()`.
-pub const TABS: [&str; 3] = ["General", "Agents & watch", "About"];
+pub const TABS: [&str; 3] = ["General", "Agents", "About"];
 
 /// One flat read of the Settings window for the accessibility tree. Only the
 /// active tab plus the always-visible footer belong in the tree: hidden tabs
@@ -103,7 +102,6 @@ pub struct SettingsA11ySnapshot {
     pub focused_index: usize,
     pub hidden_agents: Vec<String>,
     pub pinned: bool,
-    pub watch_enabled: bool,
     pub time_24h: bool,
     pub app_version: String,
 }
@@ -120,7 +118,6 @@ impl SettingsA11ySnapshot {
             focused_index: TABS.iter().position(|tab| *tab == active_tab).unwrap_or(0),
             hidden_agents: settings.quota_hidden_agents.clone(),
             pinned: settings.quota_pinned,
-            watch_enabled: settings.quota_watch_enabled,
             time_24h: settings.time_format_24h,
             app_version: settings.app_version.clone(),
         }
@@ -194,7 +191,7 @@ pub fn build_settings_tree(snapshot: &SettingsA11ySnapshot) -> TreeUpdate {
         node
     };
     match snapshot.active_tab {
-        "Agents & watch" => {
+        "Agents" => {
             for (id, control_id) in QUOTA_AGENT_IDS.iter().zip(AGENT_CONTROLS.iter()) {
                 let id: &'static str = id;
                 let visible = !snapshot
@@ -209,10 +206,6 @@ pub fn build_settings_tree(snapshot: &SettingsA11ySnapshot) -> TreeUpdate {
             control(
                 ControlId::KeepOpen,
                 toggled(Role::CheckBox, "Keep popover open", snapshot.pinned),
-            );
-            control(
-                ControlId::Watch,
-                toggled(Role::CheckBox, "Quota-ready watch", snapshot.watch_enabled),
             );
         }
         "About" => {
@@ -541,7 +534,7 @@ mod tests {
 
     fn descendants(root: NodeId, nodes: &HashMap<NodeId, Node>) -> Vec<Node> {
         // Breadth-first so the returned order is the document order: the tab
-        // strip must read General, Agents & watch, About.
+        // strip must read General, Agents, About.
         let mut found = Vec::new();
         let mut pending = std::collections::VecDeque::from([root]);
         while let Some(id) = pending.pop_front() {
@@ -651,7 +644,6 @@ mod tests {
         for label in [
             "Claude",
             "Keep popover open",
-            "Quota-ready watch",
             "Tidemark",
             "Export settings",
             "Import settings",
@@ -663,7 +655,7 @@ mod tests {
             );
         }
 
-        let (agents, _) = labels_for("Agents & watch", &settings);
+        let (agents, _) = labels_for("Agents", &settings);
         for label in [
             "Claude",
             "Kiro",
@@ -677,7 +669,6 @@ mod tests {
             "Qoder",
             "OpenCode",
             "Keep popover open",
-            "Quota-ready watch",
             "Apply",
             "Save",
         ] {
@@ -688,6 +679,9 @@ mod tests {
         }
         for label in [
             "Hidden agents",
+            "Quota-ready watch",
+            "Agents & Watch",
+            "Agents & watch",
             "24-hour time",
             "Restart Tidemark",
             "Tidemark",
@@ -740,7 +734,7 @@ mod tests {
 
         // The states come from the snapshot, not from a fixed literal. The
         // pin checkbox lives on the Agents tab.
-        let snapshot = SettingsA11ySnapshot::from_settings(&settings, "Agents & watch");
+        let snapshot = SettingsA11ySnapshot::from_settings(&settings, "Agents");
         let update = build_settings_tree(&snapshot);
         let nodes: HashMap<NodeId, Node> = update.nodes.iter().cloned().collect();
         let all = descendants(ROOT_ID, &nodes);
@@ -752,8 +746,7 @@ mod tests {
 
         let mut toggled = settings.clone();
         toggled.quota_pinned = true;
-        toggled.quota_watch_enabled = true;
-        let snapshot = SettingsA11ySnapshot::from_settings(&toggled, "Agents & watch");
+        let snapshot = SettingsA11ySnapshot::from_settings(&toggled, "Agents");
         let updated = build_settings_tree(&snapshot);
         let nodes: HashMap<NodeId, Node> = updated.nodes.iter().cloned().collect();
         let all = descendants(ROOT_ID, &nodes);
@@ -771,7 +764,7 @@ mod tests {
         let general = build_settings_tree(&snapshot);
         assert_eq!(general.focus, NodeId(ControlId::Clock as u64));
 
-        snapshot.active_tab = "Agents & watch";
+        snapshot.active_tab = "Agents";
         // Eleven per-agent checkboxes lead the tab, so index 3 is the first
         // agent and the pin checkbox sits eleven stops later.
         let agents = build_settings_tree(&snapshot);
@@ -787,19 +780,17 @@ mod tests {
         let settings = Settings {
             quota_hidden_agents: vec!["kiro".into(), "qoder".into()],
             quota_pinned: true,
-            quota_watch_enabled: true,
             time_format_24h: true,
             app_version: "5.0.0-dev".into(),
             ..Settings::default()
         };
-        let snapshot = SettingsA11ySnapshot::from_settings(&settings, "Agents & watch");
-        assert_eq!(snapshot.active_tab, "Agents & watch");
+        let snapshot = SettingsA11ySnapshot::from_settings(&settings, "Agents");
+        assert_eq!(snapshot.active_tab, "Agents");
         assert_eq!(
             snapshot.hidden_agents,
             vec!["kiro".to_string(), "qoder".to_string()]
         );
         assert!(snapshot.pinned);
-        assert!(snapshot.watch_enabled);
         assert!(snapshot.time_24h);
         assert_eq!(snapshot.app_version, "5.0.0-dev");
     }
@@ -810,7 +801,7 @@ mod tests {
             quota_hidden_agents: vec!["kiro".into()],
             ..Settings::default()
         };
-        let snapshot = SettingsA11ySnapshot::from_settings(&settings, "Agents & watch");
+        let snapshot = SettingsA11ySnapshot::from_settings(&settings, "Agents");
         let update = build_settings_tree(&snapshot);
         let nodes: HashMap<NodeId, Node> = update.nodes.iter().cloned().collect();
         let all = descendants(ROOT_ID, &nodes);

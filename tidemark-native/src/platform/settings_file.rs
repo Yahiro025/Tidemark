@@ -437,7 +437,11 @@ mod tests {
             vec!["kiro", "copilot", "devin", "commandcode", "qoder", "claude"]
         );
         assert!(settings.quota_compact);
-        assert!(settings.quota_watch_enabled);
+        assert_eq!(
+            settings.extras.get("tidemark-quota-watch-enabled"),
+            Some(&json!("true")),
+            "the retired watch key survives as an unknown"
+        );
         assert!((settings.theme_opacity - 0.75).abs() < f32::EPSILON);
 
         // And a write keeps the redacted fixture's unknowns intact.

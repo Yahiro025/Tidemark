@@ -114,43 +114,26 @@ pub fn visible_agents<'a>(readings: &'a [QuotaAgent], hidden: &[String]) -> Vec<
 
 // MARK: Quota-ready watch
 
-/// `idle` never fires; `armed` waits for a fresh reading under 100%; `ready`
-/// is the one completed alert, kept until the user re-arms or disarms.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuotaWatchStatus {
-    #[default]
-    Idle,
-    Armed,
+    Watching,
     Ready,
 }
 
-impl QuotaWatchStatus {
-    /// The line under "Quota-Ready Watch" in the shipping additions panel.
-    pub fn label(self) -> &'static str {
-        match self {
-            QuotaWatchStatus::Armed => "Watching for > 0% left",
-            QuotaWatchStatus::Ready => "Ready (Disarmed)",
-            QuotaWatchStatus::Idle => "Off",
-        }
+/// Ready iff the agent's current reading has quota left.
+pub fn quota_watch_status(agent: &QuotaAgent) -> QuotaWatchStatus {
+    if is_agent_quota_ready(agent) {
+        QuotaWatchStatus::Ready
+    } else {
+        QuotaWatchStatus::Watching
     }
 }
 
-/// One watched agent. `triggered_at` is the wall clock of the alert, in
-/// milliseconds, and is only set by [`QuotaWatchStatus::Ready`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QuotaWatchEntry {
-    pub status: QuotaWatchStatus,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub triggered_at: Option<i64>,
-}
-
-impl QuotaWatchEntry {
-    pub const fn armed() -> Self {
-        Self {
-            status: QuotaWatchStatus::Armed,
-            triggered_at: None,
+impl QuotaWatchStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            QuotaWatchStatus::Watching => "Watching for > 0% left",
+            QuotaWatchStatus::Ready => "Ready",
         }
     }
 }
@@ -172,48 +155,6 @@ pub fn is_agent_quota_ready(agent: &QuotaAgent) -> bool {
         return false;
     }
     agent.used.is_none_or(|used| used < 100.0)
-}
-
-/// The result of one watch evaluation: the next map, plus the ids that just
-/// became ready so the caller can raise one alert per agent.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct QuotaWatchEvaluation {
-    pub next: std::collections::HashMap<String, QuotaWatchEntry>,
-    pub newly_ready: Vec<String>,
-}
-
-/// Flips every armed watch whose agent now reads ready. A watch with no
-/// reading this tick keeps waiting, and a ready or idle entry is untouched.
-pub fn evaluate_quota_watches(
-    current: &std::collections::HashMap<String, QuotaWatchEntry>,
-    readings: &[QuotaAgent],
-    now_ms: i64,
-) -> QuotaWatchEvaluation {
-    let mut next = current.clone();
-    let mut newly_ready = Vec::new();
-    let mut ids: Vec<&String> = current.keys().collect();
-    // A map has no order; sorting keeps one evaluation deterministic, which
-    // is what the notice queue relies on.
-    ids.sort();
-    for id in ids {
-        if current[id].status != QuotaWatchStatus::Armed {
-            continue;
-        }
-        let Some(reading) = readings.iter().find(|agent| &agent.id == id) else {
-            continue;
-        };
-        if is_agent_quota_ready(reading) {
-            next.insert(
-                id.clone(),
-                QuotaWatchEntry {
-                    status: QuotaWatchStatus::Ready,
-                    triggered_at: Some(now_ms),
-                },
-            );
-            newly_ready.push(id.clone());
-        }
-    }
-    QuotaWatchEvaluation { next, newly_ready }
 }
 
 /// The footer under the quota rows. There is deliberately no global failure
@@ -2137,75 +2078,30 @@ mod tests {
     }
 
     #[test]
-    fn watches_flip_only_armed_agents_whose_reading_is_ready() {
-        use std::collections::HashMap;
+    fn quota_watch_status_follows_the_current_reading() {
+        let mut ready = QuotaAgent::waiting("claude");
+        ready.state = QuotaState::Ok;
+        ready.buckets = vec![QuotaWindow {
+            label: "5h".into(),
+            used: 12.0,
+        }];
+        ready.used = Some(12.0);
+        assert_eq!(quota_watch_status(&ready), QuotaWatchStatus::Ready);
+        assert_eq!(QuotaWatchStatus::Ready.label(), "Ready");
 
-        let snapshot = agents(ALL_11);
-        let mut readings = snapshot.readings.clone();
-        let mut current = HashMap::new();
-        current.insert("claude".to_string(), QuotaWatchEntry::armed());
-        current.insert("kiro".to_string(), QuotaWatchEntry::armed());
-        current.insert(
-            "devin".to_string(),
-            QuotaWatchEntry {
-                status: QuotaWatchStatus::Ready,
-                triggered_at: Some(1),
-            },
-        );
-        current.insert(
-            "qoder".to_string(),
-            QuotaWatchEntry {
-                status: QuotaWatchStatus::Idle,
-                triggered_at: None,
-            },
-        );
-        // The Qoder reader reports Waiting in this fixture, so its armed
-        // sibling stays armed even though the others resolve below.
-        current.insert("qoder-armed".to_string(), QuotaWatchEntry::armed());
+        let mut spent = ready.clone();
+        spent.buckets.push(QuotaWindow {
+            label: "week".into(),
+            used: 100.0,
+        });
+        assert_eq!(quota_watch_status(&spent), QuotaWatchStatus::Watching);
 
-        // Force claude and kiro into a ready shape without touching devin.
-        for agent in &mut readings {
-            if agent.id == "claude" || agent.id == "kiro" {
-                agent.state = QuotaState::Ok;
-                agent.buckets = vec![QuotaWindow {
-                    label: "5h".into(),
-                    used: 12.0,
-                }];
-                agent.used = Some(12.0);
-            }
+        for state in [QuotaState::Waiting, QuotaState::Stale, QuotaState::Failed] {
+            let mut degraded = ready.clone();
+            degraded.state = state;
+            assert_eq!(quota_watch_status(&degraded), QuotaWatchStatus::Watching);
         }
-
-        let result = evaluate_quota_watches(&current, &readings, 1_700_000_000_000);
-        assert_eq!(result.newly_ready, vec!["claude", "kiro"]);
-        assert_eq!(
-            result.next["claude"],
-            QuotaWatchEntry {
-                status: QuotaWatchStatus::Ready,
-                triggered_at: Some(1_700_000_000_000)
-            }
-        );
-        assert_eq!(result.next["kiro"].status, QuotaWatchStatus::Ready);
-        // Already-ready and idle entries are untouched.
-        assert_eq!(result.next["devin"].triggered_at, Some(1));
-        assert_eq!(result.next["qoder"].status, QuotaWatchStatus::Idle);
-        // An armed watch with no reading keeps waiting.
-        assert_eq!(result.next["qoder-armed"].status, QuotaWatchStatus::Armed);
-
-        // Nothing armed means nothing to report and the map comes back equal.
-        let quiet: HashMap<String, QuotaWatchEntry> = [(String::from("devin"), current["devin"])]
-            .into_iter()
-            .collect();
-        let result = evaluate_quota_watches(&quiet, &readings, 5);
-        assert!(result.newly_ready.is_empty());
-        assert_eq!(result.next, quiet);
-    }
-
-    #[test]
-    fn watch_status_labels_match_the_shipping_panel() {
-        assert_eq!(QuotaWatchStatus::Idle.label(), "Off");
-        assert_eq!(QuotaWatchStatus::Armed.label(), "Watching for > 0% left");
-        assert_eq!(QuotaWatchStatus::Ready.label(), "Ready (Disarmed)");
-        assert_eq!(QuotaWatchStatus::default(), QuotaWatchStatus::Idle);
+        assert_eq!(QuotaWatchStatus::Watching.label(), "Watching for > 0% left");
     }
 
     /// Formats `unix` as the `Z`-suffixed RFC3339 the readers send, so tests

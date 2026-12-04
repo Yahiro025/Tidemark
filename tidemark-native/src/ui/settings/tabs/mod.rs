@@ -32,7 +32,7 @@ impl SettingsTab {
     pub fn label(self) -> &'static str {
         match self {
             SettingsTab::General => "General",
-            SettingsTab::Agents => "Agents & watch",
+            SettingsTab::Agents => "Agents",
             SettingsTab::About => "About",
         }
     }
@@ -47,12 +47,12 @@ impl SettingsTab {
     }
 
     /// The sidebar icon, from the shared `assets/icons` set: a wrench for
-    /// General, a bell for the watch half of Agents & watch, and the only new
-    /// drawing, a Lucide-style info circle for About.
+    /// General, layers for Agents, and the only new drawing, a Lucide-style
+    /// info circle for About.
     pub fn icon(self) -> &'static str {
         match self {
             SettingsTab::General => "wrench",
-            SettingsTab::Agents => "bell",
+            SettingsTab::Agents => "layers",
             SettingsTab::About => "info",
         }
     }
@@ -215,7 +215,6 @@ pub fn apply_edit(settings: &mut Settings, key: &str, value: EditValue) -> bool 
         "tidemark-time-format-24h" => set_flag(&mut settings.time_format_24h, boolean),
         "tidemark-quota-compact" => set_flag(&mut settings.quota_compact, boolean),
         "tidemark-quota-pinned" => set_flag(&mut settings.quota_pinned, boolean),
-        "tidemark-quota-watch-enabled" => set_flag(&mut settings.quota_watch_enabled, boolean),
         "tidemark-quota-hidden-agents" => match value {
             EditValue::Agent { agent, visible } => {
                 if visible {
@@ -268,10 +267,9 @@ pub fn all_control_bindings() -> Vec<ControlBinding> {
     vec![
         // General
         bind(General, "24-hour time", "tidemark-time-format-24h"),
-        // Agents & watch: one binding for the eleven visibility checkboxes.
+        // Agents: one binding for the eleven visibility checkboxes.
         bind(Agents, "Hidden agents", "tidemark-quota-hidden-agents"),
         bind(Agents, "Keep popover open", "tidemark-quota-pinned"),
-        bind(Agents, "Quota-ready watch", "tidemark-quota-watch-enabled"),
     ]
 }
 
@@ -393,7 +391,6 @@ mod tests {
 
         // Concrete mutations, not just "something changed".
         assert!(settings.quota_pinned);
-        assert!(settings.quota_watch_enabled);
         assert!(settings.time_format_24h);
     }
 
@@ -486,10 +483,9 @@ mod tests {
             "Kiro",
             "Qoder",
             "Keep popover open",
-            "Quota-ready watch",
             "Restart Tidemark",
             "Quit Tidemark",
-            "Agents & watch",
+            "Agents",
         ] {
             assert!(
                 labels.contains(&expected),
@@ -504,6 +500,7 @@ mod tests {
             "Hidden Agents",
             "Keep Popover Open",
             "Quota-Ready Watch",
+            "Quota-ready watch",
             "Tidemark Version",
             "Export Settings",
             "Import Settings",
@@ -515,6 +512,7 @@ mod tests {
             "Import settings",
             "Reset to defaults",
             "Agents & Watch",
+            "Agents & watch",
             "Popover opacity",
         ] {
             assert!(
@@ -561,6 +559,35 @@ mod tests {
         assert_eq!(
             settings.to_json_value()["tidemark-show-update-indicator"],
             serde_json::json!("false")
+        );
+    }
+
+    #[test]
+    fn retired_watch_key_has_no_row_but_survives_round_trip() {
+        let settings = Settings::from_json_str(r#"{"tidemark-quota-watch-enabled":"true"}"#)
+            .expect("stored settings");
+        assert_eq!(
+            settings.extras["tidemark-quota-watch-enabled"],
+            serde_json::json!("true")
+        );
+        let rendered: Vec<_> = SettingsTab::ALL
+            .into_iter()
+            .flat_map(|tab| tab.groups(&settings))
+            .flat_map(|group| group.rows)
+            .filter_map(|row| row.control.setting_key())
+            .collect();
+        assert!(
+            !rendered.contains(&"tidemark-quota-watch-enabled"),
+            "tidemark-quota-watch-enabled must not render a row"
+        );
+        assert!(!apply_edit(
+            &mut settings.clone(),
+            "tidemark-quota-watch-enabled",
+            EditValue::Toggle(true)
+        ));
+        assert_eq!(
+            settings.to_json_value()["tidemark-quota-watch-enabled"],
+            serde_json::json!("true")
         );
     }
 
