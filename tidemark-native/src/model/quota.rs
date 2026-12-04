@@ -719,14 +719,10 @@ pub fn clock_text(instant: QuotaInstant, offset_seconds: i32) -> String {
     format!("{hour12}:{minute:02} {period}")
 }
 
-/// The exact reset time. Same local day keeps the bare clock; a later day
-/// keeps the date in front, exactly as `quotaView.ts wallClock` does.
-pub fn wall_clock(reset: QuotaInstant, now: QuotaInstant) -> String {
-    wall_clock_at(reset, now, 0)
-}
-
-/// [`wall_clock`] with an explicit display offset, for a caller that knows the
-/// operator's local offset. The model itself never reads a time zone.
+/// The exact reset time in the operator's local offset. Same local day keeps
+/// the bare clock; a later day keeps the date in front, exactly as
+/// `quotaView.ts wallClock` does. The model never reads a time zone; the
+/// caller passes the offset it painted with.
 pub fn wall_clock_at(reset: QuotaInstant, now: QuotaInstant, offset_seconds: i32) -> String {
     let clock = clock_text(reset, offset_seconds);
     if same_day(reset, now, offset_seconds) {
@@ -747,21 +743,30 @@ fn same_day(left: QuotaInstant, right: QuotaInstant, offset_seconds: i32) -> boo
 
 /// `resets in 1h 30m` / `resets now` / `resets 3:45 PM` / `resets 2 Dec
 /// 3:45 PM`, chosen by the display mode.
-pub fn format_reset_label(reset: QuotaInstant, now: QuotaInstant, mode: ResetClockMode) -> String {
+pub fn format_reset_label(
+    reset: QuotaInstant,
+    now: QuotaInstant,
+    mode: ResetClockMode,
+    offset_seconds: i32,
+) -> String {
     if reset.unix <= now.unix {
         return "resets now".to_string();
     }
     match mode {
         ResetClockMode::Countdown => format!("resets in {}", countdown_text(reset, now)),
-        ResetClockMode::Clock => format!("resets {}", wall_clock(reset, now)),
+        ResetClockMode::Clock => format!("resets {}", wall_clock_at(reset, now, offset_seconds)),
     }
 }
 
 /// `last verified 3:45 PM` on the same day, with the date in front when the
 /// observation is older. This is what a stale or failed row shows instead of
 /// inventing a fresh reading.
-pub fn last_verified_label(at: Option<QuotaInstant>, now: QuotaInstant) -> Option<String> {
-    at.map(|at| format!("last verified {}", wall_clock(at, now)))
+pub fn last_verified_label(
+    at: Option<QuotaInstant>,
+    now: QuotaInstant,
+    offset_seconds: i32,
+) -> Option<String> {
+    at.map(|at| format!("last verified {}", wall_clock_at(at, now, offset_seconds)))
 }
 
 // MARK: Windows, arcs, cycling
@@ -1020,6 +1025,7 @@ pub fn detail_rows(
     agent: &QuotaAgent,
     now: QuotaInstant,
     mode: ResetClockMode,
+    offset_seconds: i32,
 ) -> Vec<QuotaMetricRow> {
     if matches!(agent.state, QuotaState::Waiting | QuotaState::Failed) {
         return Vec::new();
@@ -1027,7 +1033,7 @@ pub fn detail_rows(
 
     let reset_text = |instant: Option<QuotaInstant>, text: Option<&str>| -> Option<String> {
         match instant {
-            Some(at) => Some(format_reset_label(at, now, mode)),
+            Some(at) => Some(format_reset_label(at, now, mode, offset_seconds)),
             None => text.map(|text| format!("resets {text}")),
         }
     };
@@ -1062,7 +1068,7 @@ pub fn detail_rows(
                     used,
                     value,
                     reset: reset_text(instant, detail.reset_text.as_deref()),
-                    reset_clock: instant.map(|at| wall_clock(at, now)),
+                    reset_clock: instant.map(|at| wall_clock_at(at, now, offset_seconds)),
                     reset_at: instant,
                 }
             })
@@ -1087,7 +1093,7 @@ pub fn detail_rows(
                     used: Some(window.used),
                     value: format!("{}%", left_percent(window.used)),
                     reset: reset_text(instant, fallback),
-                    reset_clock: instant.map(|at| wall_clock(at, now)),
+                    reset_clock: instant.map(|at| wall_clock_at(at, now, offset_seconds)),
                     reset_at: instant,
                 }
             })
@@ -1105,7 +1111,7 @@ pub fn detail_rows(
                 used,
                 value: used.map_or("—".to_string(), |used| format!("{}%", left_percent(used))),
                 reset: reset_text(instant, None),
-                reset_clock: instant.map(|at| wall_clock(at, now)),
+                reset_clock: instant.map(|at| wall_clock_at(at, now, offset_seconds)),
                 reset_at: instant,
             }];
         }
@@ -1120,7 +1126,7 @@ pub fn detail_rows(
             used: Some(used),
             value: format!("{}%", left_percent(used)),
             reset: reset_text(instant, agent.reset_label.as_deref()),
-            reset_clock: instant.map(|at| wall_clock(at, now)),
+            reset_clock: instant.map(|at| wall_clock_at(at, now, offset_seconds)),
             reset_at: instant,
         }];
     }
@@ -1368,12 +1374,14 @@ pub fn pace_line(
 /// Always leads with the state word so it survives truncation from the right,
 /// then the freshest facts the hero already keeps: the last-verified time for
 /// a stale reading, the failure reason for a failed one.
-pub fn row_subline(agent: &QuotaAgent, now: QuotaInstant) -> Option<String> {
+pub fn row_subline(agent: &QuotaAgent, now: QuotaInstant, offset_seconds: i32) -> Option<String> {
     match agent.state {
-        QuotaState::Stale => Some(match last_verified_label(agent.last_good_instant(), now) {
-            Some(label) => format!("Stale \u{00b7} {label}"),
-            None => "Stale \u{00b7} showing last verified reading".to_string(),
-        }),
+        QuotaState::Stale => Some(
+            match last_verified_label(agent.last_good_instant(), now, offset_seconds) {
+                Some(label) => format!("Stale \u{00b7} {label}"),
+                None => "Stale \u{00b7} showing last verified reading".to_string(),
+            },
+        ),
         QuotaState::Failed => agent.err.clone().or_else(|| agent.detail.clone()),
         _ => None,
     }
@@ -1529,7 +1537,7 @@ pub struct QuotaRowView {
 }
 
 impl QuotaRowView {
-    pub fn from_agent(agent: &QuotaAgent, now: QuotaInstant) -> Self {
+    pub fn from_agent(agent: &QuotaAgent, now: QuotaInstant, offset_seconds: i32) -> Self {
         let percent = agent.used_percent();
         let reset = agent.reset_5h_instant();
         let degraded = agent.state.is_degraded();
@@ -1543,15 +1551,17 @@ impl QuotaRowView {
             band: percent.map(band_for),
             plan: agent.plan.clone(),
             summary: agent.summary.clone().or_else(|| agent.detail.clone()),
-            reset_countdown: reset.map(|at| format_reset_label(at, now, ResetClockMode::Countdown)),
-            reset_clock: reset.map(|at| format_reset_label(at, now, ResetClockMode::Clock)),
+            reset_countdown: reset
+                .map(|at| format_reset_label(at, now, ResetClockMode::Countdown, offset_seconds)),
+            reset_clock: reset
+                .map(|at| format_reset_label(at, now, ResetClockMode::Clock, offset_seconds)),
             reset_label: agent.reset_label.clone(),
             reason: degraded
                 .then(|| agent.err.clone().or_else(|| agent.detail.clone()))
                 .flatten(),
             help: agent.help.clone(),
             last_verified: degraded
-                .then(|| last_verified_label(agent.last_good_instant(), now))
+                .then(|| last_verified_label(agent.last_good_instant(), now, offset_seconds))
                 .flatten(),
         }
     }
@@ -1585,7 +1595,7 @@ pub struct QuotaHoverCardView {
 }
 
 impl QuotaHoverCardView {
-    pub fn from_agent(agent: &QuotaAgent, now: QuotaInstant) -> Self {
+    pub fn from_agent(agent: &QuotaAgent, now: QuotaInstant, offset_seconds: i32) -> Self {
         let percent = agent.used_percent();
         let reset = agent.reset_5h_instant();
         let degraded = agent.state.is_degraded();
@@ -1596,14 +1606,16 @@ impl QuotaHoverCardView {
             state: agent.state,
             percent,
             band: percent.map(band_for),
-            countdown: reset.map(|at| format_reset_label(at, now, ResetClockMode::Countdown)),
-            clock: reset.map(|at| format_reset_label(at, now, ResetClockMode::Clock)),
+            countdown: reset
+                .map(|at| format_reset_label(at, now, ResetClockMode::Countdown, offset_seconds)),
+            clock: reset
+                .map(|at| format_reset_label(at, now, ResetClockMode::Clock, offset_seconds)),
             reason: degraded
                 .then(|| agent.err.clone().or_else(|| agent.detail.clone()))
                 .flatten(),
             help: agent.help.clone(),
             last_verified: degraded
-                .then(|| last_verified_label(agent.last_good_instant(), now))
+                .then(|| last_verified_label(agent.last_good_instant(), now, offset_seconds))
                 .flatten(),
             footer: QUOTA_FOOTER,
         }
@@ -1660,10 +1672,10 @@ impl QuotaPanelState {
         }
     }
 
-    pub fn rows(&self, now: QuotaInstant) -> Vec<QuotaRowView> {
+    pub fn rows(&self, now: QuotaInstant, offset_seconds: i32) -> Vec<QuotaRowView> {
         self.agents
             .iter()
-            .map(|agent| QuotaRowView::from_agent(agent, now))
+            .map(|agent| QuotaRowView::from_agent(agent, now, offset_seconds))
             .collect()
     }
 
@@ -1902,7 +1914,7 @@ mod tests {
             clock_mode: ResetClockMode::Countdown,
             hovered_id: Some("claude".into()),
         };
-        let rows = state.rows(now);
+        let rows = state.rows(now, 0);
         let stale = rows
             .iter()
             .find(|row| row.id == "claude")
@@ -1927,7 +1939,7 @@ mod tests {
 
         // The footer is one fixed sentence; no global failure count exists.
         assert_eq!(QUOTA_FOOTER, "Just checked");
-        let card = QuotaHoverCardView::from_agent(&snapshot.readings[0], now);
+        let card = QuotaHoverCardView::from_agent(&snapshot.readings[0], now, 0);
         assert_eq!(card.footer, QUOTA_FOOTER);
         assert!(!card.footer.contains("failed"));
     }
@@ -1937,24 +1949,24 @@ mod tests {
         let now = instant("2026-12-01T10:00:00Z");
         let same_day = instant("2026-12-01T15:45:00Z");
         assert_eq!(
-            format_reset_label(same_day, now, ResetClockMode::Countdown),
+            format_reset_label(same_day, now, ResetClockMode::Countdown, 0),
             "resets in 5h 45m"
         );
         assert_eq!(
-            format_reset_label(same_day, now, ResetClockMode::Clock),
+            format_reset_label(same_day, now, ResetClockMode::Clock, 0),
             "resets 3:45 PM"
         );
-        assert_eq!(wall_clock(same_day, now), "3:45 PM");
+        assert_eq!(wall_clock_at(same_day, now, 0), "3:45 PM");
 
         let later_day = instant("2026-12-02T15:45:00Z");
         assert_eq!(
-            format_reset_label(later_day, now, ResetClockMode::Clock),
+            format_reset_label(later_day, now, ResetClockMode::Clock, 0),
             "resets 2 Dec 3:45 PM"
         );
-        assert_eq!(wall_clock(later_day, now), "2 Dec 3:45 PM");
+        assert_eq!(wall_clock_at(later_day, now, 0), "2 Dec 3:45 PM");
 
         let midnight = instant("2026-12-02T00:05:00Z");
-        assert_eq!(wall_clock(midnight, now), "2 Dec 12:05 AM");
+        assert_eq!(wall_clock_at(midnight, now, 0), "2 Dec 12:05 AM");
         assert_eq!(clock_text(midnight, 0), "12:05 AM");
 
         let noon = instant("2026-12-01T12:00:00Z");
@@ -1962,7 +1974,7 @@ mod tests {
 
         let past = instant("2026-12-01T09:59:00Z");
         assert_eq!(
-            format_reset_label(past, now, ResetClockMode::Countdown),
+            format_reset_label(past, now, ResetClockMode::Countdown, 0),
             "resets now"
         );
 
@@ -2377,7 +2389,7 @@ mod tests {
         // The matching window's own reset still wins when it has one.
         let degraded = agents(STALE_AND_FAILED);
         let claude = agent(&degraded, "claude");
-        let claude_rows = detail_rows(claude, now, ResetClockMode::Countdown);
+        let claude_rows = detail_rows(claude, now, ResetClockMode::Countdown, 0);
         let session = primary_row_for(claude, &claude_rows).expect("session row");
         assert_eq!(session.label, "Session");
         assert!(session
@@ -2392,23 +2404,23 @@ mod tests {
         let now = instant("2026-12-01T16:00:00Z");
         let claude = agent(&degraded, "claude");
         assert_eq!(
-            row_subline(claude, now).as_deref(),
+            row_subline(claude, now, 0).as_deref(),
             Some("Stale \u{00b7} last verified 3:45 PM")
         );
         let devin = agent(&degraded, "devin");
         assert_eq!(
-            row_subline(devin, now).as_deref(),
+            row_subline(devin, now, 0).as_deref(),
             Some("credentials missing")
         );
-        assert_eq!(row_subline(agent(&degraded, "qoder"), now), None);
+        assert_eq!(row_subline(agent(&degraded, "qoder"), now, 0), None);
         let live = agents(ALL_11);
-        assert_eq!(row_subline(agent(&live, "codex"), now), None);
+        assert_eq!(row_subline(agent(&live, "codex"), now, 0), None);
         // A stale reading with no observation yet still names its state.
         let mut bare = QuotaAgent::waiting("claude");
         bare.state = QuotaState::Stale;
         bare.used = Some(10.0);
         assert_eq!(
-            row_subline(&bare, now).as_deref(),
+            row_subline(&bare, now, 0).as_deref(),
             Some("Stale \u{00b7} showing last verified reading")
         );
     }
@@ -2646,7 +2658,7 @@ mod tests {
         // Opendesign has two windows and a 5h reset but no details: the 5h
         // row carries the instant, the week row carries none.
         let opendesign = agent(&snapshot, "opendesign");
-        let rows = detail_rows(opendesign, now, ResetClockMode::Countdown);
+        let rows = detail_rows(opendesign, now, ResetClockMode::Countdown, 0);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].label, "5h");
         assert_eq!(rows[0].reset_at, Some(instant("2026-12-01T15:00:00Z")));
@@ -2654,7 +2666,7 @@ mod tests {
         assert_eq!(rows[1].reset_at, None);
         // Claude details carry their own instants per row.
         let claude = agent(&snapshot, "claude");
-        let rows = detail_rows(claude, now, ResetClockMode::Countdown);
+        let rows = detail_rows(claude, now, ResetClockMode::Countdown, 0);
         let session = rows
             .iter()
             .find(|row| row.label == "Session")
@@ -2779,5 +2791,65 @@ mod tests {
             said.text,
             "Week \u{00b7} empty in 3d 1h, 3d 9h before reset"
         );
+    }
+
+    #[test]
+    fn local_offset_paints_clocks_in_local_time() {
+        // A. Reset 21:00 UTC, seen 17:33 UTC. UTC paints 9:00 PM; at +8 the
+        // reset is 05:00 and now is 01:33, both on local Dec 5, so no date.
+        let now = instant("2026-12-04T17:33:00Z");
+        let reset = instant("2026-12-04T21:00:00Z");
+        assert_eq!(wall_clock_at(reset, now, 0), "9:00 PM");
+        assert_eq!(wall_clock_at(reset, now, 28_800), "5:00 AM");
+        assert_eq!(
+            format_reset_label(reset, now, ResetClockMode::Clock, 28_800),
+            "resets 5:00 AM"
+        );
+        // B. Reset 17:00 UTC, seen 15:30 UTC. UTC paints 5:00 PM on the same
+        // day; at +8 the reset is 01:00 on local Dec 5 while now is 23:30 on
+        // local Dec 4, so the date leads.
+        let now = instant("2026-12-04T15:30:00Z");
+        let reset = instant("2026-12-04T17:00:00Z");
+        assert_eq!(wall_clock_at(reset, now, 0), "5:00 PM");
+        assert_eq!(wall_clock_at(reset, now, 28_800), "5 Dec 1:00 AM");
+        // C. Negative offset: reset 06:30 UTC, seen 02:00 UTC. UTC paints
+        // 6:30 AM; at -5 the reset is 01:30 on local Dec 5 while now is 21:00
+        // on local Dec 4, so the date leads.
+        let now = instant("2026-12-05T02:00:00Z");
+        let reset = instant("2026-12-05T06:30:00Z");
+        assert_eq!(wall_clock_at(reset, now, 0), "6:30 AM");
+        assert_eq!(wall_clock_at(reset, now, -18_000), "5 Dec 1:30 AM");
+        // D. Last-verified follows the same local clock: 21:00 UTC seen at
+        // 17:33 UTC is 5:00 AM on local Dec 5 on both sides of the offset.
+        let now = instant("2026-12-04T17:33:00Z");
+        let at = instant("2026-12-04T21:00:00Z");
+        assert_eq!(
+            last_verified_label(Some(at), now, 28_800).as_deref(),
+            Some("last verified 5:00 AM")
+        );
+    }
+
+    #[test]
+    fn detail_rows_fills_reset_clock_in_local_time() {
+        // Claude Session resets 17:30 UTC, seen 16:00 UTC: the countdown is
+        // offset-blind ("resets in 1h 30m") while the clock follows the
+        // offset. UTC paints 5:30 PM on Dec 1; at +8 the reset is 01:30 and
+        // now is 00:00, both on local Dec 2, so 1:30 AM with no date.
+        let snapshot = agents(ALL_11);
+        let now = instant("2026-12-01T16:00:00Z");
+        let claude = agent(&snapshot, "claude");
+        let utc = detail_rows(claude, now, ResetClockMode::Countdown, 0);
+        let local = detail_rows(claude, now, ResetClockMode::Countdown, 28_800);
+        let session_utc = utc
+            .iter()
+            .find(|row| row.label == "Session")
+            .expect("session row");
+        let session_local = local
+            .iter()
+            .find(|row| row.label == "Session")
+            .expect("session row");
+        assert_eq!(session_utc.reset_clock.as_deref(), Some("5:30 PM"));
+        assert_eq!(session_local.reset_clock.as_deref(), Some("1:30 AM"));
+        assert_eq!(session_utc.reset, session_local.reset);
     }
 }

@@ -142,11 +142,11 @@ pub(crate) fn is_compact_width(width: f32) -> bool {
 /// height sums this per visible row, so a stale row never squeezes
 /// the footer or the watch section out of the card. A failed row's reason
 /// fills the status area on the main line, so it adds nothing.
-pub(crate) fn row_extra_height(agent: &QuotaAgent, now: QuotaInstant) -> f32 {
+pub(crate) fn row_extra_height(agent: &QuotaAgent, now: QuotaInstant, offset_seconds: i32) -> f32 {
     if agent.state == QuotaState::Failed {
         return 0.0;
     }
-    if row_subline(agent, now).is_some() {
+    if row_subline(agent, now, offset_seconds).is_some() {
         ROW_SUB_GAP + ROW_SUB_H
     } else {
         0.0
@@ -665,7 +665,12 @@ impl TaskbarPill {
         let selected = self.state.selected_id.as_deref() == Some(agent.id.as_str());
         let known = matches!(agent.state, QuotaState::Ok | QuotaState::Stale);
         let percent = known.then(|| agent.used_percent()).flatten();
-        let rows = detail_rows(agent, self.state.now, self.state.clock_mode);
+        let rows = detail_rows(
+            agent,
+            self.state.now,
+            self.state.clock_mode,
+            self.state.utc_offset_secs,
+        );
         // The reset beside the percent comes from the row carrying that same
         // percentage, so one window's number never sits next to another's
         // clock. See `primary_row_for`.
@@ -683,7 +688,7 @@ impl TaskbarPill {
         // sit, running to the row's right edge. The row has no reset to keep,
         // so nothing is squeezed. The hero card keeps the full reason.
         let failed_reason = (agent.state == QuotaState::Failed)
-            .then(|| row_subline(agent, self.state.now))
+            .then(|| row_subline(agent, self.state.now, self.state.utc_offset_secs))
             .flatten();
         // A definite width, so the reason ellipsizes instead of hard-clipping:
         // GPUI only truncates text laid out at a definite width, which a bare
@@ -846,7 +851,7 @@ impl TaskbarPill {
         // this same subline per stale row. A failed row's reason fills the
         // status area instead, so it paints no second line.
         if failed_reason.is_none() {
-            if let Some(sub) = row_subline(agent, self.state.now) {
+            if let Some(sub) = row_subline(agent, self.state.now, self.state.utc_offset_secs) {
                 row = row.child(
                     div()
                         .flex()
@@ -881,11 +886,22 @@ impl TaskbarPill {
         };
         let known = matches!(agent.state, QuotaState::Ok | QuotaState::Stale);
         let percent = known.then(|| agent.used_percent()).flatten();
-        let rows = detail_rows(agent, self.state.now, self.state.clock_mode);
+        // The offset is taken at paint time, so a reset across a DST change can be an hour off.
+        let rows = detail_rows(
+            agent,
+            self.state.now,
+            self.state.clock_mode,
+            self.state.utc_offset_secs,
+        );
         // Pair the countdown with the exact time even when the list uses wall clocks.
         let countdown;
         let reset_rows = if self.state.clock_mode == ResetClockMode::Clock {
-            countdown = detail_rows(agent, self.state.now, ResetClockMode::Countdown);
+            countdown = detail_rows(
+                agent,
+                self.state.now,
+                ResetClockMode::Countdown,
+                self.state.utc_offset_secs,
+            );
             &countdown
         } else {
             &rows
@@ -1181,7 +1197,11 @@ impl TaskbarPill {
                     );
                 }
             }
-            if let Some(stale) = last_verified_label(agent.last_good_instant(), self.state.now) {
+            if let Some(stale) = last_verified_label(
+                agent.last_good_instant(),
+                self.state.now,
+                self.state.utc_offset_secs,
+            ) {
                 card = card.child(
                     div()
                         .mt(px(4.0))
@@ -2271,17 +2291,17 @@ mod tests {
         let mut stale = QuotaAgent::waiting("claude");
         stale.state = QuotaState::Stale;
         stale.used = Some(42.0);
-        assert!(crate::model::quota::row_subline(&stale, now).is_some());
-        assert!((row_extra_height(&stale, now) - (ROW_SUB_GAP + ROW_SUB_H)).abs() < 1e-3);
+        assert!(crate::model::quota::row_subline(&stale, now, 0).is_some());
+        assert!((row_extra_height(&stale, now, 0) - (ROW_SUB_GAP + ROW_SUB_H)).abs() < 1e-3);
         // A failed row's reason fills the status area on the main line, so
         // it reserves nothing extra. Healthy and waiting rows
         // paint one line and reserve nothing extra.
         let mut failed = QuotaAgent::waiting("kiro");
         failed.state = QuotaState::Failed;
         failed.err = Some("kiro-cli isn't installed or isn't on PATH.".to_string());
-        assert!(crate::model::quota::row_subline(&failed, now).is_some());
-        assert_eq!(row_extra_height(&failed, now), 0.0);
-        assert_eq!(row_extra_height(&QuotaAgent::waiting("codex"), now), 0.0);
+        assert!(crate::model::quota::row_subline(&failed, now, 0).is_some());
+        assert_eq!(row_extra_height(&failed, now, 0), 0.0);
+        assert_eq!(row_extra_height(&QuotaAgent::waiting("codex"), now, 0), 0.0);
     }
 
     #[test]

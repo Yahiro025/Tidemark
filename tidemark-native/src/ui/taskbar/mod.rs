@@ -899,7 +899,8 @@ fn hero_height(state: &PillState) -> f32 {
     }
     let mut height = HERO_PAD_Y * 2.0 + HERO_HEAD_H + 2.0;
     if let Some(agent) = state.inspected() {
-        let rows = detail_rows(agent, state.now, state.clock_mode);
+        // The offset is taken at paint time, so a reset across a DST change can be an hour off.
+        let rows = detail_rows(agent, state.now, state.clock_mode, state.utc_offset_secs);
         if pace_line(agent, &rows, state.now).is_some() {
             height += PACE_MT + PACE_H;
         }
@@ -1031,12 +1032,12 @@ fn list_height(state: &PillState) -> f32 {
         // line, so the list sums per-row heights instead of a fixed count.
         let rows_h: f32 = visible
             .iter()
-            .map(|agent| ROW_H + popover::row_extra_height(agent, state.now))
+            .map(|agent| ROW_H + popover::row_extra_height(agent, state.now, state.utc_offset_secs))
             .sum();
         return rows_h + count.saturating_sub(1) as f32 * ROW_GAP + LIST_PAD * 2.0;
     }
     let selected_h = state.selected().map_or(ROW_H, |agent| {
-        ROW_H + popover::row_extra_height(agent, state.now)
+        ROW_H + popover::row_extra_height(agent, state.now, state.utc_offset_secs)
     });
     selected_h + ROW_GAP + MORE_H + LIST_PAD * 2.0
 }
@@ -2345,8 +2346,11 @@ mod tests {
         state.expanded = true;
         assert!(!state.list_expanded, "a fresh popover starts collapsed");
         assert_eq!(hidden_list_count(&state), 5);
-        let selected_extra =
-            popover::row_extra_height(state.selected().expect("selected"), state.now);
+        let selected_extra = popover::row_extra_height(
+            state.selected().expect("selected"),
+            state.now,
+            state.utc_offset_secs,
+        );
         let list = ROW_H + selected_extra + ROW_GAP + MORE_H + LIST_PAD * 2.0;
         let footer = FOOTER_MARGIN + FOOTER_DIVIDER + FOOTER_PAD_TOP + FOOTER_H + FOOTER_PAD_BOTTOM;
         let expected = (2.0 + HEADER_H + list + HERO_MARGIN + hero_height(&state) + footer)
@@ -2558,6 +2562,7 @@ mod tests {
             state.inspected().expect("antigravity"),
             state.now,
             state.clock_mode,
+            state.utc_offset_secs,
         );
         assert!(popover::group_metric_rows(&rows).is_some());
         // Two headers over two short rows each, one group gap between them.
@@ -2596,6 +2601,7 @@ mod tests {
             state.inspected().expect("opendesign"),
             state.now,
             state.clock_mode,
+            state.utc_offset_secs,
         );
         assert_eq!(rows.len(), 2);
         assert!(rows[1].used.is_none());
@@ -2629,7 +2635,7 @@ mod tests {
     fn the_pace_line_adds_exactly_its_own_height_to_the_hero() {
         let paced = pace_state();
         let agent = paced.inspected().expect("claude");
-        let rows = detail_rows(agent, paced.now, paced.clock_mode);
+        let rows = detail_rows(agent, paced.now, paced.clock_mode, paced.utc_offset_secs);
         assert!(pace_line(agent, &rows, paced.now).is_some());
         let tall = hero_height(&paced);
         // Stale, untouched, and unknown-window readings paint no line: the
@@ -2666,7 +2672,7 @@ mod tests {
         }];
         for flat in [&stale, &unused, &unknown] {
             let agent = flat.inspected().expect("claude");
-            let rows = detail_rows(agent, flat.now, flat.clock_mode);
+            let rows = detail_rows(agent, flat.now, flat.clock_mode, flat.utc_offset_secs);
             assert!(pace_line(agent, &rows, flat.now).is_none());
             assert!(
                 (tall - hero_height(flat) - (PACE_MT + PACE_H)).abs() < 0.01,
