@@ -30,7 +30,7 @@ Windows desktop. Tidemark keeps the native Windows taskbar and paints its pill i
 - The pill is focus-free: no activation, no Escape, no click-outside dismissal.
 - Credentials are read-only. They are not cached and not written to logs.
 - Quota rows are flat: a usage bar and percent beside the label, the reset on the right. The footer says "Just checked" while the newest reading is under 60 s old, then "Checked Nm ago". There is no global "1 failed" count.
-- Clicking the agent mark in the resting pill cycles to the next agent in snapshot order. The pill click still opens the panel.
+- Clicking an agent mark in the resting pill selects that agent and opens its popover; clicking the same mark again closes it. Clicking the rest of the pill toggles the popover.
 - The resting housing stays centered and only as wide as its contents. It does not become a full-width menu bar.
 - Platform is recorded as `adaptive` because the shell is a desktop app, not a website. It ships on Windows only. It does not currently adapt its design per OS, and it does not ship on iOS or Android.
 - UI copy is English. Reset times use the local clock.

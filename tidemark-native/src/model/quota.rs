@@ -1456,9 +1456,10 @@ impl QuotaPanelState {
         visible_agents(&self.agents, hidden)
     }
 
-    /// Clicking a mark cycles to the next agent in snapshot order and never
-    /// opens the panel. The click lands on the *next* agent, so a failed or
-    /// waiting agent is a normal stop.
+    /// Cycles the selection to the next agent in snapshot order, wrapping to
+    /// the first. A missing current id lands on the first reading; failed and
+    /// waiting agents are real steps. The pill's mark click does not use this:
+    /// it selects the clicked agent and toggles its popover.
     pub fn cycle_from(&mut self, current_id: &str) {
         if let Some(next) = next_agent(&self.agents, current_id) {
             self.selected_id = Some(next.to_string());

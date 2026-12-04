@@ -62,7 +62,7 @@ An application bar or taskbar reserved along the top edge of the primary display
 The name used before Tidemark for the app and its data folders. Persisted names are migrated once at boot; see `AGENTS.md`.
 
 **agent-quota (former name)**:
-The name used before Tidemark for the quota crate, the helper binary, and the GitHub repo. The repo keeps that name until it is renamed outside the code.
+The name used before Tidemark for the quota crate, the helper binary, and the GitHub repo. The GitHub repo is now Yahiro025/Tidemark. The maintainer's local checkout folder may still be named agent-quota.
 
 ### Media
 

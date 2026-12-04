@@ -3,194 +3,155 @@ name: Tidemark
 description: Tidemark's warm taskbar pill and Agent quota popover, drawn with GPUI on Windows.
 colors:
   surface: "#faf8f5"
+  surface-edge: "#e6e4e1"
+  text: "#24272a"
+  muted: "#5d5f62"
   selection: "#5b717f"
   control-hover: "#f2efec"
-  divider: "#e6e4e1"
-  text: "#24272a"
-  secondary: "#5d5f62"
-  muted: "#5d5f62"
-  error: "#dc2626"
-  stale: "#b45309"
+  track: "#e2e0dd"
+  stone: "#bbb5ae"
   usage-normal: "#5b717f"
   usage-warning: "#bb641c"
   usage-critical: "#dc2626"
-  ring-track: "#e2e0dd"
   hero-card: "#24272a"
   hero-healthy: "#8ba8b6"
 typography:
-  title: { fontFamily: "Inter", fontSize: "12.5px", fontWeight: 500 }
-  number: { fontFamily: "Inter", fontSize: "11.5px", fontWeight: 600 }
-  body: { fontFamily: "Inter", fontSize: "11px", fontWeight: 400 }
-  label: { fontFamily: "Inter", fontSize: "10.5px", fontWeight: 500 }
-  caption: { fontFamily: "Inter", fontSize: "10px", fontWeight: 400 }
-  reset: { fontFamily: "Inter", fontSize: "8px", fontWeight: 500 }
+  title: { fontFamily: "Inter", fontSize: "13px", fontWeight: 500 }
+  value: { fontFamily: "Inter", fontSize: "12px", fontWeight: 600 }
+  label: { fontFamily: "Inter", fontSize: "11px", fontWeight: 500 }
+  hero: { fontFamily: "Inter", fontSize: "25px", fontWeight: 600 }
+  row: { fontFamily: "Inter", fontSize: "13px", fontWeight: 500 }
+  detail: { fontFamily: "Inter", fontSize: "12px", fontWeight: 400 }
 rounded:
-  shoulder: "8px"
-  lower-corner: "14px"
-  selection: "8px"
-  control: "5px"
+  pill: "12px"
+  card: "12px"
+  badge: "8px"
+  icon-button: "5px"
 spacing:
-  grid-inset: "16px"
-  detail-inset: "24px"
-  rail-agent-gap: "6px"
-  rail-value-gap: "3px"
-  group-row: "22px"
+  space-1: "4px"
+  space-2: "8px"
+  space-3: "12px"
+  pill-pad-x: "4px"
+  popover-gap: "8px"
 components:
-  seam-overview: { backgroundColor: "{colors.surface}", textColor: "{colors.text}", width: "528px", height: "132px" }
-  seam-rail: { backgroundColor: "{colors.surface}", width: "528px + 6px per dual-pool agent", height: "44px" }
-  compact-tab: { backgroundColor: "{colors.surface}", width: "112px + 6px for dual pools", height: "38px" }
-  agent-selected: { backgroundColor: "{colors.selection}", textColor: "{colors.text}", rounded: "{rounded.selection}" }
-  header-control-hover: { backgroundColor: "{colors.control-hover}", textColor: "{colors.text}", rounded: "{rounded.control}", width: "24px", height: "22px" }
-  refresh-hover: { backgroundColor: "{colors.selection}", textColor: "{colors.muted}", rounded: "{rounded.control}", width: "106px", height: "24px" }
-  divider: { backgroundColor: "{colors.divider}", height: "1px" }
-  quota-ring: { size: "26px" }
-  rail-quota-ring: { size: "28px" }
-  logo-tile: { size: "18px" }
+  pill: { backgroundColor: "{colors.surface}", rounded: "{rounded.pill}", verticalInset: "10px" }
+  segment: { width: "36px", height: "36px" }
+  ring: { size: "26px", stroke: "2.2" }
+  meter: { segments: "20", width: "100px" }
+  popover: { width: "428px", maxHeight: "760px", backgroundColor: "{colors.surface}", rounded: "{rounded.card}" }
+  hero-card: { backgroundColor: "{colors.hero-card}", textColor: "{colors.hero-healthy}" }
+  failed-mark: { trackColor: "{colors.stone}", dot: "5px", dotColor: "{colors.usage-critical}" }
 ---
 
 # Design System: Tidemark
 
 ## Overview
 
-**Creative North Star: "Seam"**
+Tidemark draws one warm cream capsule inside the Windows taskbar and opens an `Agent quota` popover upward from it. Both surfaces are GPUI views in Rust, laid out in logical pixels and scaled by the window's DPI scale.
 
-Seam is a compact, quiet overview of seven coding agents at the top centre of the primary monitor. One continuous black surface carries the overview and selected agent's inline detail. The user selected Seam, then **Pure matte black**. The approved [material reference](design/notch-overview/seam-material-variants/02-pure-matte-black.png) and [native contract](design/notch-overview/NATIVE-SEAM.md) record that choice. Only the outer contour derives from the supplied dropdown reference.
-
-The notch contour applies while the visible rail touches the monitor's top edge. Below that edge, Seam uses a rounded floating pill at rest and a rounded overview when open. This is positional, independent of the user's Compact tab setting. Moving back to the top edge restores the notch. The mouse-down anchor stays stable as floating shadow padding appears or disappears. A top appbar such as MyDockFinder or a top-docked taskbar reserves the edge in the work area, so Seam uses the monitor bounds for its top ceiling and draws over the bar as one continuous shape.
-
-The established Orbit identity survives in bundled Inter, authentic marks, fine rings and usage thresholds. The app explicitly selects Seam; detached Orbit rendering remains a compatibility path when `View.Seam` is false. English UI and local reset-time formatting remain. Product constraints come from `AGENTS.md` and the [widget spec](docs/specs/2026-10-13-agent-quota-widget-design.md).
+The earlier Seam notch design is superseded; its records stay under [design/notch-overview/NATIVE-SEAM.md](design/notch-overview/NATIVE-SEAM.md).
 
 **Key Characteristics:**
 
-- Opaque matte black with restrained tonal selection.
-- Stable agent columns with explicit quota-window meaning.
-- A continuous notch contour and inline detail on demand.
-- CPU rendering at physical DPI and focus-free native interaction.
+- One cream capsule, only as wide as its contents, with one ring mark per visible agent.
+- Slate water for healthy usage, amber from 70%, red from 90%.
+- Flat cream surfaces, authentic agent marks and bundled Inter.
+- A focus-free pill with no activation, no Escape and no click-outside dismissal.
+- A popover with a dark hero card, flat quota rows and a footer freshness line.
 
-[widget/seam.go](widget/seam.go) owns Seam layout, hit rectangles, labels and painting. [widget/widget.go](widget/widget.go) owns the public view and shared geometry dispatch; [widget/paint.go](widget/paint.go) owns shared text, ring, mark and group-table painting. [internal/raster/notch.go](internal/raster/notch.go) owns contour and matching containment. `internal/marks` owns identity and ring colours; `internal/text` owns bundled fonts and shaping. `main.go` owns view state, native placement and settings; `seam_settings.go` owns the one-time migration. No CSS or browser adapter is runtime source.
+The Settings window is the only focusable window; the pill never activates.
 
 ## Colors
 
-Warm cream is the reading surface; slate water reads healthy usage until amber or red. The frontmatter is normative.
+Warm cream is the reading surface. Slate water reads healthy until amber or red.
 
 ### Primary
 
-- **Normal usage slate:** quota arc and bars below 70% (`theme::ACCENT`; mist `theme::DARK_OK` on the dark hero card).
-- **Warning amber:** quota arc and healthy reading value from 70%.
-- **Critical red:** quota arc and healthy reading value from 90%.
+- **Normal usage slate:** rings, meters and the selection underline below 70%.
+- **Warning amber:** from 70%.
+- **Critical red:** from 90%.
 
 ### Neutral
 
-- **Surface:** warm cream `#faf8f5` pill on every taskbar; charcoal `#24272a` hero card in the popover.
-- **Selection:** slate underline under the selected mark.
-- **Control hover:** warm wash over cream rows.
-- **Divider:** hairline edge over cream.
-- **Text:** ink primary numbers, names and emphasized controls.
-- **Secondary:** header and inline detail.
-- **Muted:** quota basis, reset captions and refresh status.
-- **Ring track:** dim stone over cream; a failed agent keeps the stone track and adds one small red dot, never a full ring.
-- **Error / Stale:** warm text for failure detail and last-good age.
+- **Surface:** warm cream `#faf8f5` for the pill and the popover card.
+- **Surface edge:** hairline `#e6e4e1` over cream.
+- **Text:** ink `#24272a`; **muted** `#5d5f62`.
+- **Selection:** slate `#5b717f` underline under the selected mark.
+- **Control hover:** warm wash `#f2efec`.
+- **Track:** `#e2e0dd` for an empty ring; stone `#bbb5ae` for a failed ring.
+- **Hero card:** charcoal `#24272a`, with mist `#8ba8b6` for healthy usage.
 
-**The Usage Colour Rule.** Slate, amber and red encode measured usage at the 70% and 90% thresholds. Agent artwork keeps its own identity colours; a mark's colour does not imply quota health. The Agent quota popover hero is charcoal `#24272A`; its healthy band is mist, and its meters use band colours. It shows reported session, weekly and named Fable windows separately, with countdowns and even-pace markers only when their reset and duration are known. Credit balances, reported or computed from explicit used and limit figures, sit above the usage rows beside a compact remaining, pace and used legend. Displayed balances use at most two decimal places without showing small positive amounts as zero. Verified banked resets show count and reported expiry; the card never redeems them. Claude prefers live account usage. Matching credential-bound history is labeled last verified, with current reset availability unknown; status-line snapshots cannot identify their account and never receive another account's grants. Missing provider data is not invented. The meter and percentage ease together to a changed reading. Reduced motion keeps the arcs static.
+**The Usage Colour Rule.** Slate, amber and red encode measured usage at the 70% and 90% thresholds. Agent artwork keeps its own identity colours, so a mark's colour does not imply quota health. A failed agent keeps a dim stone track and adds one small red dot, never a full ring.
 
 ## Typography
 
-Use the donor's bundled Inter Regular, Medium and SemiBold under its OFL. Numbers lead, names identify, and muted captions explain the basis. There is no display-face role.
+Bundled Inter in Regular, Medium and SemiBold. Numbers lead, names identify, muted captions explain.
 
 ### Hierarchy
 
-- **Title:** empty-state heading only.
-- **Number:** usage and percent sign share one semibold run in Seam.
-- **Body:** `Used` header, inline detail, failure text and empty-state help.
-- **Label:** overview agent names.
-- **Caption:** quota basis, model table and refresh status.
-- **Reset:** narrow resting-rail five-hour caption.
+- **Title:** 13px medium.
+- **Value:** 12px semibold.
+- **Label:** 11px medium.
+- **Hero number:** 25px in the dark card.
+- **Row name:** 13px.
+- **Row detail:** 12px.
 
-**The Measured Text Rule.** Shape Unicode punctuation, measure glyph widths and elide at rune boundaries. Rasterize at physical DPI instead of stretching an existing image. The narrow rail caption starts with `5h`; hour countdowns use `HhMM` to retain every minute digit within their 37-logical-pixel slot.
+The hero percent uses fixed 15.5px digit slots, so a rolling number does not shift its neighbours.
 
 ## Layout
 
-All sizes are logical pixels before DPI scaling. The seven-agent rail starts at 528 by 44 and adds six pixels for each dual-pool slot. The open overview has a 24-high header, 72-high overview band, a selected-detail area that grows to fit every wrapped row, and a 36-high control footer. The inset body is 16 pixels narrower than the overview. Legacy group disclosure adds 20 plus 22 per group when the reading has no complete detail rows. The empty overview is 280 wide; nonempty overviews use at least 386 or the full rail width, whichever is larger.
+All sizes are logical pixels before DPI scaling. The capsule is inset 10px vertically in the taskbar slot and padded 4px horizontally. One resting agent segment is 36 by 36, and the capsule is only as wide as its marks plus padding.
 
-Overview cells divide the width minus two grid insets equally between visible agents, in reader-registry order. Each has a 26-pixel ring, neighbouring value, name and actual basis. The rail uses 28-pixel rings, a fixed 31-pixel numeric slot, a three-pixel value gap and six pixels between agents. The selected compact tab is 112 by 38, or 118 by 38 for dual pools; opening expands to the full overview while retaining its horizontal centre. The empty resting rail is 152 by 44.
-
-The default surface begins flush at the primary monitor's top edge. Sixteen pixels at each horizontal side and below reserve exterior shadow, excluded from stated surface sizes. The seven-agent attached bitmap starts at 560 pixels wide at 100% DPI, plus the dual-pool slot space; its height depends on the selected details. Floating surfaces reserve sixteen pixels on every side. A floating overview can open above its rail near the bottom of the work area. Placement clamps the complete bitmap to the Seam area: the monitor's top edge with the work area's horizontal and bottom bounds, so taskbars and docked bars on those sides stay clear. Taskbar Focus keeps the plain work area.
-
-A two-second maintenance tick owns z-order and fullscreen coexistence. It re-asserts topmost over same-band appbars such as MyDockFinder, without showing, moving or activating the window, and it suspends while the context menu is open. It also hides Seam while a borderless fullscreen app covers the primary monitor, collapsing an unpinned overview first, and restores it without activation when that app exits. Detection ignores titled windows, tool windows and shell/desktop surfaces, so an ordinary maximised window and the appbar itself are never mistaken for fullscreen.
-
-For `layout_version < 1`, the one-time Seam migration clears the former position and compact preference, preserves selection and visibility, then records version 1. For `layout_version < 2`, a second one-time step clears only the saved position so an anchor stored at the work area's top edge (`y = 30` under MyDockFinder) re-snaps to the monitor's top edge (`y = 0`), preserving compact, selection, visibility and docking, then records version 2. New or unusable Seam positions recover to top-centre. Later valid saved drag positions and compact preferences survive. Settings store the visible resting-rail anchor rather than its shadow margin; drag release saves the position. Compact toggling preserves the centre.
+The popover is 428 wide and at most 760 high, opening 8 above the pill. Its bands are a 46 header, the body and a 28 footer. A list row is 36 high with a 2 gap.
 
 ## Elevation & Depth
 
-The material is flat and opaque; selection is a tonal patch. There is no glass rim, translucent reading region or backdrop blur. A soft exterior black shadow remains: the CPU painter applies `ShadowRound` to the inset body with a 14-pixel radius, 10-pixel blur extent, three-pixel downward offset and maximum alpha 65/255. This is a native mask, not a CSS shadow token. Transparent shoulders, corners and exterior shadow reject input.
+Flat surfaces, with no glass or blur. The pill is a 96% cream capsule with a 1px ink hairline; the popover card is opaque cream with the same hairline. The pill carries one soft shadow: ink at 6% alpha, one pixel down, two pixel blur.
 
-**The Solid Reading Surface Rule.** Desktop content never shows through a reading surface. Antialiased edges and the exterior shadow may carry alpha.
+**The Solid Reading Surface Rule.** Desktop content never shows through a reading surface.
 
 ## Shapes
 
-The attached signature is a full-width straight upper connection, concave reverse-rounded shoulders, straight inset sides and rounded lower corners. The shoulder inset and curve are eight pixels; lower corners are fourteen. It remains one continuous surface at rest. Floating pills round all four corners to half their height; floating overviews use fourteen-pixel corners. Painting and containment share the same shape and parameters, so floating corners and shadow remain click-through.
-
-Selected cells have eight-pixel corners and a two-pixel inset within their hit rectangles. Header and refresh patches use five-pixel corners. Authentic logo tiles retain 30%-of-size corners. Rings use a 1.65-pixel stroke, start at noon and progress clockwise; ring radius is 42.5% of its allotted size.
+The pill and the popover card use 12px corners; rows and badges use 8px; header icon buttons use 5px. The selection underline is a fully round 12 by 2.5 slate bar. Rings are a 28-unit circle with a 12 radius and a 2.2 stroke, drawn as two round-capped arcs: upper from -141 degrees sweeping 94, lower from -27 sweeping 220. A failed mark's dot is 5px.
 
 ## Components
 
-### Overview and selected detail
+### Pill and marks
 
-When a source reports both five-hour and weekly pools, its inner ring and headline percentage show five-hour usage; a concentric weekly ring sits three logical pixels farther out. Each arc independently uses the existing usage thresholds and 1.65-pixel stroke. The logo and inner ring retain their size. Dual-pool rail slots grow by six logical pixels, as does a selected dual-pool compact tab; overview width includes that space. A missing pool is omitted. Grouped sources use the highest reported percentage within each window. Providers without five-hour data retain their existing headline and basis. Stale readings dim both arcs.
+One 36px segment per visible agent holds a 26px ring with the agent mark inset 4px. The selected mark carries the slate underline. A folded `+N` segment is 30 wide; when even one mark does not fit, the pill shows a single 22px status dot. Waiting marks paint at half opacity. A failed agent keeps the stone track and adds one 5px red dot.
 
-The existing native timer requests local and API readings every 30 seconds. Kiro and Antigravity use a five-minute cadence because their CLI process trees have much higher temporary resource costs. Manual Refresh requests every provider immediately. Intervals run from the start of each attempt, preserving the next tick even when a read takes several seconds. One in-flight read per provider and existing deadlines remain. A source's observation time can still be older than the last check when the provider has not published new usage.
+Clicking a mark selects that agent and opens the popover; clicking the selected mark again closes it. The pill dot toggles the popover. The header gives Settings, pin and dismiss one target each.
 
-Names and quota basis stay visible under rings. Readings with a five-hour pool name `5h`, matching the headline. Other window-backed readings name the highest-usage window; other bases include Credits, Plan, Premium, Unlimited and Models. A five-hour reset explicitly names `5h`. Rail and inline reset derive from `Reading.Reset5h`. Clicking the selected reset target toggles countdown/clock for both, in memory; each launch starts with countdowns. Unknown resets stay absent.
+### Ring and meter
 
-Selected detail shows the reported plan, every quota category, available quantities, each category's reset, and the source observation time when supplied. Rows wrap without eliding facts. A reset moves to a new line when it does not fit beside its quota. A stale reading retains its complete last good details and adds its age and full error. `quota.Detail` owns source facts; the pure `selectedDetailLayout` module owns text positions, height, and control targets behind `Render(View)`.
+Arc length is remaining headroom, while the band colour still grades consumption. The meter is 20 segments of 4 by 12 with a 2 gap; any reading above zero lights at least one segment.
 
-### Native controls
+### Popover
 
-Pin and Close have independent 24-by-22 header hit targets. Refresh has a 106-by-24 footer target and reports checking, freshness or failure count; its hit target is disabled while a visible reader is busy. Agent selection opens the overview while preserving its pinned state; changing agents clears group/recovery disclosure. Group, recovery and reset actions each have a separate target; group disclosure and five-hour reset split the detail region when both exist. Controls do not initiate dragging.
+The popover names the selected agent, shows the dark hero card with its large percent, then one flat row per agent: label, meter, percent and reset on the right. The hero pairs the countdown with the exact reset time. The footer says `Just checked` while the newest reading is under a minute old, then `Checked Nm ago` under an hour and `Checked Nh ago` beyond. There is no global failure count; a failed row explains itself.
 
-Hover reveals after 400 ms; leaving closes after 300 ms unless pinned. A resting-rail click pins/unpins. Capture dragging begins after the four-pixel movement threshold; only the rail or unoccupied open header can initiate it. The layered window remains focus-free, including second-launch reveal. Do not add Escape or click-outside dismissal. Painting and interaction stay on the window thread.
+### Motion
 
-### Identity and data states
+One Soft tone fixes every duration: fast 150ms, base 260, exit 200, reveal 560, reveal exit 320, ring 480, ticker 720, row glide 220. Enter uses ease-out, exit ease-in, and fades ease. Reduced motion holds the same moves still.
 
-Known agents use authentic marks from `internal/marks/assets`, with sources and licences retained there. Waiting and Failed show an em dash and Checking or Unavailable basis; failures retain a reason and inline recovery. Stale keeps the last good percentage and a half-alpha arc, with last-good age and latest error in selected detail. Empty state directs users to choose agents through the right-click menu. Reader failures remain isolated. Credentials remain read-only, uncached and absent from logs; readers retain their deadlines and single-flight reads; the native timer requests local/API readings every 30 seconds and Kiro/Antigravity every five minutes.
+### Data states
 
-Complete Antigravity detail shows every enabled bucket and its own reset. The hover card places those model families side by side as aligned columns, each family name heading its own Week and 5h rows, so the family name is not repeated in every label and the windows compare across families. Duplicate buckets remain distinct. Legacy readings without complete details can disclose groups in aligned columns. A missing window uses an em dash, never an invented zero. Readers supply structured detail rows, windows, groups, summaries, and resets; the painter does not infer quota data from formatted detail strings.
+Waiting and failed marks stay distinct from a measured reading. A stale reading keeps its last good value and adds its age and the latest reason. One reader's failure never blocks the others. Credentials stay read-only, uncached and absent from logs.
 
 ## Do's and Don'ts
 
 ### Do:
 
-- **Do** preserve Seam's continuous contour, opaque material, bundled Inter and authentic marks.
-- **Do** identify quota basis and the five-hour window separately when they differ.
-- **Do** align hit testing with the painted contour and each independent control.
-- **Do** preserve valid saved drag positions and focus-free native behaviour.
-- **Do** distinguish native Render captures from live-window evidence.
+- **Do** keep one cream capsule that hugs its contents.
+- **Do** use slate for healthy usage, and keep the 70% and 90% bands.
+- **Do** keep the stone track and red dot for a failed agent.
+- **Do** keep the pill focus-free and the popover countdown beside the exact time.
+- **Do** use authentic marks and bundled Inter.
 
 ### Don't:
 
-- **Don't** reintroduce the detached graphite inspector, glass rim or translucent reading surface into Seam.
-- **Don't** replace real marks with initials, use bitmap fonts or truncate text by byte count.
-- **Don't** invent missing windows or resets, or make one reader's failure block the others.
-- **Don't** add GPU, web, office or chat dependencies to this native utility.
-
-The native captures in `.impeccable/review/seam/` document material, geometry and data states at 100%, 125%, 150% and 200% DPI. Gray/light composites are diagnostic backgrounds, not live-desktop captures. `live-window.png` separately records the parent agent's installed-window appearance check at 125% DPI. Independent finish review used source and pure captures, without live-window inspection. This documenter checked source and pure captures and ran no live interaction checks. Subsequent detach/reopen regression checks, full vet and uncached tests pass; native screen-paint assertions require the interactive Windows desktop. The unfinished brand preview experiment is preserved outside compiled packages under `docs/scratch/brand-preview`.
-
-
-## Taskbar Focus shipped contract (2026-10-17)
-
-On the primary bottom Windows 10 taskbar, an optional native deskband reserves a two-line readout beside the tray. Its authentic mark, independent five-hour/weekly rings, primary percentage and available reset label stay visible. Clicking toggles a matte-black Focus popup above it: 58-pixel agent rail and 468-pixel detail workspace, using Inter and the existing quota facts. Long facts scroll inside the workspace; the rail, explicit close and refresh controls stay fixed. Reset countdown/clock is shared by the panel and readout. Floating Seam modes remain available.
-
-Go owns rendering, credentials, settings and the existing quota schedule; the native DLL receives only bounded premultiplied pixels and emits input/geometry events. It requests its slot from Explorer rather than covering task buttons. The initial Windows toolbar confirmation is retained; ordinary docking collapses/expands the enabled band. Docking intent is saved separately from the floating anchor. Insufficient room/height, unavailable hosts, mismatched native builds and unsupported arrangements fall back to floating mode. Auto-hide suppresses the popup; window styles preserve no activation and no click-outside/Escape dismissal.
-
-This is a legacy Windows 10 shell integration. Physical-pointer, live DPI, crowded-taskbar and actual Explorer-restart acceptance remain unobserved; do not describe renderer or COM tests as those live checks. Revision-specific evidence: [verification](docs/verification/taskbar-focus/verification.md).
-
-
-Taskbar material correction (2026-10-17): the docked readout has no black pill or rectangular fill. Transparent marks, rings and text sit over Windows' own taskbar material, repainted by the native host. The Focus popup and floating Seam widget keep their existing black surfaces.
-
-Focus pool indicators (2026-10-17): each reported five-hour and weekly value has a thin horizontal usage bar directly underneath. The fill represents used quota, independently per pool, with the existing green/amber/red thresholds. Empty tracks preserve true zero; stale fills are dimmed, and absent pools do not gain a bar.
-
-Readout ownership correction (2026-10-17): deferred native layout acknowledges every changed frame, including negotiations that retain the same shell rectangle. Once the native frame fits, Go dismisses its floating fallback. Regression and real Explorer integration evidence is in [duplicate-readout/RESULT.md](docs/verification/taskbar-focus/production/duplicate-readout/RESULT.md).
-
-Taskbar drag latency correction (2026-10-17): forwarded movement keeps the latest queued position rather than repainting obsolete positions. Release, cancellation, geometry and connection boundaries remain ordered. A live-window backlog reproduction improves from 388.8 ms to 3.5 ms for 120 queued moves; this is input/presentation-path evidence, not a physical-pointer smoothness observation. See [drag-latency/RESULT.md](docs/verification/taskbar-focus/production/drag-latency/RESULT.md).
-
-Keyboard selection (2026-10-17): with the pointer over an open panel, Left and Right select the previous and next displayed agent. Selection wraps and advances once per press. It preserves open and pin state. Modified arrows, shadow pixels, hidden panels, and native menus do not start navigation. The widget retains NOACTIVATE. See [keyboard verification](docs/verification/keyboard-navigation/RESULT.md).
+- **Don't** add glass, blur or a translucent reading surface.
+- **Don't** give a failed agent a full ring or show a global failure count.
+- **Don't** replace marks with initials or truncate text by byte count.
+- **Don't** invent missing windows, resets or zeros.
+- **Don't** add an embedded browser or a web runtime to this native utility.
