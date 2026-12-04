@@ -686,7 +686,7 @@ pub fn window_options(bounds: gpui::Bounds<gpui::Pixels>) -> WindowOptions {
     }
 }
 
-/// How many marks fit beside the expansion reserve, and what folds away.
+/// How many marks fit in the budgeted room, and what folds away.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StripFit {
     pub shown: Vec<String>,
@@ -694,8 +694,17 @@ pub struct StripFit {
     pub dot: bool,
 }
 
+/// The room marks may spend inside `slot_w`: the slot minus the widest
+/// readout, so every mark that paints can open its hover capsule. The budget
+/// is a constant, so the fit depends on the slot alone and hovering never
+/// refolds the marks; the reference app fitted the same way.
+pub(crate) fn marks_budget(slot_w: f32) -> f32 {
+    (slot_w - TASKBAR_EXPAND_RESERVE).max(0.0)
+}
+
 /// The reference's `fitTaskbarMarks`: bare ring marks at rest; overflow keeps
 /// the fullest agents and folds the rest into `+N`, then falls back to one dot.
+/// Callers pass [`marks_budget`], so the room already excludes the hover reserve.
 pub fn strip_fit(state: &PillState, room: f32) -> StripFit {
     let visible = state.visible();
     if visible.is_empty() {
@@ -850,10 +859,11 @@ fn vertical_capsule_height(fit: StackFit) -> f32 {
 
 /// The pill capsule's logical width and the fit it implies for `slot_w`.
 ///
-/// Fold the marks using the resting width. Add the hover readout only when
-/// the slot has room for the entire readout after those marks.
+/// The marks fit into the budgeted room ([`marks_budget`]): the slot minus the
+/// widest readout, so every painted mark can open its capsule. The hover
+/// readout then adds its own width on top without refolding the marks.
 fn pill_width(state: &PillState, slot_w: f32) -> (f32, StripFit) {
-    let fit = strip_fit(state, slot_w.max(0.0));
+    let fit = strip_fit(state, marks_budget(slot_w));
     let rest = resting_width(&fit);
     // The reserve stays while the capsule is collapsing, not only while a mark
     // is hovered: a 126 ms close must not jump the pill's right edge.
@@ -866,9 +876,11 @@ fn pill_width(state: &PillState, slot_w: f32) -> (f32, StripFit) {
 }
 
 /// Whether the hover readout opens at all: the slot holds the resting marks
-/// plus the whole readout. Decided in logical units from the fit, never from
-/// the painted capsule width, which physical-pixel rounding at 125% or 150%
-/// can nudge a fraction past the resting width.
+/// plus the whole readout. The budgeted fit leaves that room by construction
+/// for any non-dot fit; this stays as the layout-level guard (and the dot's
+/// veto), decided in logical units from the fit, never from the painted
+/// capsule width, which physical-pixel rounding at 125% or 150% can nudge a
+/// fraction past the resting width.
 pub(crate) fn readout_fits(state: &PillState, fit: &StripFit, slot_w: f32) -> bool {
     !fit.dot && slot_w - resting_width(fit) >= readout_reserve(state)
 }
@@ -1078,7 +1090,7 @@ fn solve_pill_rect(state: &PillState, scale: f32, force_hover_reserve: bool) -> 
     let slot_w = slot.w as f32 / scale;
     let slot_h = slot.h as f32 / scale;
     let (width, fit) = if force_hover_reserve {
-        let fit = strip_fit(state, slot_w.max(0.0));
+        let fit = strip_fit(state, marks_budget(slot_w));
         let rest = resting_width(&fit);
         let reserve = if readout_fits(state, &fit, slot_w) {
             readout_reserve(state)
@@ -1112,7 +1124,7 @@ fn solve_pill_rect(state: &PillState, scale: f32, force_hover_reserve: bool) -> 
     let mut anchor = laid.anchor;
     // Centre the resting marks where possible, leaving room to their right
     // for the hover readout without displacing a pointer resting on a mark.
-    // The fit no longer budgets the reserve, so the marks never refold while
+    // The fit already budgets the reserve, so the marks never refold while
     // the capsule breathes around them.
     let rest_px = (resting_width(&fit) * scale).min(slot.w as f32);
     let need = readout_reserve(state);
@@ -3336,11 +3348,10 @@ mod tests {
 
     #[test]
     fn a_narrow_but_usable_slot_keeps_a_readable_mark_plus_n() {
-        // 100 DIP fits one 36 px mark plus the 30 px counter: readable, not a
-        // dot. The old solver subtracted the 128 DIP reserve first and folded
-        // this slot to the status dot.
+        // Recomputed for the budgeted fit: marks spend the slot minus the
+        // 128 px hover reserve, so one mark plus the counter needs a 210 DIP slot.
         let mut state = six_visible();
-        let (width, fit) = pill_width(&state, 100.0);
+        let (width, fit) = pill_width(&state, 210.0);
         assert!(!fit.dot, "a usable slot never folds to a dot");
         assert_eq!(fit.shown.len(), 1);
         assert_eq!(fit.hidden, 5);
@@ -3348,12 +3359,11 @@ mod tests {
         // Keep the same marks at rest and on hover.
         state.hovered_id = Some("codex".to_string());
         state.hover_t = Tween::settled(1.0);
-        let (hovered_w, hovered_fit) = pill_width(&state, 100.0);
+        let (hovered_w, hovered_fit) = pill_width(&state, 210.0);
         assert_eq!(hovered_fit.shown, fit.shown);
-        assert!(
-            (hovered_w - width).abs() < 0.01,
-            "a partial readout must not crowd the marks"
-        );
+        // Codex is two-column, and the budgeted fit leaves its room by
+        // construction, so the capsule grows by exactly the full reserve.
+        assert!((hovered_w - width - TASKBAR_EXPAND_RESERVE).abs() < 0.01);
     }
 
     #[test]
@@ -3615,9 +3625,162 @@ mod tests {
     }
 
     #[test]
+    fn every_painted_mark_can_open_its_readout() {
+        // The hover guarantee: marks fit into the slot minus the widest
+        // readout, so any painted mark can open its capsule. Fractional
+        // steps on purpose, so a rounding edge can never silently switch
+        // the feature off.
+        for count in 1..=11 {
+            let agents: Vec<QuotaAgent> = QUOTA_AGENT_IDS[..count]
+                .iter()
+                .map(|id| {
+                    let mut agent = QuotaAgent::waiting(id);
+                    agent.state = QuotaState::Ok;
+                    agent.buckets = vec![
+                        QuotaWindow {
+                            label: "5h".into(),
+                            used: 10.0,
+                        },
+                        QuotaWindow {
+                            label: "week".into(),
+                            used: 40.0,
+                        },
+                    ];
+                    agent
+                })
+                .collect();
+            let state = PillState {
+                agents,
+                ..PillState::default()
+            };
+            let mut slot_w = 0.0;
+            while slot_w <= 900.0 {
+                let fit = pill_width(&state, slot_w).1;
+                if !fit.dot {
+                    assert!(
+                        readout_fits(&state, &fit, slot_w),
+                        "{count} agents at slot {slot_w}: a painted mark must open its readout"
+                    );
+                    assert!(
+                        slot_w - resting_width(&fit) >= TASKBAR_EXPAND_RESERVE,
+                        "{count} agents at slot {slot_w}: no room left for the readout"
+                    );
+                }
+                slot_w += 0.37;
+            }
+        }
+    }
+
+    #[test]
+    fn hovering_never_refolds_the_marks() {
+        // The budget is a constant, so the fit depends on the slot alone: a
+        // hovered mark with a half-open capsule must never refold the strip.
+        for slot_w in [100.0, 210.0, 300.0, 369.6, 400.0, 900.0] {
+            let rest = six_visible();
+            let (_, rest_fit) = pill_width(&rest, slot_w);
+            let mut hovered = six_visible();
+            hovered.hovered_id = Some("codex".to_string());
+            hovered.capsule_id = Some("codex".to_string());
+            hovered.hover_t = Tween::settled(0.5);
+            let (_, hover_fit) = pill_width(&hovered, slot_w);
+            assert_eq!(
+                hover_fit, rest_fit,
+                "hover refolded the marks at slot {slot_w}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_user_s_slot_fits_marks_with_room_for_every_readout() {
+        // Measured on the reporter's bar: 7 two-column agents in a 369.6 px
+        // slot. The old whole-slot fit painted all 7 marks (260 px) with
+        // 109.6 px left, too little for the 128 px readout, so no capsule
+        // ever opened.
+        let state = PillState::from_snapshot(&QuotaSnapshot {
+            readings: QUOTA_AGENT_IDS[..7]
+                .iter()
+                .map(|id| {
+                    let mut agent = QuotaAgent::waiting(id);
+                    agent.state = QuotaState::Ok;
+                    agent.buckets = vec![
+                        QuotaWindow {
+                            label: "5h".into(),
+                            used: 0.0,
+                        },
+                        QuotaWindow {
+                            label: "week".into(),
+                            used: 77.0,
+                        },
+                    ];
+                    agent
+                })
+                .collect(),
+        });
+        let fit = pill_width(&state, 369.6).1;
+        assert!(!fit.dot);
+        assert!(!fit.shown.is_empty(), "at least one mark stays painted");
+        assert!(fit.hidden > 0, "the rest folds into the counter");
+        assert_eq!(fit.shown.len() + fit.hidden, 7);
+        assert!(readout_fits(&state, &fit, 369.6));
+    }
+
+    #[test]
+    fn the_user_s_slot_opens_a_two_column_readout_through_the_solver() {
+        // The reporter's real slot: 462 physical px at 125% is 369.6 logical.
+        // Hovering a painted mark must grow the solved pill by the full
+        // reserve; fitting the whole slot again would fail this test.
+        let mut state = PillState::from_snapshot(&QuotaSnapshot {
+            readings: QUOTA_AGENT_IDS[..7]
+                .iter()
+                .map(|id| {
+                    let mut agent = QuotaAgent::waiting(id);
+                    agent.state = QuotaState::Ok;
+                    agent.buckets = vec![
+                        QuotaWindow {
+                            label: "5h".into(),
+                            used: 0.0,
+                        },
+                        QuotaWindow {
+                            label: "week".into(),
+                            used: 77.0,
+                        },
+                    ];
+                    agent
+                })
+                .collect(),
+        });
+        state.host = TaskbarHostSnapshot {
+            edge: TaskbarEdge::Bottom,
+            bar_rect: TaskbarBox::new(0, 1152, 1920, 48),
+            slot: Some(TaskbarBox::new(0, 1152, 462, 48)),
+            monitor: TaskbarBox::new(0, 0, 1920, 1200),
+            scale: 1.25,
+            ..TaskbarHostSnapshot::default()
+        };
+        let rest = solve_layout(&state, 1.25).expect("layout");
+        let shown = pill_width(&state, 369.6).1.shown;
+        let id = shown.first().expect("a painted mark").clone();
+        state.hovered_id = Some(id.clone());
+        state.capsule_id = Some(id);
+        state.hover_t = Tween::settled(1.0);
+        let hovered = solve_layout(&state, 1.25).expect("layout");
+        assert!(
+            ((hovered.pill.w - rest.pill.w) - TASKBAR_EXPAND_RESERVE * 1.25).abs() <= 2.0,
+            "hover grew the pill by {}, want about 160",
+            hovered.pill.w - rest.pill.w
+        );
+        assert!(
+            hovered.pill.right() <= 462.0,
+            "the hovered pill must stay inside its slot"
+        );
+    }
+
+    #[test]
     fn rounding_at_125_percent_never_opens_a_readout_the_slot_cannot_hold() {
-        // A narrow left slot at 125%: three marks plus `+N` rest at 146 px,
-        // which rounds to 183 physical px and reads back as 146.4 logical.
+        // Recomputed for the budgeted fit: the 36.8 px of room folds seven
+        // marks to the dot, whose 38 px housing rounds to 48 physical px and
+        // reads back as 38.4 logical. The guard still refuses the readout:
+        // it decides in logical units from the fit, never from rounded paint.
         let mut state = PillState::from_snapshot(&QuotaSnapshot {
             readings: QUOTA_AGENT_IDS[..7]
                 .iter()
@@ -3652,7 +3815,7 @@ mod tests {
         state.hover_t = Tween::settled(1.0);
 
         let layout = solve_layout(&state, 1.25).expect("layout");
-        let fit = strip_fit(&state, layout.strip_room);
+        let fit = strip_fit(&state, marks_budget(layout.strip_room));
         let painted = layout.pill.w / 1.25;
         assert!(
             painted > resting_width(&fit),

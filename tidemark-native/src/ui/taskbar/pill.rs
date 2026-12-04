@@ -14,9 +14,9 @@ use crate::ui::marks::{agent_mark, INK};
 
 use super::ring::ring_overlay;
 use super::{
-    alpha, readout_fits, readout_reserve, readout_reserve_for, resting_width, strip_fit,
-    total_expand, visual_capsule_width, PillState, RingPalette, StripFit, TaskbarPill, MORE_W,
-    PILL_PAD_X, SEGMENT_W, TASKBAR_EXPAND_RESERVE,
+    alpha, marks_budget, readout_fits, readout_reserve, readout_reserve_for, resting_width,
+    strip_fit, total_expand, visual_capsule_width, PillState, RingPalette, StripFit, TaskbarPill,
+    MORE_W, PILL_PAD_X, SEGMENT_W, TASKBAR_EXPAND_RESERVE,
 };
 
 /// The ring's own box inside a segment.
@@ -61,10 +61,10 @@ impl TaskbarPill {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = &self.state;
-        // The fold reads the slot's resting room only, never the hover
-        // reserve: the fitted set stays put while the capsule breathes around
-        // it, even when the reserve is clipped by a narrow slot.
-        let fit = strip_fit(state, slot_w.max(0.0));
+        // The fold budgets the hover reserve up front: marks fit into the
+        // slot minus the widest readout, so the fitted set stays put while
+        // the capsule breathes around it.
+        let fit = strip_fit(state, marks_budget(slot_w));
         // The reserved region contains the entire trailing readout throughout its transition.
         let rest = resting_width(&fit);
         // Every readout's share together, so a handoff between marks keeps
@@ -132,9 +132,9 @@ impl TaskbarPill {
         }
 
         let visible = state.visible();
-        // The same decision that sized the capsule: comparing the rounded
-        // painted width against `rest` let a fraction of a pixel open a 128 px
-        // readout inside a capsule with no room for it.
+        // The budgeted fit leaves readout room by construction. Recheck in
+        // logical units all the same: the rounded painted width once let a
+        // fraction of a pixel open a readout with no room for it.
         let can_expand = readout_fits(state, &fit, slot_w);
         for id in &fit.shown {
             if let Some(agent) = visible.iter().find(|agent| &agent.id == id) {

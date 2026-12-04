@@ -84,6 +84,7 @@ These are the mistakes a new session makes without help.
 - Write comments that explain why. Keep diffs surgical. Give the reason in the message when you add a dependency.
 - Before advising on product, pricing, launch, or kill/continue decisions, read docs/founder-notes/yc-talks.md and cite it when relevant.
 - Clock text never reads a time zone in the model; callers pass `PillState.utc_offset_secs` (from `platform/clock.rs`) into `wall_clock_at`, so a new clock string without the offset is a bug, and the offset-less helper no longer exists.
+- The pill yields its slot while Start or Search is open (`slot_yielded` in `platform/taskbar.rs`). Windows lifts `Shell_TrayWnd` from z-band 1 to band 6 then, and the pill's window stays in band 1, so the taskbar covers it. A normal process cannot go higher: `SetWindowBand` to bands 2, 6 and 16 fails with `ERROR_ACCESS_DENIED` (measured on Windows 11, 2026-12-05). Removing the yield only leaves the pill hidden behind the taskbar, so keep it. Staying visible would mean living inside Explorer's own window tree, which this app does not do (the taskbar observer is read-only).
 
 | Rule | Enforcement |
 | --- | --- |
@@ -96,6 +97,7 @@ These are the mistakes a new session makes without help.
 | Keep `tidemark_quota::roster::ITEM_ALL` and `tidemark_native::model::quota::QUOTA_AGENT_IDS` identical in IDs and order. | `roster_has_one_rust_source_of_truth_integration` (`tidemark-native/tests/p14_rust_only.rs`) |
 | Keep the repository Rust-only and the pill inside its taskbar slot at every scale and edge. | `no_go_files_remain`, `no_go_toolchain_reference` (`p14_rust_only.rs`), `tidemark-native/src/model/taskbar.rs`, `the_strip_matrix_covers_four_scales_and_four_edges` (`p7_hardening.rs`), `tidemark-native/src/model/geometry.rs` |
 | Legacy Bloom and agent-quota data moves once, never deletes the old copy, never overwrites new data, and rewires old hook commands only when a new helper exists. | `support_dir_merge_keeps_existing_files_and_writes_marker`, `app_dir_migration_rewrites_settings_and_copies_other_files`, `settings_keys_are_renamed_in_place`, `status_line_is_rewired_and_renderer_backup_is_kept`, `activity_hooks_are_rewired_and_manifest_written`, `antigravity_status_line_is_rewired`, `hooks_stay_untouched_without_a_helper`, `non_legacy_hooks_stay_byte_identical`, `autostart_target_requires_the_installed_app_path` (`crates/tidemark-quota/tests/legacy.rs`) |
+| The mark strip fits into the slot minus `TASKBAR_EXPAND_RESERVE`, so every painted mark can open its hover readout; never fit marks into the whole slot. | `every_painted_mark_can_open_its_readout` and `hovering_never_refolds_the_marks` (`tidemark-native/src/ui/taskbar/mod.rs`) |
 
 ## Learned User Preferences
 
