@@ -48,7 +48,7 @@ pub fn groups(settings: &Settings) -> Vec<Group> {
             caption: "",
             rows: vec![row(
                 "Quota-ready watch",
-                "Alert once when an agent's restricting windows are all below 100%",
+                "Alert once when every restricting window of an agent has quota left",
                 Control::Toggle {
                     key: "tidemark-quota-watch-enabled",
                     value: settings.quota_watch_enabled,

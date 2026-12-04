@@ -26,9 +26,9 @@ use gpui::{
 
 use crate::model::geometry::Rect;
 use crate::model::quota::{
-    agent_arcs, detail_rows, evaluate_quota_watches, taskbar_inline_limits, visible_agents,
-    whole_percent, QuotaAgent, QuotaArcs, QuotaInstant, QuotaSnapshot, QuotaState, QuotaWatchEntry,
-    QuotaWatchStatus, ResetClockMode,
+    agent_arcs, detail_rows, evaluate_quota_watches, left_percent, taskbar_inline_limits,
+    visible_agents, QuotaAgent, QuotaArcs, QuotaInstant, QuotaSnapshot, QuotaState,
+    QuotaWatchEntry, QuotaWatchStatus, ResetClockMode,
 };
 use crate::model::taskbar::{
     fit_taskbar_stack, strip_layout, taskbar_idle_hidden, Alignment, Interaction, Orientation,
@@ -241,8 +241,8 @@ pub struct PillState {
     pub card_h_t: Tween,
     /// 0..1 ring sweep from the previous reading to the new one.
     pub fill_t: Tween,
-    /// The hero's used percentage, rolled one digit at a time. It runs on the
-    /// ticker's own clock, outlasting the ring sweep so the digits settle
+    /// The hero's remaining percentage, rolled one digit at a time. It runs on
+    /// the ticker's own clock, outlasting the ring sweep so the digits settle
     /// after the ring lands.
     pub ticker_t: Tween,
     /// Arc values from the previous snapshot, so a ring sweeps from them.
@@ -332,8 +332,9 @@ impl PillState {
         self.selected()
     }
 
-    /// The percentage the dark hero prints, or `None` while the reading is
-    /// waiting or failed and the card shows its caption instead.
+    /// The used percentage behind the hero's number, which prints what is
+    /// left; `None` while the reading is waiting or failed and the card shows
+    /// its caption instead.
     pub fn hero_percent(&self) -> Option<f64> {
         let agent = self.inspected()?;
         matches!(agent.state, QuotaState::Ok | QuotaState::Stale)
@@ -345,7 +346,7 @@ impl PillState {
     /// starts a roll from the painted value; a fresh open and the first frame
     /// land on the number instead, so an entrance never counts up from zero.
     fn sync_ticker(&mut self, animate: bool) {
-        match self.hero_percent().map(whole_percent) {
+        match self.hero_percent().map(left_percent) {
             Some(target) => self.ticker_t.to_curve(
                 target as f32,
                 self.now_ms,
@@ -2096,7 +2097,7 @@ mod tests {
             (resting - (PILL_PAD_X * 2.0 + SEGMENT_W * 6.0)).abs() < 0.01,
             "the resting capsule hugs its six marks: {resting}"
         );
-        // Opendesign has one short column ("Used"), so the capsule funds only it.
+        // Opendesign has one short column ("Left"), so the capsule funds only it.
         state.hovered_id = Some("opendesign".to_string());
         state.hover_t = Tween::settled(1.0);
         let hovered = pill_width(&state, 400.0).0;
@@ -3011,7 +3012,7 @@ mod tests {
 
     #[gpui::test]
     async fn selecting_an_agent_rolls_the_hero_number_upward(cx: &mut TestAppContext) {
-        let pill = ticker_pill(cx, &[("claude", 32.0), ("codex", 100.0)], 32.0);
+        let pill = ticker_pill(cx, &[("claude", 68.0), ("codex", 0.0)], 32.0);
         pill.update(cx, |pill, cx| pill.select("codex", cx));
 
         let (from, to, started, duration) = pill.read_with(cx, |pill, _| {
@@ -3043,7 +3044,7 @@ mod tests {
 
     #[gpui::test]
     async fn selecting_an_agent_rolls_the_hero_number_downward(cx: &mut TestAppContext) {
-        let pill = ticker_pill(cx, &[("claude", 63.0), ("codex", 2.0)], 63.0);
+        let pill = ticker_pill(cx, &[("claude", 37.0), ("codex", 98.0)], 63.0);
         pill.update(cx, |pill, cx| pill.select("codex", cx));
 
         let (from, to, started, duration) = pill.read_with(cx, |pill, _| {
@@ -3078,7 +3079,7 @@ mod tests {
         let second = pill.read_with(cx, |pill, _| pill.state().ticker_t);
         let painted = first.value(second.started_ms);
         assert!(
-            painted > 32.0 && painted < 100.0,
+            painted > 0.0 && painted < 32.0,
             "the first roll is mid-flight at {painted}"
         );
         assert!(
@@ -3086,7 +3087,7 @@ mod tests {
             "resumed from {} instead of the painted {painted}",
             second.from
         );
-        assert!((second.to - 63.0).abs() < 0.01);
+        assert!((second.to - 37.0).abs() < 0.01);
     }
 
     #[gpui::test]
@@ -3107,7 +3108,7 @@ mod tests {
                 ticker.active(pill.state().now_ms),
             )
         });
-        assert!((value - 100.0).abs() < 0.01, "landed at {value}");
+        assert!((value - 0.0).abs() < 0.01, "landed at {value}");
         assert!(!active);
 
         // Turning reduced motion on mid-roll also lands on the target.
@@ -3129,7 +3130,7 @@ mod tests {
                 ticker.active(pill.state().now_ms),
             )
         });
-        assert!((value - 100.0).abs() < 0.01, "settled at {value}");
+        assert!((value - 0.0).abs() < 0.01, "settled at {value}");
         assert!(!active);
     }
 
@@ -3145,7 +3146,7 @@ mod tests {
             (ticker.from, ticker.to, ticker.active(pill.state().now_ms))
         });
         assert!((from - 0.0).abs() < 0.01, "fresh open rolls from {from}");
-        assert!((to - 47.0).abs() < 0.01, "fresh open targets {to}");
+        assert!((to - 53.0).abs() < 0.01, "fresh open targets {to}");
         assert!(active, "fresh open animates when motion is enabled");
 
         // Once settled, a live reading rolls from that painted number.
@@ -3165,12 +3166,12 @@ mod tests {
             (ticker.from, ticker.to)
         });
         assert!((from - 100.0).abs() < 0.01, "rolled from {from}");
-        assert!((to - 64.0).abs() < 0.01);
+        assert!((to - 36.0).abs() < 0.01);
     }
 
     #[gpui::test]
     async fn clicking_an_agent_mark_opens_switches_and_toggles_its_usage(cx: &mut TestAppContext) {
-        let pill = ticker_pill(cx, &[("claude", 98.0), ("codex", 100.0)], 100.0);
+        let pill = ticker_pill(cx, &[("claude", 2.0), ("codex", 0.0)], 100.0);
         // Start closed with Codex selected. Clicking Claude opens the popover
         // directly on Claude's usage (never cycling to a neighbor).
         pill.update(cx, |pill, cx| {

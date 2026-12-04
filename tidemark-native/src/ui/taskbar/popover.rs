@@ -13,8 +13,8 @@ use gpui::{
 };
 
 use crate::model::quota::{
-    agent_name, detail_rows, last_verified_label, popover_footer_label, primary_row_for,
-    reading_age_label, row_subline, whole_percent, QuotaAgent, QuotaInstant, QuotaState,
+    agent_name, detail_rows, last_verified_label, left_percent, popover_footer_label,
+    primary_row_for, reading_age_label, row_subline, QuotaAgent, QuotaInstant, QuotaState,
     QuotaWatchStatus, ResetClockMode, ResetCreditStatus,
 };
 use crate::model::theme;
@@ -180,7 +180,7 @@ pub(crate) fn ticker_slots(from: f32, value: f32, target: u32) -> Vec<TickerSlot
     let going_up = to_int as f32 >= from_clamped;
     // A fresh entrance from 0 keeps all target columns at full width from
     // frame one and rolls every column upward cleanly (including trailing
-    // zeros like 80% or 100%), so `% used` never shifts horizontally on open.
+    // zeros like 80% or 100%), so `% left` never shifts horizontally on open.
     let fresh_entrance = from_int == 0 && to_int > 0;
 
     let mut slots = Vec::new();
@@ -283,7 +283,7 @@ pub(crate) fn ticker_slots(from: f32, value: f32, target: u32) -> Vec<TickerSlot
 }
 
 /// An invisible in-flow glyph. It pins the reel's baseline to the visible
-/// digits' own, so the `%` and `used` labels still sit on a text baseline
+/// digits' own, so the `%` and `left` labels still sit on a text baseline
 /// while the painted digits ride on absolute offsets.
 fn reel_baseline() -> impl IntoElement {
     div()
@@ -375,9 +375,9 @@ fn number_reel(slot: TickerSlot) -> impl IntoElement {
     reel
 }
 
-/// The hero's used percentage. Settled, it is one text run so the digits keep
-/// their natural kerning; rolling, each place is a directional vertical reel
-/// scrolling upward when usage rose and downward when usage dropped.
+/// The hero's remaining percentage. Settled, it is one text run so the digits
+/// keep their natural kerning; rolling, each place is a directional vertical
+/// reel scrolling upward as the number rises and downward as it falls.
 pub(crate) fn number_ticker(from: f32, value: f32, target: u32, rolling: bool) -> AnyElement {
     if !rolling {
         return div()
@@ -703,7 +703,7 @@ impl TaskbarPill {
                     .text_size(px(13.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(theme::TEXT_PRIMARY))
-                    .child(format!("{}%", whole_percent(percent))),
+                    .child(format!("{}%", left_percent(percent))),
             );
         } else {
             reading = reading.child(
@@ -966,14 +966,14 @@ impl TaskbarPill {
                         .child(number_ticker(
                             self.state.ticker_t.from,
                             self.state.ticker_t.value(now_ms),
-                            whole_percent(percent),
+                            left_percent(percent),
                             self.state.ticker_t.active(now_ms),
                         ))
                         .child(
                             div()
                                 .text_size(px(12.0))
                                 .text_color(rgb(theme::CARD_DARK_MUTED))
-                                .child("used"),
+                                .child("left"),
                         )
                         .when(agent.state == QuotaState::Stale, |element| {
                             // The list subline and the last-verified line name
@@ -1274,7 +1274,7 @@ impl TaskbarPill {
                     .text_size(px(11.5))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(theme::CARD_DARK_INK_STRONG))
-                    .child(format!("{}%", whole_percent(used))),
+                    .child(row.value.clone()),
             );
         if let Some(reset) = row.reset.clone() {
             meter_line = meter_line.child(
@@ -1430,12 +1430,12 @@ impl TaskbarPill {
             agent
                 .buckets
                 .iter()
-                .map(|window| format!("{}: {}%", window.label, whole_percent(window.used)))
+                .map(|window| format!("{}: {}%", window.label, left_percent(window.used)))
                 .collect::<Vec<_>>()
                 .join(" \u{00b7} ")
         } else {
             match agent.used_percent() {
-                Some(used) => format!("Used: {}%", whole_percent(used)),
+                Some(used) => format!("Left: {}%", left_percent(used)),
                 None => "No active usage percentage yet".to_string(),
             }
         };
@@ -1447,7 +1447,7 @@ impl TaskbarPill {
         let arm_tip: gpui::SharedString = match status {
             QuotaWatchStatus::Ready => "Re-arm this watch".into(),
             QuotaWatchStatus::Armed => "Disarm this watch".into(),
-            QuotaWatchStatus::Idle => "Arm a one-time alert below 100%".into(),
+            QuotaWatchStatus::Idle => "Arm a one-time alert when quota is available".into(),
         };
         let back_pressed = self.is_pressed("quota-watch-back");
         let arm_pressed = self.is_pressed("quota-watch-arm");
@@ -1576,7 +1576,7 @@ impl TaskbarPill {
                                             .text_color(rgb(theme::CARD_DARK_MUTED))
                                             .whitespace_nowrap()
                                             .child(
-                                                "One alert when all limited windows fall below 100%.",
+                                                "One alert when every limited window still has quota left.",
                                             ),
                                     ),
                             ),
@@ -1962,7 +1962,7 @@ mod tests {
             label: label.to_string(),
             used,
             value: used
-                .map(|used| format!("{}%", whole_percent(used)))
+                .map(|used| format!("{}%", left_percent(used)))
                 .unwrap_or_else(|| "40447".to_string()),
             reset: None,
             reset_clock: None,

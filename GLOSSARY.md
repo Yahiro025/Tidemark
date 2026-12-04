@@ -48,7 +48,7 @@ The docked presentation that places a two-line readout inside the primary bottom
 The warm cream (`#faf8f5`) capsule painted inside the Windows taskbar. It shows one agent mark per visible agent, each with its usage ring; healthy rings are slate water, warn amber, danger red. A failed agent keeps a dim stone track with one small red dot.
 
 **Agent quota popover**:
-The panel that opens upward from the pill. It names the selected agent, shows the dark hero card with its big percent, and lists one flat row per agent: label, usage bar, percent, reset on the right. A failed row prints its reason, ellipsized to the row edge.
+The panel that opens upward from the pill. It names the selected agent, shows the dark hero card with its big percent left, and lists one flat row per agent: label, meter, percent left, reset on the right. A failed row prints its reason, ellipsized to the row edge.
 
 **Tidemark**:
 The name of the desktop shell. The pill, the popover, and Settings are its quota UI.

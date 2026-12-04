@@ -11,7 +11,7 @@
 
 use gpui::{div, prelude::*, px, rgb, AnyElement};
 
-use crate::model::quota::{band_for, QuotaBand};
+use crate::model::quota::{band_for, clamp_percent, QuotaBand};
 use crate::model::theme;
 
 /// One meter's segment count.
@@ -50,7 +50,16 @@ pub fn dark_fill(used: f64) -> u32 {
     }
 }
 
-/// One meter row. `dark` selects the hero card's light-ink palette.
+/// The share of the track a reading fills: what is *left*, so the bar drains
+/// as usage grows, like the ring arc beside it. Rounds `used` first, like
+/// `left_percent`, so the meter and the printed number never disagree by one
+/// at a half-percent boundary. The colour still grades `used`.
+pub fn fill_share(used: f64) -> f64 {
+    100.0 - clamp_percent(used).round()
+}
+
+/// One meter row for a window that reports `used`. `dark` selects the hero
+/// card's light-ink palette.
 pub fn meter(used: f64, dark: bool) -> AnyElement {
     if !dark {
         let width = LIGHT_METER_W;
@@ -62,13 +71,13 @@ pub fn meter(used: f64, dark: bool) -> AnyElement {
             .child(
                 div()
                     .h_full()
-                    .w(px(width * (used.clamp(0.0, 100.0) / 100.0) as f32))
+                    .w(px(width * (fill_share(used) / 100.0) as f32))
                     .rounded_full()
                     .bg(rgb(light_fill(used))),
             )
             .into_any_element();
     }
-    let lit = lit_segments(used);
+    let lit = lit_segments(fill_share(used));
     let fill = dark_fill(used);
     let track = super::alpha(0xffffff, theme::CARD_DARK_TRACK_ALPHA);
     let mut row = div().flex().flex_row().items_center().gap(px(SEGMENT_GAP));
@@ -120,6 +129,28 @@ mod tests {
         assert_eq!(dark_fill(10.0), theme::DARK_OK);
         assert_eq!(dark_fill(75.0), theme::DARK_AMBER);
         assert_eq!(dark_fill(95.0), theme::DARK_RED);
+    }
+
+    #[test]
+    fn the_meter_fills_what_is_left_and_still_grades_what_is_used() {
+        assert_eq!(fill_share(0.0), 100.0);
+        assert_eq!(fill_share(14.0), 86.0);
+        assert_eq!(fill_share(100.0), 0.0);
+        // Malformed readings never paint outside the track.
+        assert_eq!(fill_share(-20.0), 100.0);
+        assert_eq!(fill_share(400.0), 0.0);
+        assert_eq!(fill_share(f64::NAN), 100.0);
+        // A spent window is an empty meter; an untouched one is full.
+        assert_eq!(lit_segments(fill_share(100.0)), 0);
+        assert_eq!(lit_segments(fill_share(0.0)), SEGMENTS);
+        assert_eq!(lit_segments(fill_share(96.0)), 1);
+        assert_eq!(dark_fill(96.0), theme::DARK_RED);
+        // Half-percent boundaries round like the printed number: 99.5 used
+        // prints 0 left and empties the meter, 69.5 prints 30 left and lights 6.
+        assert_eq!(fill_share(99.5), 0.0);
+        assert_eq!(lit_segments(fill_share(99.5)), 0);
+        assert_eq!(fill_share(69.5), 30.0);
+        assert_eq!(lit_segments(fill_share(69.5)), 6);
     }
 
     #[test]

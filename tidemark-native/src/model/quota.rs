@@ -61,6 +61,13 @@ pub fn whole_percent(percent: f64) -> u32 {
     clamp_percent(percent).round() as u32
 }
 
+/// The share of a window still available, as the whole number a label prints:
+/// `13.6` used -> `86`. Rounds `used` first, like the ring arc, so a number and
+/// its arc never disagree by one.
+pub fn left_percent(used: f64) -> u32 {
+    100u32.saturating_sub(whole_percent(used))
+}
+
 /// `tidemark-quota-hidden-agents`: the setting stores hidden ids, not visible
 /// ones, so an agent added in a later release still appears for existing
 /// users instead of being silently absent.
@@ -122,7 +129,7 @@ impl QuotaWatchStatus {
     /// The line under "Quota-Ready Watch" in the shipping additions panel.
     pub fn label(self) -> &'static str {
         match self {
-            QuotaWatchStatus::Armed => "Watching for < 100%",
+            QuotaWatchStatus::Armed => "Watching for > 0% left",
             QuotaWatchStatus::Ready => "Ready (Disarmed)",
             QuotaWatchStatus::Idle => "Off",
         }
@@ -994,7 +1001,7 @@ pub fn next_agent<'a>(readings: &'a [QuotaAgent], current_id: &str) -> Option<&'
 pub struct QuotaMetricRow {
     pub label: String,
     pub used: Option<f64>,
-    /// The value the row prints: `23%`, or the reader's own text when no
+    /// The value the row prints: `77%` left, or the reader's own text when no
     /// percentage parses.
     pub value: String,
     pub reset: Option<String>,
@@ -1037,7 +1044,7 @@ pub fn detail_rows(
                 });
                 let used = parsed.map(clamp_percent);
                 let value = match used {
-                    Some(used) => format!("{}%", whole_percent(used)),
+                    Some(used) => format!("{}%", left_percent(used)),
                     None => {
                         let trimmed = strip_used_suffix(&detail.value);
                         if trimmed.is_empty() {
@@ -1075,7 +1082,7 @@ pub fn detail_rows(
                 QuotaMetricRow {
                     label: window_name(&window.label).to_string(),
                     used: Some(window.used),
-                    value: format!("{}%", whole_percent(window.used)),
+                    value: format!("{}%", left_percent(window.used)),
                     reset: reset_text(instant, fallback),
                     reset_clock: instant.map(|at| wall_clock(at, now)),
                 }
@@ -1092,9 +1099,7 @@ pub fn detail_rows(
             return vec![QuotaMetricRow {
                 label: "5h".to_string(),
                 used,
-                value: used.map_or("—".to_string(), |used| {
-                    format!("{}%", whole_percent(used))
-                }),
+                value: used.map_or("—".to_string(), |used| format!("{}%", left_percent(used))),
                 reset: reset_text(instant, None),
                 reset_clock: instant.map(|at| wall_clock(at, now)),
             }];
@@ -1108,7 +1113,7 @@ pub fn detail_rows(
         return vec![QuotaMetricRow {
             label: basis(agent),
             used: Some(used),
-            value: format!("{}%", whole_percent(used)),
+            value: format!("{}%", left_percent(used)),
             reset: reset_text(instant, agent.reset_label.as_deref()),
             reset_clock: instant.map(|at| wall_clock(at, now)),
         }];
@@ -1276,7 +1281,7 @@ pub fn taskbar_inline_limits(agent: &QuotaAgent) -> InlineSummary {
         return InlineSummary {
             state,
             items: vec![InlineLimit {
-                label: "Used",
+                label: "Left",
                 used: pct(headline),
             }],
             text: None,
@@ -1651,6 +1656,11 @@ mod tests {
             .map(|limit| (limit.label, limit.left()))
             .collect();
         assert_eq!(left, [("5 hours", 100), ("Weekly", 86)]);
+        assert_eq!(left_percent(14.0), 86);
+        // Rounds like the ring arc: 99.6 used is a spent window, 0.4 a full one.
+        assert_eq!(left_percent(99.6), 0);
+        assert_eq!(left_percent(0.4), 100);
+        assert_eq!(left_percent(f64::NAN), 100);
         // A nearly spent window prints a small number but still grades red.
         let spent = InlineLimit {
             label: "Weekly",
@@ -1968,7 +1978,7 @@ mod tests {
     #[test]
     fn watch_status_labels_match_the_shipping_panel() {
         assert_eq!(QuotaWatchStatus::Idle.label(), "Off");
-        assert_eq!(QuotaWatchStatus::Armed.label(), "Watching for < 100%");
+        assert_eq!(QuotaWatchStatus::Armed.label(), "Watching for > 0% left");
         assert_eq!(QuotaWatchStatus::Ready.label(), "Ready (Disarmed)");
         assert_eq!(QuotaWatchStatus::default(), QuotaWatchStatus::Idle);
     }

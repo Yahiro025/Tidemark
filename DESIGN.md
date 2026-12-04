@@ -124,11 +124,11 @@ Clicking a mark selects that agent and opens the popover; clicking the selected 
 
 ### Ring and meter
 
-Arc length is remaining headroom, while the band colour still grades consumption. The hover capsule prints the same remaining share under each window name (`100 - used`), so number and arc agree; its colour still follows the used band, so green means healthy. The popover rows and hero stay on percent used. The meter is 20 segments of 4 by 12 with a 2 gap; any reading above zero lights at least one segment.
+Arc length is remaining headroom, while the band colour still grades consumption. The hover capsule prints the same remaining share under each window name (`100 - used`), so number and arc agree; its colour still follows the used band, so green means healthy. The popover rows, hero and watch summary also print percent left. The meter is 20 segments of 4 by 12 with a 2 gap; it fills the left share, so any reading with quota left lights at least one segment and a spent window is empty.
 
 ### Popover
 
-The popover names the selected agent, shows the dark hero card with its large percent, then one flat row per agent: label, meter, percent and reset on the right. The hero pairs the countdown with the exact reset time. The footer says `Just checked` while the newest reading is under a minute old, then `Checked Nm ago` under an hour and `Checked Nh ago` beyond. There is no global failure count; a failed row explains itself.
+The popover names the selected agent, shows the dark hero card with its large percent left, then one flat row per agent: label, meter, percent left and reset on the right. The hero pairs the countdown with the exact reset time. The footer says `Just checked` while the newest reading is under a minute old, then `Checked Nm ago` under an hour and `Checked Nh ago` beyond. There is no global failure count; a failed row explains itself.
 
 ### Motion
 
