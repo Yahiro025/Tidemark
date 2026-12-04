@@ -8,10 +8,12 @@
 
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use reqwest::blocking::Client;
+use sha2::{Digest, Sha256};
 
 use crate::backoff::{check_backoff, clear_backoff, record_backoff};
 use crate::core_io;
@@ -26,6 +28,77 @@ pub const COMMAND_CODE_BASE_URL: &str = "https://api.commandcode.ai";
 
 /// The Go reader's whole-request deadline.
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long a subscriptions answer is reused: `planId` and
+/// `currentPeriodEnd` rarely change (ADR 0001). Credits and the usage summary
+/// are still fetched on every read.
+const SUBS_TTL_SECS: i64 = 6 * 60 * 60;
+
+#[derive(Clone)]
+struct SubsHit {
+    key_hash: [u8; 32],
+    base_url: String,
+    plan_id: String,
+    current_period_end: String,
+    fetched_at: DateTime<Utc>,
+}
+
+fn subs_cache() -> &'static Mutex<Option<SubsHit>> {
+    static CACHE: Mutex<Option<SubsHit>> = Mutex::new(None);
+    &CACHE
+}
+
+/// The cache key: a sha256 of the API key, so the key itself is never stored.
+fn subs_key_hash(api_key: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(api_key.as_bytes());
+    hasher.finalize().into()
+}
+
+fn read_subs_cache(
+    key_hash: &[u8; 32],
+    base_url: &str,
+    now: DateTime<Utc>,
+) -> Option<(String, String)> {
+    let hit = subs_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()?;
+    if &hit.key_hash != key_hash || hit.base_url != base_url {
+        return None;
+    }
+    if now.signed_duration_since(hit.fetched_at).num_seconds() >= SUBS_TTL_SECS {
+        return None;
+    }
+    Some((hit.plan_id, hit.current_period_end))
+}
+
+fn write_subs_cache(
+    key_hash: &[u8; 32],
+    base_url: &str,
+    plan_id: String,
+    current_period_end: String,
+    now: DateTime<Utc>,
+) {
+    *subs_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(SubsHit {
+        key_hash: *key_hash,
+        base_url: base_url.to_string(),
+        plan_id,
+        current_period_end,
+        fetched_at: now,
+    });
+}
+
+/// A 401/403 on any call drops the cached subscriptions.
+fn drop_subs_cache(key_hash: &[u8; 32], base_url: &str) {
+    let mut guard = subs_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if guard
+        .as_ref()
+        .is_some_and(|hit| &hit.key_hash == key_hash && hit.base_url == base_url)
+    {
+        *guard = None;
+    }
+}
 
 pub struct CommandCodeReader;
 
@@ -103,22 +176,27 @@ pub fn command_code_with_timeout(
     if let Some(blocked) = check_backoff(&credits_url, now) {
         return blocked;
     }
-    let Ok(client) = Client::builder().build() else {
+    let Some(client) = crate::http::client() else {
         return Reading::fail("Couldn’t reach api.commandcode.ai.");
     };
+    // One shared deadline across the three calls, as Go's single 15 s
+    // context; each request carries its own remaining budget.
     let deadline = Instant::now() + timeout;
     let remaining = || deadline.saturating_duration_since(Instant::now());
+    let key_hash = subs_key_hash(api_key);
+    let cached = read_subs_cache(&key_hash, base_url, now);
 
     let Some((credits_body, status, retry_after)) =
-        command_code_get(&client, &credits_url, api_key, remaining())
+        command_code_get(client, &credits_url, api_key, remaining())
     else {
         return Reading::fail("Couldn’t reach api.commandcode.ai.");
     };
     match status {
         401 | 403 => {
+            drop_subs_cache(&key_hash, base_url);
             return Reading::fail(
-                "Command Code refused your sign-in — run commandcode to renew it.",
-            )
+                "Command Code refused your sign-in — run commandcode login to sign in again.",
+            );
         }
         429 => return record_backoff(&credits_url, "Command Code", &retry_after, now),
         code if !(200..300).contains(&code) => {
@@ -132,21 +210,41 @@ pub fn command_code_with_timeout(
     // not discard the usage reading.
     let mut plan_id = String::new();
     let mut current_period_end = String::new();
+    let mut plan_from_cache = false;
+    if let Some((plan, end)) = cached {
+        plan_id = plan;
+        current_period_end = end;
+        plan_from_cache = true;
+    }
     let subs_url = format!("{base_url}/alpha/billing/subscriptions");
-    if let Some((body, status, retry_after)) =
-        command_code_get(&client, &subs_url, api_key, remaining())
-    {
-        if status == 429 {
-            record_backoff(&subs_url, "Command Code", &retry_after, now);
-        } else if status == 200 {
-            if let Ok(root) = core_io::parse_json(&body) {
-                if root.get("success").and_then(|v| v.as_bool()) == Some(true) {
-                    if let Some(data) = obj_of(&root, "data") {
-                        plan_id = str_of(data, "planId").unwrap_or("").to_string();
-                        current_period_end =
-                            str_of(data, "currentPeriodEnd").unwrap_or("").to_string();
+    if !plan_from_cache {
+        if let Some((body, status, retry_after)) =
+            command_code_get(client, &subs_url, api_key, remaining())
+        {
+            match status {
+                401 | 403 => drop_subs_cache(&key_hash, base_url),
+                429 => {
+                    record_backoff(&subs_url, "Command Code", &retry_after, now);
+                }
+                200 => {
+                    if let Ok(root) = core_io::parse_json(&body) {
+                        if root.get("success").and_then(|v| v.as_bool()) == Some(true) {
+                            if let Some(data) = obj_of(&root, "data") {
+                                plan_id = str_of(data, "planId").unwrap_or("").to_string();
+                                current_period_end =
+                                    str_of(data, "currentPeriodEnd").unwrap_or("").to_string();
+                                write_subs_cache(
+                                    &key_hash,
+                                    base_url,
+                                    plan_id.clone(),
+                                    current_period_end.clone(),
+                                    now,
+                                );
+                            }
+                        }
                     }
                 }
+                _ => {}
             }
         }
     }
@@ -156,18 +254,23 @@ pub fn command_code_with_timeout(
     let mut spend = None;
     let summary_url = format!("{base_url}/alpha/usage/summary");
     if let Some((body, status, retry_after)) =
-        command_code_get(&client, &summary_url, api_key, remaining())
+        command_code_get(client, &summary_url, api_key, remaining())
     {
-        if status == 429 {
-            record_backoff(&summary_url, "Command Code", &retry_after, now);
-        } else if status == 200 {
-            if let Ok(root) = core_io::parse_json(&body) {
-                if let Some(total) = num_of(&root, "totalCost") {
-                    if valid_credit_amount(total) {
-                        spend = Some(total);
+        match status {
+            401 | 403 => drop_subs_cache(&key_hash, base_url),
+            429 => {
+                record_backoff(&summary_url, "Command Code", &retry_after, now);
+            }
+            200 => {
+                if let Ok(root) = core_io::parse_json(&body) {
+                    if let Some(total) = num_of(&root, "totalCost") {
+                        if valid_credit_amount(total) {
+                            spend = Some(total);
+                        }
                     }
                 }
             }
+            _ => {}
         }
     }
 
@@ -238,6 +341,7 @@ pub fn parse_command_code(
                 None,
             ));
         }
+        reading.observed_at = Some(now);
         return reading;
     }
 
@@ -351,6 +455,9 @@ pub fn parse_command_code(
     reading.summary = "Usage limits".to_string();
     reading.windows = windows;
     reading.details = details;
+    if reading.ok() {
+        reading.observed_at = Some(now);
+    }
     reading
 }
 

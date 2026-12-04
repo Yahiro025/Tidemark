@@ -4,12 +4,11 @@
 //! Chromium's v10 AES-GCM envelope keyed by Local State's DPAPI key. It is read
 //! in memory only, never refreshed, and never logged.
 
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use reqwest::blocking::Client;
 
 use crate::backoff::{check_backoff, clear_backoff, record_backoff};
 use crate::core_io::{self, JsonValue};
@@ -112,7 +111,7 @@ pub fn qoder_with(url: &str, token: &str, now: DateTime<Utc>, timeout: Duration)
     if let Some(blocked) = check_backoff(url, now) {
         return blocked;
     }
-    let Ok(client) = Client::builder().timeout(timeout).build() else {
+    let Some(client) = crate::http::client() else {
         return Reading::fail("Couldn’t reach openapi.qoder.sh.");
     };
     let Ok(response) = client
@@ -121,6 +120,7 @@ pub fn qoder_with(url: &str, token: &str, now: DateTime<Utc>, timeout: Duration)
         .header("Authorization", format!("Bearer {token}"))
         .header("Cosy-ClientType", "10")
         .header("User-Agent", "Qoder")
+        .timeout(timeout)
         .send()
     else {
         return Reading::fail("Couldn’t reach openapi.qoder.sh.");
@@ -203,7 +203,7 @@ pub fn parse_qoder_auth_json(text: &str) -> Result<(String, Option<DateTime<Utc>
 }
 
 /// `quota.ParseQoderUsage`.
-pub fn parse_qoder_usage(text: &str, _now: DateTime<Utc>) -> Reading {
+pub fn parse_qoder_usage(text: &str, now: DateTime<Utc>) -> Reading {
     let Ok(root) = core_io::parse_json(text) else {
         return Reading::fail("Qoder’s answer couldn’t be read.");
     };
@@ -339,6 +339,9 @@ pub fn parse_qoder_usage(text: &str, _now: DateTime<Utc>) -> Reading {
     reading.plan = plan;
     reading.summary = "Plan credits".to_string();
     reading.details = details;
+    if reading.ok() {
+        reading.observed_at = Some(now);
+    }
     reading
 }
 
@@ -403,6 +406,158 @@ pub fn parse_qoder_plan(user_type: &str) -> String {
         plan.push_str(" Trial");
     }
     plan
+}
+
+/// Watches Qoder Desktop's newest `main.log` for an account-usage summary
+/// (ADR 0001). The local watch polls it every tick.
+#[derive(Default)]
+pub struct QoderDesktopWatch {
+    session: Option<PathBuf>,
+    offset: u64,
+    carry: Vec<u8>,
+    last_rescan: Option<DateTime<Utc>>,
+    last_pushed: Option<DateTime<Utc>>,
+}
+
+/// One tick reads at most this far: a busier Desktop just waits for the next
+/// tick, and the first sight of a file starts from its tail.
+const QODER_LOG_TAIL: u64 = 64 * 1024;
+/// A newer session directory replaces the tracked file at most this often.
+const QODER_LOG_RESCAN_SECS: i64 = 10;
+
+impl QoderDesktopWatch {
+    pub fn tick(&mut self, now: DateTime<Utc>) -> crate::local_watch::LocalSignal {
+        let mut signal = crate::local_watch::LocalSignal::default();
+        let Some(path) = self.tracked_log(now) else {
+            return signal;
+        };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return signal;
+        };
+        let len = meta.len();
+        if len < self.offset {
+            // Truncated or replaced: start over from the tail.
+            self.carry.clear();
+            self.offset = len.saturating_sub(QODER_LOG_TAIL);
+        } else if len - self.offset > QODER_LOG_TAIL {
+            // Grew more than one tick reads: the tail only. The skipped bytes
+            // orphan whatever partial line they held, so the carry resets.
+            self.carry.clear();
+            self.offset = len - QODER_LOG_TAIL;
+        }
+        if self.offset < len {
+            match read_range(&path, self.offset) {
+                Ok(bytes) => {
+                    self.offset += bytes.len() as u64;
+                    self.carry.extend_from_slice(&bytes);
+                    if self.carry.len() > QODER_LOG_TAIL as usize {
+                        self.carry.clear();
+                    }
+                }
+                Err(_) => return signal,
+            }
+        }
+        let complete = self
+            .carry
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map(|at| at + 1)
+            .unwrap_or(0);
+        if complete == 0 {
+            return signal;
+        }
+        let text = core_io::text_of(&self.carry[..complete]);
+        self.carry.drain(..complete);
+        if let Some(reading) = newest_summary(&text, self.last_pushed) {
+            self.last_pushed = reading.observed_at;
+            signal.push = Some(reading);
+        }
+        signal
+    }
+
+    /// The newest session's `main.log`, rescanning at most every 10 s. A newer
+    /// session directory replaces the tracked file (read from its tail).
+    fn tracked_log(&mut self, now: DateTime<Utc>) -> Option<PathBuf> {
+        let due = match self.last_rescan {
+            None => true,
+            Some(at) => now.signed_duration_since(at).num_seconds() >= QODER_LOG_RESCAN_SECS,
+        };
+        if due {
+            self.last_rescan = Some(now);
+            if let Some(dir) = newest_session_dir() {
+                if self.session.as_ref() != Some(&dir) {
+                    self.session = Some(dir);
+                    self.offset = 0;
+                    self.carry.clear();
+                }
+            }
+        }
+        self.session.as_ref().map(|dir| dir.join("main.log"))
+    }
+}
+
+/// The newest session directory holding a `main.log`. Names start with a
+/// timestamp, so the greatest name is the newest session.
+fn newest_session_dir() -> Option<PathBuf> {
+    let logs = qoder_home()?.join("logs");
+    let mut best: Option<PathBuf> = None;
+    for entry in std::fs::read_dir(logs).ok()?.flatten() {
+        let path = entry.path();
+        if !path.is_dir() || !path.join("main.log").is_file() {
+            continue;
+        }
+        if best.as_ref().is_some_and(|known| known >= &path) {
+            continue;
+        }
+        best = Some(path);
+    }
+    best
+}
+
+/// Up to [`QODER_LOG_TAIL`] bytes from `offset`, holding no file handle after
+/// the read (Desktop replaces these files by rename between ticks).
+fn read_range(path: &Path, offset: u64) -> std::io::Result<Vec<u8>> {
+    let mut file = core_io::share_open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    file.take(QODER_LOG_TAIL).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// The newest complete summary line newer than `after`: an `[AccountUsage]
+/// 用量响应摘要` object for `account.getQuotaUsage` with a 200 status. Its
+/// `qoderUsage` has the API's shape, so it parses exactly like the HTTP
+/// reader's; `observed_at` is the line's own timestamp, never scan time.
+fn newest_summary(text: &str, after: Option<DateTime<Utc>>) -> Option<Reading> {
+    text.lines()
+        .filter_map(parse_summary_line)
+        .filter(|reading| {
+            reading
+                .observed_at
+                .is_some_and(|at| !after.is_some_and(|last| at <= last))
+        })
+        .max_by_key(|reading| reading.observed_at)
+}
+
+fn parse_summary_line(line: &str) -> Option<Reading> {
+    if !line.contains("[AccountUsage]") {
+        return None;
+    }
+    let marker = "用量响应摘要";
+    let after = &line[line.find(marker)? + marker.len()..];
+    let json = after[after.find('{')?..].trim_end();
+    let json = &json[..=json.rfind('}')?];
+    let root = core_io::parse_json(json).ok()?;
+    if str_of(&root, "operation") != Some("account.getQuotaUsage") {
+        return None;
+    }
+    if num_of(&root, "status") != Some(200.0) {
+        return None;
+    }
+    let stamp = line.strip_prefix('[')?.split(']').next()?;
+    let observed = parse_time(stamp)?;
+    let reading = parse_qoder_usage(json, observed);
+    reading.ok().then_some(reading)
 }
 
 #[cfg(test)]

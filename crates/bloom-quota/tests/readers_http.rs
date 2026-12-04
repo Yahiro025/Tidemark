@@ -391,7 +391,7 @@ async fn commandcode_wiremock_401() {
     .await;
     assert_eq!(
         reading.detail,
-        "Command Code refused your sign-in — run commandcode to renew it."
+        "Command Code refused your sign-in — run commandcode login to sign in again."
     );
 }
 
@@ -542,6 +542,15 @@ async fn commandcode_month_window_uses_total_cost() {
 
 const GROK_PATH: &str = "/aiserver.v1.DashboardService/GetSandUsageStatus";
 
+/// An unsigned JWT carrying only `exp`, enough for the reader's in-memory
+/// expiry check. Base64url without padding, per RFC 7519.
+fn test_jwt(exp: i64) -> String {
+    let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let header = engine.encode(br#"{"alg":"none","typ":"JWT"}"#);
+    let payload = engine.encode(format!(r#"{{"exp":{exp}}}"#));
+    format!("{header}.{payload}.unsigned")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn grokbot_wiremock_200() {
     let server = MockServer::start().await;
@@ -561,9 +570,35 @@ async fn grokbot_wiremock_200() {
     })
     .await;
     assert!(reading.ok(), "{}", reading.detail);
+    assert!(!reading.sign_in_expired);
     assert_eq!(reading.used, Some(95.54793));
     assert_eq!(reading.plan, "Pro");
     assert_eq!(reading.details[0].value, "96% used");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grokbot_expired_jwt_flags_sign_in_without_a_request() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        "POST",
+        GROK_PATH,
+        200,
+        &fixture("grokbot_usage.json"),
+    )
+    .await;
+    let url = format!("{}{}", server.uri(), GROK_PATH);
+    bloom_quota::backoff::clear_backoff(&url);
+    let now = at(2026, 10, 31, 10, 0);
+    let token = test_jwt(now.timestamp() - 3600);
+    let reading =
+        blocking(move || grokbot::grok_bot_with(&url, &token, now, Duration::from_secs(5))).await;
+    assert!(reading.sign_in_expired);
+    assert_eq!(
+        reading.detail,
+        "Grok Bot’s sign-in has expired — open Grok Bot to renew it."
+    );
+    assert_eq!(request_count(&server).await, 0, "an expired token hit HTTP");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -595,6 +630,7 @@ async fn grokbot_wiremock_401() {
         reading.detail,
         "api2.cursor.sh refused Grok Bot’s sign-in — open Grok Bot to renew it."
     );
+    assert!(reading.sign_in_expired, "a refusal must ask for renewal");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -995,6 +1031,7 @@ async fn codex_wiremock_200_prefers_live_usage() {
     assert_eq!(reading.used, Some(100.0));
     assert_eq!(reading.windows[0].used, 32.0);
     assert_eq!(reading.details[2].label, "Credits");
+    assert!(!reading.sign_in_expired);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1023,6 +1060,29 @@ async fn codex_wiremock_401_falls_back_to_rollout() {
         blocking(move || codex::codex_at_with_timeout(&home, &url, now, Duration::from_secs(5)))
             .await;
     assert_eq!(reading.used, Some(41.0));
+    assert!(reading.sign_in_expired, "401 must ask for renewal");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_expired_jwt_flags_fallback_and_skips_http() {
+    let server = MockServer::start().await;
+    mount_codex_usage(&server).await;
+    let dir = codex_home_with_rollout(41.0);
+    // Payload {"exp":1700000000}: 2023, so expired at the 2026 test clock.
+    std::fs::write(
+        dir.path().join("auth.json"),
+        r#"{"tokens":{"access_token":"eyJhbGciOiJub25lIn0.eyJleHAiOjE3MDAwMDAwMDB9.x","account_id":"acct-1"}}"#,
+    )
+    .expect("auth");
+    let url = format!("{}{}", server.uri(), CODEX_USAGE);
+    let home = dir.path().to_path_buf();
+    let now = at(2026, 11, 15, 1, 30);
+    let reading =
+        blocking(move || codex::codex_at_with_timeout(&home, &url, now, Duration::from_secs(5)))
+            .await;
+    assert_eq!(reading.used, Some(41.0));
+    assert!(reading.sign_in_expired);
+    assert_eq!(request_count(&server).await, 0, "expired token hit HTTP");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1232,9 +1292,15 @@ async fn codex_reading_with_reset_endpoint(
     mount_codex_usage(&server).await;
     mount(&server, "GET", CODEX_RESETS, status, body).await;
     let dir = tempfile::tempdir().expect("tempdir");
+    // Wiremock can reuse a freed port between these cases, so a distinct
+    // account keeps the reset cache from answering the next case.
+    static NEXT_ACCOUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let account = NEXT_ACCOUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     std::fs::write(
         dir.path().join("auth.json"),
-        r#"{"tokens":{"access_token":"synthetic-token","account_id":"acct-1"}}"#,
+        format!(
+            r#"{{"tokens":{{"access_token":"synthetic-token","account_id":"acct-{account}"}}}}"#
+        ),
     )
     .expect("auth");
     let url = format!("{}{}", server.uri(), CODEX_USAGE);

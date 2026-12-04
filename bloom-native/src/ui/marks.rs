@@ -153,13 +153,23 @@ pub fn agent_mark(id: &str, size: f32, ink: u32) -> AnyElement {
 
     if spec.raster {
         let ink = if spec.mono { ink } else { 0 };
-        return match raster_image(id, ink) {
+        let mark: AnyElement = match raster_image(id, ink) {
             Some(image) => gpui::img(image)
                 .size(px(box_size))
                 .flex_shrink_0()
                 .into_any_element(),
-            None => div().size(px(size)).flex_shrink_0().into_any_element(),
+            None => div().size(px(box_size)).flex_shrink_0().into_any_element(),
         };
+        // The raster sits in the same centred box as a vector mark, so marks
+        // from both sources share one horizontal centre column in a row.
+        return div()
+            .size(px(size))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(mark)
+            .into_any_element();
     }
 
     let Some(path) = svg_path(id) else {

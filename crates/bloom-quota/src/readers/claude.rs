@@ -1,12 +1,15 @@
 //! Claude Code reader (`quota/read.go` and `quota/quota.go`).
 //!
-//! The sign-in is read-only: never refreshed, logged, or cached. Live
-//! authenticated usage is asked once with `cedar_ember=1` and the CLI-shaped
+//! The sign-in stays Claude Code's to own: Bloom never refreshes it, and never
+//! logs or caches credentials. Bloom asks Claude Code to renew its own sign-in
+//! when it has expired. Live authenticated usage is asked once with
+//! `cedar_ember=1` and the CLI-shaped
 //! User-Agent, returning the usage windows, the Fable row, and the banked-reset
-//! inventory from the same response. When that fails, the reader falls back to
-//! last verified reset history, then a fresh status-line snapshot, then Claude
-//! Code's own `.claude.json` cache, each keeping the failure reason beside the
-//! reading.
+//! inventory from the same response. When that fails, the reader keeps the
+//! usage source with the newest `observed_at` among the last verified reset
+//! history, a fresh status-line snapshot, and Claude Code's own `.claude.json`
+//! cache, carrying the history's verified resets and Fable row onto newer
+//! local usage, each keeping the failure reason beside the reading.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -77,6 +80,10 @@ pub fn read_claude(now: DateTime<Utc>) -> Reading {
 /// The same read against `endpoints`. Only the HTTP target changes.
 pub fn read_claude_at(now: DateTime<Utc>, endpoints: &ClaudeEndpoints) -> Reading {
     let (mut reading, mut identity) = claude_oauth(now, endpoints);
+    // The live failure's expiry signal must survive whichever fallback is shown:
+    // the renewal wrapper reads it, and a stale cached row would otherwise look
+    // healthy while the sign-in stays dead.
+    let live_expired = reading.sign_in_expired;
     if !identity.is_empty() {
         let current = claude_credentials();
         let current_identity = current
@@ -121,28 +128,88 @@ pub fn read_claude_at(now: DateTime<Utc>, endpoints: &ClaudeEndpoints) -> Readin
         record_claude_reading_snapshot(&reading, now);
         return reading;
     }
-    if let Some(previous) = history.take().filter(|entry| entry.ok()) {
-        if previous.reset_credits.is_some() {
-            let mut previous = previous;
-            if let Some(credits) = previous.reset_credits.as_mut() {
-                credits.reason = reading.detail.clone();
-            }
-            return previous;
-        }
-    }
-    if let Some(fresh) = claude_snapshot_reading(now) {
-        return without_claude_reset_credits(fresh, &reading.detail);
-    }
-    if let Some(cached) = claude_cached_reading(now) {
-        return without_claude_reset_credits(cached, &reading.detail);
-    }
-    if reading.detail.contains("sign-in has expired") {
-        reading.detail =
-            "Claude Code’s sign-in has expired — Claude quota updates next time Claude Code runs."
-                .to_string();
-    }
     let reason = reading.detail.clone();
-    without_claude_reset_credits(reading, &reason)
+    // The failed live read loses to whichever usage was observed last: the
+    // verified history, a fresh status-line snapshot, or Claude Code's cache.
+    let mut history_ok = history.take().filter(|entry| entry.ok());
+    if history_ok
+        .as_ref()
+        .is_some_and(|entry| entry.reset_credits.is_none())
+    {
+        history_ok = None;
+    }
+    let local = freshest_local_usage(now);
+    let mut fallback = match (history_ok, local) {
+        (Some(previous), Some(usage)) if usage.observed_at > previous.observed_at => {
+            with_history_resets(usage, &previous, &reason, now)
+        }
+        (Some(mut previous), _) => {
+            if let Some(credits) = previous.reset_credits.as_mut() {
+                credits.reason = reason;
+            }
+            previous
+        }
+        (None, Some(usage)) => without_claude_reset_credits(usage, &reason),
+        (None, None) => {
+            if reading.detail.contains("sign-in has expired") {
+                reading.detail =
+                    "Claude Code’s sign-in has expired — Claude quota updates next time Claude Code runs."
+                        .to_string();
+            }
+            let reason = reading.detail.clone();
+            without_claude_reset_credits(reading, &reason)
+        }
+    };
+    fallback.sign_in_expired = live_expired;
+    fallback
+}
+
+/// The newest local usage when the live read fails: the fresh status-line
+/// snapshot or Claude Code's own cache, whichever was observed later.
+fn freshest_local_usage(now: DateTime<Utc>) -> Option<Reading> {
+    let snapshot = claude_snapshot_reading(now);
+    let cached = claude_cached_reading(now);
+    match (snapshot, cached) {
+        (Some(snapshot), Some(cached)) if cached.observed_at > snapshot.observed_at => Some(cached),
+        (Some(snapshot), _) => Some(snapshot),
+        (None, cached) => cached,
+    }
+}
+
+/// A newer local usage carrying the last verified resets for this identity:
+/// the history's own `reset_credits` (its own `observed_at`, the live failure
+/// as `reason`) plus its `Weekly · Fable` row while that row's reset is still
+/// in the future.
+fn with_history_resets(
+    mut usage: Reading,
+    history: &Reading,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> Reading {
+    if let Some(credits) = history.reset_credits.clone() {
+        let mut credits = credits;
+        credits.reason = reason.to_string();
+        usage.reset_credits = Some(credits);
+    }
+    carry_fable(&mut usage, history, now);
+    usage
+}
+
+/// Copies the verified history's `Weekly · Fable` row onto newer usage that
+/// has none, while that row's reset is still ahead: local sources never carry
+/// the Fable window themselves.
+pub(crate) fn carry_fable(usage: &mut Reading, history: &Reading, now: DateTime<Utc>) {
+    const FABLE: &str = "Weekly · Fable";
+    if usage.details.iter().any(|detail| detail.label == FABLE) {
+        return;
+    }
+    if let Some(fable) = history
+        .details
+        .iter()
+        .find(|detail| detail.label == FABLE && detail.reset_at.is_none_or(|reset| reset > now))
+    {
+        usage.details.push(fable.clone());
+    }
 }
 
 fn without_claude_reset_credits(mut reading: Reading, reason: &str) -> Reading {
@@ -155,7 +222,9 @@ fn without_claude_reset_credits(mut reading: Reading, reason: &str) -> Reading {
     reading
 }
 
-fn with_claude_reset(mut reading: Reading, credits: ResetCredits) -> Reading {
+/// The HTTP shape for a local usage reading: the `Banked resets` row appears
+/// only while the grants are Available.
+pub(crate) fn with_claude_reset(mut reading: Reading, credits: ResetCredits) -> Reading {
     if credits.status == ResetCreditStatus::Available {
         let total = credits
             .grants
@@ -250,7 +319,9 @@ fn claude_with_request(
     };
     if let Some(expires) = sign.expires {
         if expires <= now + Duration::seconds(60) {
-            return Reading::fail("Claude Code’s sign-in has expired — run claude to renew it.");
+            return Reading::expired_sign_in(
+                "Claude Code’s sign-in has expired — run claude to renew it.",
+            );
         }
     }
     if let Some(blocked) = check_backoff(backoff_url, now) {
@@ -268,7 +339,7 @@ fn claude_with_request(
     match status {
         200..=299 => {}
         401 => {
-            return Reading::fail(
+            return Reading::expired_sign_in(
                 "Anthropic refused Claude Code’s sign-in — run claude to renew it.",
             )
         }
@@ -303,11 +374,10 @@ fn http_get(
     url: &str,
     headers: &[(&str, String)],
 ) -> Option<(u16, BTreeMap<String, String>, String)> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .ok()?;
-    let mut request = client.get(url);
+    // One shared client (ADR guardrail 4); `None` keeps the caller's existing
+    // "couldn't reach" failure. The deadline stays per request.
+    let client = crate::http::client()?;
+    let mut request = client.get(url).timeout(std::time::Duration::from_secs(15));
     for (name, value) in headers {
         request = request.header(*name, value);
     }

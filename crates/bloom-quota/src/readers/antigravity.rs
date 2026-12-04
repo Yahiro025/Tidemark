@@ -6,10 +6,12 @@
 //! model turn latches the reader off for the rest of the run so a prompt
 //! fallback never spends another turn on every poll.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Utc};
 
@@ -124,13 +126,15 @@ fn run(exe: &Path, args: &[&str], limit: Duration) -> io::Result<ProcOutput> {
         .run()
 }
 
-struct Bucket {
-    group: String,
-    id: String,
-    name: String,
-    window: String,
-    used: f64,
-    reset: Option<DateTime<Utc>>,
+/// One `/usage` quota bucket. `antigravity_feed` rebuilds these from its own
+/// snapshot so the push is shaped exactly like a `/usage` reading.
+pub(crate) struct Bucket {
+    pub(crate) group: String,
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) window: String,
+    pub(crate) used: f64,
+    pub(crate) reset: Option<DateTime<Utc>>,
 }
 
 fn window_label(window: &str) -> &str {
@@ -182,7 +186,8 @@ fn parse_groups(groups: &[JsonValue]) -> Vec<Bucket> {
     out
 }
 
-fn antigravity_reading(buckets: &[Bucket], now: DateTime<Utc>) -> Reading {
+/// The `/usage` shaping `antigravity_feed` reuses for its snapshot push.
+pub(crate) fn antigravity_reading(buckets: &[Bucket], now: DateTime<Utc>) -> Reading {
     let mut max_used = 0.0_f64;
     let mut bottleneck: Option<usize> = None;
     let mut reset5h: Option<DateTime<Utc>> = None;
@@ -465,12 +470,15 @@ fn read_usage(exe: &Path, limit: Duration, now: DateTime<Utc>) -> Reading {
         }
         let stdout = String::from_utf8_lossy(&result.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
-        let (reading, model_turn) = parse_output(&stdout, now);
+        let (mut reading, model_turn) = parse_output(&stdout, now);
         if model_turn {
             UNSUPPORTED.store(true, Ordering::SeqCst);
             return Reading::fail(MODEL_TURN_REASON);
         }
         if reading.ok() {
+            // A live CLI answer carries no server timestamp, so the reading
+            // keeps this read's clock for its age.
+            reading.observed_at = Some(now);
             return reading;
         }
         let diagnostic = format!("{stdout}\n{stderr}");
@@ -502,29 +510,68 @@ fn read_usage(exe: &Path, limit: Duration, now: DateTime<Utc>) -> Reading {
     Reading::fail(UNAVAILABLE_REASON)
 }
 
+/// `agy --version` per installed binary: keyed by path and binary mtime, so
+/// one installed `agy` costs one version spawn no matter how often it polls.
+/// Only successful reads are cached; a failed check retries on the next poll.
+static VERSION_CACHE: LazyLock<Mutex<HashMap<(PathBuf, SystemTime), String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn version_cache_key(exe: &Path) -> Option<(PathBuf, SystemTime)> {
+    // `metadata` stats by path; never a `DirEntry`, whose data is stale for
+    // files other processes hold open.
+    let modified = std::fs::metadata(exe)
+        .and_then(|meta| meta.modified())
+        .ok()?;
+    Some((exe.to_path_buf(), modified))
+}
+
+fn store_version(exe: &Path, version: &str) {
+    if let Some(key) = version_cache_key(exe) {
+        VERSION_CACHE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(key, version.to_string());
+    }
+}
+
 /// The reader against a given `agy` binary, for tests and the live path.
 pub fn read_with(exe: &Path, now: DateTime<Utc>) -> Reading {
     if UNSUPPORTED.load(Ordering::SeqCst) {
         return Reading::fail(MODEL_TURN_REASON);
     }
-    let version = match run(exe, &["--version"], VERSION_TIMEOUT) {
-        Ok(output) => output,
-        Err(_) => return Reading::fail("Antigravity CLI version couldn't be read."),
+    let cached = version_cache_key(exe).and_then(|key| {
+        VERSION_CACHE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&key)
+            .cloned()
+    });
+    let got = match cached {
+        Some(got) => got,
+        None => {
+            let version = match run(exe, &["--version"], VERSION_TIMEOUT) {
+                Ok(output) => output,
+                Err(_) => return Reading::fail("Antigravity CLI version couldn't be read."),
+            };
+            if version.timed_out {
+                return Reading::fail("Antigravity CLI version check timed out.");
+            }
+            let too_large =
+                version.overflow || version.stdout.len() + version.stderr.len() > OUTPUT_MAX;
+            if too_large || version.code != 0 {
+                return Reading::fail("Antigravity CLI version couldn't be read.");
+            }
+            let got = version_text(
+                &String::from_utf8_lossy(&version.stdout),
+                &String::from_utf8_lossy(&version.stderr),
+            );
+            if got.is_empty() {
+                return Reading::fail("Antigravity CLI version couldn't be read.");
+            }
+            store_version(exe, &got);
+            got
+        }
     };
-    if version.timed_out {
-        return Reading::fail("Antigravity CLI version check timed out.");
-    }
-    let too_large = version.overflow || version.stdout.len() + version.stderr.len() > OUTPUT_MAX;
-    if too_large || version.code != 0 {
-        return Reading::fail("Antigravity CLI version couldn't be read.");
-    }
-    let got = version_text(
-        &String::from_utf8_lossy(&version.stdout),
-        &String::from_utf8_lossy(&version.stderr),
-    );
-    if got.is_empty() {
-        return Reading::fail("Antigravity CLI version couldn't be read.");
-    }
     if !version_at_least(&got, MIN_VERSION) {
         return Reading::fail(
             "Antigravity quota needs agy 1.1.11 or newer. Update agy to show usage safely.",

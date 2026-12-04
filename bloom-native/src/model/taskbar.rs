@@ -254,6 +254,10 @@ pub struct TaskbarHostSnapshot {
     /// The free span the pill may occupy, or `None` while the Start menu is
     /// open or the bar hides its buttons.
     pub slot: Option<TaskbarBox>,
+    /// The primary monitor's full rectangle, in physical pixels. The popover
+    /// clamps inside it on every edge, so negative origins and high DPI never
+    /// push the card off screen.
+    pub monitor: TaskbarBox,
     pub scale: f32,
     pub auto_hide: bool,
     /// True when the bar draws its dark material, so the pill picks light ink.
@@ -267,6 +271,7 @@ impl Default for TaskbarHostSnapshot {
             edge: TaskbarEdge::Bottom,
             bar_rect: TaskbarBox::default(),
             slot: None,
+            monitor: TaskbarBox::default(),
             scale: 1.0,
             auto_hide: false,
             dark_taskbar: false,

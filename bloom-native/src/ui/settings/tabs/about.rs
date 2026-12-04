@@ -1,48 +1,23 @@
-//! About: the build identity, the stored app version, and the data actions.
+//! About: the version and tagline for the header block. The tab renders no
+//! rows: with export, import, and the version readout gone, the centered
+//! block at the top carries everything. Unknown and stored keys still
+//! round-trip through the model and the settings file.
 
-use crate::model::settings::Settings;
+use crate::model::settings::{Settings, BLOOM_BUILD_VERSION};
 
-use super::{row, Control, Group, TabAction};
+use super::Group;
 
-/// The native build's own version.
-pub const VERSION: &str = "5.0.0-dev";
-pub const VERSION_BLURB: &str = "Native Rust + GPUI";
+pub const VERSION_BLURB: &str = "AI agent quota on your Windows taskbar";
 
-pub fn groups(settings: &Settings) -> Vec<Group> {
-    vec![
-        Group {
-            title: "Build",
-            rows: vec![row(
-                "Bloom Version",
-                VERSION_BLURB,
-                Control::Readout {
-                    key: "bloom-app-version",
-                    value: if settings.app_version.is_empty() {
-                        VERSION.to_string()
-                    } else {
-                        settings.app_version.clone()
-                    },
-                },
-            )],
-        },
-        Group {
-            title: "Data",
-            rows: vec![
-                row(
-                    "Export Settings",
-                    "Save every bloom- setting to a file",
-                    Control::Action {
-                        action: TabAction::ExportSettings,
-                    },
-                ),
-                row(
-                    "Import Settings",
-                    "Load bloom- settings from a file",
-                    Control::Action {
-                        action: TabAction::ImportSettings,
-                    },
-                ),
-            ],
-        },
-    ]
+/// The version line under the wordmark: the stored value, or the build's.
+pub fn display_version(settings: &Settings) -> String {
+    if settings.app_version.is_empty() {
+        BLOOM_BUILD_VERSION.to_string()
+    } else {
+        settings.app_version.clone()
+    }
+}
+
+pub fn groups(_settings: &Settings) -> Vec<Group> {
+    Vec::new()
 }

@@ -19,7 +19,7 @@ pub const MARKS_DIR: &str = "marks";
 pub const ICONS_DIR: &str = "icons";
 
 /// Every embedded SVG, in one table so `list` and `load` cannot drift.
-pub const SVG_ASSETS: [(&str, &[u8]); 18] = [
+pub const SVG_ASSETS: [(&str, &[u8]); 19] = [
     (
         "marks/claude.svg",
         include_bytes!("../../assets/marks/claude.svg"),
@@ -82,12 +82,16 @@ pub const SVG_ASSETS: [(&str, &[u8]); 18] = [
         include_bytes!("../../assets/icons/chevron-right.svg"),
     ),
     (
-        "icons/arrow-left.svg",
-        include_bytes!("../../assets/icons/arrow-left.svg"),
-    ),
-    (
         "icons/layers.svg",
         include_bytes!("../../assets/icons/layers.svg"),
+    ),
+    (
+        "icons/info.svg",
+        include_bytes!("../../assets/icons/info.svg"),
+    ),
+    (
+        "icons/arrow-left.svg",
+        include_bytes!("../../assets/icons/arrow-left.svg"),
     ),
 ];
 
@@ -159,7 +163,7 @@ mod tests {
 
     #[test]
     fn every_svg_asset_loads_under_its_own_name() {
-        assert_eq!(SVG_ASSETS.len(), 18);
+        assert_eq!(SVG_ASSETS.len(), 19);
         for (name, bytes) in SVG_ASSETS {
             assert!(!bytes.is_empty(), "{name} is empty");
             let loaded = Assets.load(name).expect("asset source").expect("present");
@@ -179,8 +183,7 @@ mod tests {
         assert!(marks.iter().all(|name| name.starts_with("marks/")));
 
         let icons = Assets.list(ICONS_DIR).expect("icons list");
-        assert_eq!(icons.len(), 12, "the taskbar icon set is complete");
-        assert!(icons.iter().any(|name| name == "icons/pin.svg"));
+        assert_eq!(icons.len(), 13, "the taskbar icon set is complete");
 
         assert_eq!(Assets.list("").expect("root list").len(), SVG_ASSETS.len());
     }

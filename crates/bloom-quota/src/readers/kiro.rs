@@ -150,7 +150,7 @@ fn joined_output(out: &proc_win::ProcOutput) -> String {
 }
 
 /// The reader against a given `kiro-cli` binary, for tests and the live path.
-pub fn read_with(exe: &Path, _now: DateTime<Utc>) -> Reading {
+pub fn read_with(exe: &Path, now: DateTime<Utc>) -> Reading {
     let out = match ProcRunner::new(exe, &["chat", "--no-interactive", "/usage"])
         .timeout(KIRO_TIMEOUT)
         .run()
@@ -161,7 +161,13 @@ pub fn read_with(exe: &Path, _now: DateTime<Utc>) -> Reading {
     if out.timed_out {
         return Reading::fail("kiro-cli didn’t answer in time.");
     }
-    parse_kiro(&joined_output(&out))
+    // A live CLI answer has no provider timestamp, so the read time is the
+    // observation time.
+    let mut reading = parse_kiro(&joined_output(&out));
+    if reading.ok() && reading.observed_at.is_none() {
+        reading.observed_at = Some(now);
+    }
+    reading
 }
 
 pub struct KiroReader;

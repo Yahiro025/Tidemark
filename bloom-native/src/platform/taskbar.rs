@@ -364,6 +364,12 @@ pub fn snapshot_from(
             geometry.rect.bottom - geometry.rect.top,
         ),
         slot: slot.filter(|_| !slot_yielded(visible)),
+        monitor: TaskbarBox::new(
+            geometry.monitor.left,
+            geometry.monitor.top,
+            geometry.monitor.right - geometry.monitor.left,
+            geometry.monitor.bottom - geometry.monitor.top,
+        ),
         scale,
         auto_hide: visible.auto_hide,
         dark_taskbar: !light,
@@ -750,11 +756,16 @@ impl TaskbarWatcher {
                 // The first read happens before the first sleep, so the pill
                 // can be placed on its very first frame.
                 poll_once();
+                let z_step = interval.min(std::time::Duration::from_millis(250));
                 while !thread_stop.load(Ordering::SeqCst) {
-                    std::thread::sleep(interval);
+                    std::thread::sleep(z_step);
                     if thread_stop.load(Ordering::SeqCst) {
                         break;
                     }
+                    // Clicking the taskbar or opening Start lifts Shell_TrayWnd
+                    // above other topmost windows; catch that within 250 ms
+                    // while keeping UIA taskbar polling rate-limited to 1 s.
+                    crate::platform::window::check_taskbar_zorder();
                     poll_once();
                 }
             })

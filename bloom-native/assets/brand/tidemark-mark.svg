@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="40 0 294 126" width="294" height="126" role="img" aria-label="Tidemark"><defs>
+<linearGradient id="lc" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#B9CCD6"/><stop offset="1" stop-color="#8BA8B6"/></linearGradient>
+<linearGradient id="ls" x1="0" y1="0" x2="1" y2="0.6"><stop offset="0" stop-color="#6E818D"/><stop offset="1" stop-color="#3F4A53"/></linearGradient>
+</defs><path d="M150 53C188 46 204 9 238 7C279 5 304 40 327 71C286 57 216 53 150 53Z" fill="url(#lc)"/><path d="M46 75C104 60 168 57 226 64C258 68 282 72 304 79C290 101 254 119 212 117C152 113 104 88 46 75Z" fill="url(#ls)"/></svg>

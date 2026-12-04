@@ -5,6 +5,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeZone, Utc};
@@ -128,6 +129,42 @@ fn opendesign_fake_cli_matrix() {
         opendesign::read_with(&failed, "ws_1", matrix_now()).detail,
         "Open Design’s billing command failed."
     );
+
+    // The live path asks the CLI for its workspace, then bills exactly that
+    // one; Open Design's own data folder is never needed.
+    let vela = write_script(
+        dir.path(),
+        "vela.cmd",
+        &[
+            "if \"%1\"==\"team-projects\" goto workspace".to_string(),
+            "if not \"%4\"==\"ws_live\" exit /b 9".to_string(),
+            type_line(&fixture),
+            "exit /b 0".to_string(),
+            ":workspace".to_string(),
+            "echo {\"workspaceId\":\"ws_live\",\"projects\":[]}".to_string(),
+        ],
+    );
+    let used = opendesign::read_cli(&vela, matrix_now())
+        .used
+        .expect("reading");
+    assert!((used - 12580.0 / 50000.0 * 100.0).abs() < 0.001);
+
+    let signed_out = write_script(
+        dir.path(),
+        "signed-out.cmd",
+        &[
+            "echo Error: 401 unauthorized 1>&2".to_string(),
+            "exit /b 1".to_string(),
+        ],
+    );
+    assert_eq!(
+        opendesign::read_cli(&signed_out, matrix_now()).detail,
+        "Sign in to Open Design first."
+    );
+    assert_eq!(
+        opendesign::read_cli(&empty, matrix_now()).detail,
+        "Open Design has no workspace yet — open it once."
+    );
 }
 
 #[test]
@@ -160,6 +197,25 @@ fn copilot_fake_cli_matrix() {
     assert_eq!(
         copilot::read_with(&failed, matrix_now()).detail,
         "Copilot's answer couldn't be read."
+    );
+
+    // gh 2.102 prints the status line for a revoked token; the reader must
+    // name the real remedy instead of claiming Copilot reported no usage.
+    let revoked = write_script(
+        dir.path(),
+        "revoked.cmd",
+        &[
+            "echo HTTP/2.0 401 Unauthorized".to_string(),
+            "echo.".to_string(),
+            "exit /b 1".to_string(),
+        ],
+    );
+    let reading = copilot::read_with(&revoked, matrix_now());
+    assert!(!reading.ok());
+    assert!(!reading.sign_in_expired, "gh cannot renew unattended");
+    assert_eq!(
+        reading.detail,
+        "GitHub refused gh’s sign-in — run gh auth login to renew it."
     );
 }
 
@@ -555,4 +611,206 @@ fn bat_argument_quoting_matches_std() {
         bat_command_line("C:\\a b\\x.cmd", &["one".into()]).unwrap(),
         "cmd.exe /e:ON /v:OFF /d /c \"\"C:\\a b\\x.cmd\" one\""
     );
+}
+
+/// `%TIME%` (`HH:MM:SS.cc`, blank-padded hour) to centiseconds past midnight.
+fn time_cs(stamp: &str) -> u64 {
+    let parts: Vec<&str> = stamp.trim().split(':').collect();
+    let hour: u64 = parts[0].trim().parse().expect("hour");
+    let minute: u64 = parts[1].parse().expect("minute");
+    let sec: Vec<&str> = parts[2].split('.').collect();
+    let whole: u64 = sec[0].parse().expect("second");
+    let frac_text = sec.get(1).unwrap_or(&"0");
+    let frac: u64 = frac_text[..2.min(frac_text.len())].parse().unwrap_or(0);
+    ((hour * 60 + minute) * 60 + whole) * 100 + frac
+}
+
+#[test]
+fn proc_runner_never_exceeds_two_children() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // One log per child: two cmd.exe appends to one file can collide and drop
+    // a line, which would fail the count for a reason unrelated to the cap.
+    let logs: Vec<PathBuf> = (0..3)
+        .map(|i| dir.path().join(format!("span-{i}.txt")))
+        .collect();
+    let script = write_script(
+        dir.path(),
+        "span.cmd",
+        &[
+            "echo start %TIME%>>\"%~1\"".to_string(),
+            "ping -n 3 127.0.0.1 >nul".to_string(),
+            "echo end %TIME%>>\"%~1\"".to_string(),
+        ],
+    );
+    let started = Instant::now();
+    let handles: Vec<_> = logs
+        .iter()
+        .map(|log| {
+            let script = script.clone();
+            let log = log.display().to_string();
+            thread::spawn(move || {
+                ProcRunner::new(&script, &[&log])
+                    .timeout(Duration::from_secs(30))
+                    .run()
+            })
+        })
+        .collect();
+    for handle in handles {
+        let out = handle.join().expect("thread").expect("spawn");
+        assert_eq!(out.code, 0);
+        assert!(!out.timed_out);
+    }
+    // Three ~2 s children behind two permits take ~4 s, never ~2 s.
+    assert!(
+        started.elapsed() >= Duration::from_secs(3),
+        "no queueing happened"
+    );
+
+    let mut events = Vec::new();
+    for log in &logs {
+        for line in fs::read_to_string(log).expect("log").lines() {
+            let (kind, stamp) = line.split_once(' ').unwrap_or(("", ""));
+            events.push((time_cs(stamp), if kind == "start" { 1 } else { -1 }));
+        }
+    }
+    assert_eq!(events.len(), 6, "{events:?}");
+    events.sort();
+    let (mut depth, mut top) = (0, 0);
+    for (_, delta) in events {
+        depth += delta;
+        top = top.max(depth);
+    }
+    assert!(top <= 2, "three children ran at once");
+}
+
+#[test]
+fn proc_runner_wait_does_not_consume_the_timeout() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let holder = write_script(
+        dir.path(),
+        "holder.cmd",
+        &["ping -n 4 127.0.0.1 >nul".to_string()],
+    );
+    let holders: Vec<_> = (0..2)
+        .map(|_| {
+            let holder = holder.clone();
+            thread::spawn(move || {
+                ProcRunner::new(&holder, &[])
+                    .timeout(Duration::from_secs(30))
+                    .run()
+            })
+        })
+        .collect();
+    // Both holders take the two permits before the waiter arrives.
+    thread::sleep(Duration::from_secs(1));
+    let started = Instant::now();
+    let out = ProcRunner::new("cmd.exe", &["/c", "echo", "ok"])
+        .timeout(Duration::from_secs(1))
+        .run()
+        .expect("spawn");
+    let waited = started.elapsed();
+    assert!(!out.timed_out, "the permit wait ate the child timeout");
+    assert_eq!(out.code, 0);
+    // The waiter queued ~2 s behind the holders; had the wait counted, the
+    // 1 s deadline would have fired before the instant child ran.
+    assert!(waited >= Duration::from_millis(1500), "never queued");
+    for holder in holders {
+        assert!(!holder.join().expect("thread").expect("spawn").timed_out);
+    }
+}
+
+#[test]
+fn copilot_etag_304_replays_the_cache() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fixture = cli_fixture("copilot_user.json");
+    let hits = dir.path().join("hits.txt");
+    let script = write_script(
+        dir.path(),
+        "gh.cmd",
+        &[
+            "echo %* | findstr /C:\"If-None-Match: etag-1\" >nul".to_string(),
+            "if not errorlevel 1 goto notmodified".to_string(),
+            "echo HTTP/1.1 200 OK".to_string(),
+            "echo Etag: etag-1".to_string(),
+            "echo.".to_string(),
+            type_line(&fixture),
+            "exit /b 0".to_string(),
+            ":notmodified".to_string(),
+            format!("echo hit>>\"{}\"", hits.display()),
+            "echo HTTP/1.1 304 Not Modified".to_string(),
+            "echo Etag: etag-1".to_string(),
+            "echo.".to_string(),
+            "exit /b 0".to_string(),
+        ],
+    );
+    let first = copilot::read_with(&script, matrix_now());
+    assert!(first.ok(), "{}", first.detail);
+    let second_at = matrix_now() + chrono::Duration::days(30);
+    let second = copilot::read_with(&script, second_at);
+    assert!(second.ok(), "{}", second.detail);
+    assert_eq!(second.used, first.used);
+    assert_eq!(second.observed_at, Some(second_at));
+    assert!(first.observed_at < second.observed_at, "no replay happened");
+    let hits = fs::read_to_string(&hits).expect("hits");
+    assert_eq!(hits.lines().count(), 1, "second read missed the cache");
+}
+
+#[test]
+fn opendesign_caches_the_workspace_id() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fixture = cli_fixture("opendesign_billing.json");
+    let calls = dir.path().join("calls.txt");
+    let down = dir.path().join("down.txt");
+    let vela = write_script(
+        dir.path(),
+        "vela.cmd",
+        &[
+            "if \"%1\"==\"team-projects\" goto workspace".to_string(),
+            format!("echo preflight>>\"{}\"", calls.display()),
+            format!("if exist \"{}\" goto outage", down.display()),
+            type_line(&fixture),
+            "exit /b 0".to_string(),
+            ":outage".to_string(),
+            "echo boom 1>&2".to_string(),
+            "exit /b 3".to_string(),
+            ":workspace".to_string(),
+            format!("echo list>>\"{}\"", calls.display()),
+            "echo {\"workspaceId\":\"ws_cached\",\"projects\":[]}".to_string(),
+        ],
+    );
+    let first = opendesign::read_cli(&vela, matrix_now());
+    assert!(first.ok(), "{}", first.detail);
+    let second = opendesign::read_cli(&vela, matrix_now());
+    assert!(second.ok(), "{}", second.detail);
+    assert_eq!(first.used, second.used);
+
+    // A failed preflight forgets the workspace, so the next read lists again.
+    fs::write(&down, "outage").expect("outage flag");
+    assert!(!opendesign::read_cli(&vela, matrix_now()).ok());
+    fs::remove_file(&down).expect("outage over");
+    let last = opendesign::read_cli(&vela, matrix_now());
+    assert!(last.ok(), "{}", last.detail);
+
+    let log = fs::read_to_string(&calls).expect("calls");
+    assert_eq!(
+        log.lines().filter(|line| *line == "list").count(),
+        2,
+        "{log}"
+    );
+    assert_eq!(
+        log.lines().filter(|line| *line == "preflight").count(),
+        4,
+        "{log}"
+    );
+}
+
+#[test]
+fn kiro_ok_reading_carries_observed_at() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fixture = cli_fixture("kiro_usage.txt");
+    let exact = write_script(dir.path(), "exact.cmd", &[type_line(&fixture)]);
+    let now = matrix_now();
+    let reading = kiro::read_with(&exact, now);
+    assert!(reading.ok(), "{}", reading.detail);
+    assert_eq!(reading.observed_at, Some(now));
 }

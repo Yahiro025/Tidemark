@@ -157,6 +157,10 @@ pub struct Reading {
     pub details: Vec<Detail>,
     pub reset_credits: Option<ResetCredits>,
     pub observed_at: Option<DateTime<Utc>>,
+    /// The stored sign-in is expired or refused, so a fresh read can only come
+    /// after the agent's own CLI renews it. Survives onto fallback readings.
+    /// Never travels on the wire protocol.
+    pub sign_in_expired: bool,
 }
 
 impl Reading {
@@ -170,6 +174,16 @@ impl Reading {
         Reading {
             detail: why.into(),
             ..Reading::default()
+        }
+    }
+
+    /// A failed read whose sign-in expired or was refused: the same as
+    /// [`Reading::fail`] plus the typed signal that lets the renewal wrapper
+    /// ask the agent's own CLI for a fresh sign-in.
+    pub fn expired_sign_in(why: impl Into<String>) -> Self {
+        Reading {
+            sign_in_expired: true,
+            ..Reading::fail(why)
         }
     }
 

@@ -9,6 +9,7 @@
 //!
 //! Nothing here depends on `gpui`, D3D11, Tauri, or `bloom-native`.
 
+pub mod antigravity_feed;
 pub mod backoff;
 pub mod claude_reset_cache;
 pub mod claude_snapshot;
@@ -16,11 +17,14 @@ pub mod claude_watch;
 pub mod core_io;
 pub mod hooks_activity;
 pub mod hooks_statusline;
+pub mod http;
+pub mod local_watch;
 pub mod model;
 pub mod num;
 pub mod proc_win;
 pub mod protocol;
 pub mod readers;
+pub mod renew;
 pub mod replay;
 pub mod roster;
 pub mod safe_storage;
@@ -31,4 +35,4 @@ pub use model::{
     Detail, Group, Reading, ResetCreditGrant, ResetCreditKind, ResetCreditStatus, ResetCredits,
     State, Window,
 };
-pub use roster::{cadence, display_name, is_known, ITEM_ALL};
+pub use roster::{display_name, is_known, policy, ITEM_ALL};

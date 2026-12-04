@@ -1,11 +1,12 @@
 //! Quota polling: Shape 1 runs `bloom-quota`'s poller in this process.
 //!
 //! There is no helper daemon. The worker owns one [`Poller`] over the eleven
-//! readers, a 30-second ticker with a command pipe, and the two Claude wake
-//! sources (config stat watch and the status-line named event). Every settled
-//! reading becomes one [`bloom_quota::protocol::ServiceAgent`], converted into
-//! the notch's [`QuotaSnapshot`], cached atomically, and posted to the UI
-//! thread. The UI never polls: each snapshot sends a wake.
+//! readers, a 30-second ticker with a command pipe, and the local watch (one
+//! thread for provider files, the status-line relays' named events, and the
+//! due-read tick). Every settled reading becomes one
+//! [`bloom_quota::protocol::ServiceAgent`], converted into the notch's
+//! [`QuotaSnapshot`], cached atomically, and posted to the UI thread. The UI
+//! never polls: each snapshot sends a wake.
 //!
 //! The cache exists for two visible guarantees. Frame one paints the last
 //! snapshot from disk before the first reader answers, and a reader that fails
@@ -18,7 +19,7 @@ use std::thread::JoinHandle;
 
 use arc_swap::ArcSwapOption;
 
-use bloom_quota::claude_watch::{start_claude_watchers, ClaudeWatchers};
+use bloom_quota::local_watch::{start_local_watch, LocalWatch};
 use bloom_quota::model as wire;
 use bloom_quota::protocol::{Service, ServiceAgent, ServiceEvent};
 use bloom_quota::readers::default_readers;
@@ -34,6 +35,9 @@ use crate::model::quota::{
 pub enum QuotaCommand {
     /// One agent, or every agent when `None`.
     Refresh(Option<String>),
+    /// Re-read every shown provider whose reading is older than its floor.
+    /// Floor-guarded: unlike [`QuotaCommand::Refresh`], never forces a read.
+    RefreshStale,
     Shutdown,
 }
 
@@ -43,14 +47,14 @@ pub struct QuotaWorker {
     events: flume::Receiver<QuotaSnapshot>,
     latest: Arc<ArcSwapOption<QuotaSnapshot>>,
     thread: Option<JoinHandle<()>>,
-    watchers: Option<ClaudeWatchers>,
+    watchers: Option<LocalWatch>,
     /// Keeps the service alive: the poller's changed callback reaches it
     /// through a `Weak`, so dropping this would silence every snapshot.
     _service: Arc<Service>,
 }
 
 impl QuotaWorker {
-    /// Live Shape 1: the eleven real readers, both Claude watchers, and one
+    /// Live Shape 1: the eleven real readers, the local watch, and one
     /// in-process ticker. Starts no child process.
     pub fn spawn(cache_path: impl Into<PathBuf>) -> Self {
         let readers: Arc<Vec<Box<dyn wire::QuotaReader>>> = Arc::new(default_readers());
@@ -59,7 +63,12 @@ impl QuotaWorker {
                 readers
                     .iter()
                     .find(|reader| reader.id() == id)
-                    .map(|reader| reader.read(bloom_quota::time_parse::utc_now()))
+                    .map(|reader| {
+                        bloom_quota::renew::read_renewing(
+                            reader.as_ref(),
+                            bloom_quota::time_parse::utc_now(),
+                        )
+                    })
                     .unwrap_or_else(|| wire::Reading::fail("Unknown quota agent."))
             },
             cache_path.into(),
@@ -68,20 +77,20 @@ impl QuotaWorker {
     }
 
     /// A worker over explicit readers, for deterministic tests and benches.
-    /// `watch_claude` false skips the two Claude wake threads, so a test owns
-    /// every thread it starts.
+    /// `watch_local` false skips the local watch thread, so a test owns every
+    /// thread it starts.
     pub fn with_reader(
         read: impl Fn(&str) -> wire::Reading + Send + Sync + 'static,
         cache_path: impl Into<PathBuf>,
-        watch_claude: bool,
+        watch_local: bool,
     ) -> Self {
-        Self::build(read, cache_path.into(), watch_claude)
+        Self::build(read, cache_path.into(), watch_local)
     }
 
     fn build(
         read: impl Fn(&str) -> wire::Reading + Send + Sync + 'static,
         cache_path: PathBuf,
-        watch_claude: bool,
+        watch_local: bool,
     ) -> Self {
         let visible = Visibility::new();
         let latest: Arc<ArcSwapOption<QuotaSnapshot>> = Arc::new(ArcSwapOption::from(
@@ -117,7 +126,7 @@ impl QuotaWorker {
                 .spawn(move || run_poller(poller, command_rx))
                 .ok()
         };
-        let watchers = watch_claude.then(|| start_claude_watchers(Arc::clone(&poller)));
+        let watchers = watch_local.then(|| start_local_watch(Arc::clone(&poller)));
 
         // In flight before `Application::new`: the first snapshot should already
         // be on the command pipe while the notch window is created.
@@ -153,8 +162,8 @@ impl QuotaWorker {
         self.latest.load_full()
     }
 
-    /// Stops the poller and both Claude watchers; a detached reader that is
-    /// still in flight is bounded by its own timeout and cannot outlive exit.
+    /// Stops the poller and the local watch; a detached reader that is still in
+    /// flight is bounded by its own timeout and cannot outlive exit.
     pub fn shutdown(&mut self) {
         let _ = self.commands.send(QuotaCommand::Shutdown);
         if let Some(thread) = self.thread.take() {
@@ -178,6 +187,7 @@ fn run_poller(poller: Arc<Poller>, commands: flume::Receiver<QuotaCommand>) {
         match commands.recv_timeout(bloom_quota::roster::TICK) {
             Ok(QuotaCommand::Refresh(Some(id))) if id != "all" => poller.refresh_one(&id),
             Ok(QuotaCommand::Refresh(_)) => poller.refresh(true),
+            Ok(QuotaCommand::RefreshStale) => poller.refresh_stale(),
             Ok(QuotaCommand::Shutdown) | Err(flume::RecvTimeoutError::Disconnected) => return,
             Err(flume::RecvTimeoutError::Timeout) => poller.refresh(false),
         }
@@ -472,6 +482,84 @@ mod tests {
         let loaded = crate::services::quota::load_cached_snapshot(&path).expect("cache reads");
         assert_eq!(loaded, original);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_stale_is_guarded_while_refresh_forces() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        let counts: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let dir = std::env::temp_dir().join(format!("bloom-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut worker = QuotaWorker::with_reader(
+            {
+                let counts = Arc::clone(&counts);
+                move |id| {
+                    *counts
+                        .lock()
+                        .expect("counts")
+                        .entry(id.to_string())
+                        .or_insert(0) += 1;
+                    let mut reading = wire::Reading::new(7.0, format!("{id} ok"));
+                    reading.observed_at = Some(bloom_quota::time_parse::utc_now());
+                    reading
+                }
+            },
+            dir.join("quota-snapshot.json"),
+            false,
+        );
+        let reads = |id: &str| counts.lock().expect("counts").get(id).copied().unwrap_or(0);
+
+        // Wait for the forced initial pass to settle on every agent.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let event = worker
+                .events()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("a counting reader posts snapshots");
+            if event.readings.len() == QUOTA_AGENT_IDS.len()
+                && event
+                    .readings
+                    .iter()
+                    .all(|agent| agent.state == QuotaState::Ok)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the poller never settled");
+        }
+        for id in QUOTA_AGENT_IDS {
+            assert_eq!(reads(id), 1, "{id} reads once on the forced pass");
+        }
+
+        // Seconds after the pass every floor still holds, so the guarded path
+        // starts nothing.
+        worker
+            .commands()
+            .send(QuotaCommand::RefreshStale)
+            .expect("poller takes commands");
+        std::thread::sleep(Duration::from_millis(1500));
+        for id in QUOTA_AGENT_IDS {
+            assert_eq!(reads(id), 1, "{id} stays put on a guarded refresh");
+        }
+
+        // The forced path re-reads everything: the contrast proves the guarded
+        // command maps to `refresh_stale`, not `refresh(true)`.
+        worker
+            .commands()
+            .send(QuotaCommand::Refresh(None))
+            .expect("poller takes commands");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if QUOTA_AGENT_IDS.iter().all(|id| reads(id) >= 2) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the forced refresh never landed");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        worker.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

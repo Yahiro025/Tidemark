@@ -7,15 +7,17 @@
 //! 0.169 writes `rate_limits` only after a turn, so a fresh session can be a day
 //! stale. The tail scan itself lives in [`super::codex_tail`].
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Utc};
-use reqwest::blocking::Client;
+use sha2::{Digest, Sha256};
 
 use crate::core_io::{self, JsonValue};
-use crate::model::{QuotaReader, Reading, ResetCreditGrant, ResetCreditKind, ResetCredits};
+use crate::model::{Detail, QuotaReader, Reading, ResetCreditGrant, ResetCreditKind, ResetCredits};
 use crate::num;
 use crate::time_parse::{format_local, parse_time};
 
@@ -52,12 +54,34 @@ impl QuotaReader for CodexReader {
     }
 }
 
+/// What one live Codex read produced.
+pub enum Live {
+    /// The usage request answered and parsed.
+    Read(Box<Reading>),
+    /// The stored sign-in is expired or refused; the agent's CLI must renew it.
+    Expired,
+    /// No usable sign-in, or a transient failure: fall back quietly.
+    Unavailable,
+}
+
+impl Live {
+    /// The live reading, or `None` when the read was expired or unavailable.
+    pub fn reading(self) -> Option<Reading> {
+        match self {
+            Live::Read(reading) => Some(*reading),
+            Live::Expired | Live::Unavailable => None,
+        }
+    }
+}
+
 /// `quota.Codex`.
 pub fn codex(now: DateTime<Utc>) -> Reading {
     codex_at(&codex_home(), CODEX_USAGE_URL, now)
 }
 
 /// `quota.CodexAt`: live usage when it answers, the rollout snapshot otherwise.
+/// An expired sign-in still shows that snapshot, but carries
+/// `sign_in_expired` so the renewal wrapper runs the CLI.
 pub fn codex_at(home: &Path, url: &str, now: DateTime<Utc>) -> Reading {
     codex_at_with_timeout(home, url, now, HTTP_TIMEOUT)
 }
@@ -71,14 +95,18 @@ pub fn codex_at_with_timeout(
     timeout: Duration,
 ) -> Reading {
     match codex_live_with_timeout(home, url, now, timeout) {
-        Some(reading) => reading,
-        None => codex_in(home, now),
+        Live::Read(reading) => *reading,
+        Live::Expired => {
+            let mut reading = codex_in(home, now);
+            reading.sign_in_expired = true;
+            reading
+        }
+        Live::Unavailable => codex_in(home, now),
     }
 }
 
-/// `quota.codexLive`: the live reading, or `None` when any step fails so the
-/// caller falls back to the rollout snapshot.
-pub fn codex_live(home: &Path, url: &str, now: DateTime<Utc>) -> Option<Reading> {
+/// `quota.codexLive`: the live reading, or why it was not used.
+pub fn codex_live(home: &Path, url: &str, now: DateTime<Utc>) -> Live {
     codex_live_with_timeout(home, url, now, HTTP_TIMEOUT)
 }
 
@@ -87,11 +115,24 @@ pub fn codex_live_with_timeout(
     url: &str,
     now: DateTime<Utc>,
     timeout: Duration,
-) -> Option<Reading> {
-    let bytes = core_io::share_read_file(&home.join("auth.json")).ok()?;
-    let root = core_io::parse_json(&core_io::text_of(&bytes)).ok()?;
-    let tokens = obj_of(&root, "tokens")?;
-    let token = str_of(tokens, "access_token").filter(|token| !token.is_empty())?;
+) -> Live {
+    let Some(bytes) = core_io::share_read_file(&home.join("auth.json")).ok() else {
+        return Live::Unavailable;
+    };
+    let Some(root) = core_io::parse_json(&core_io::text_of(&bytes)).ok() else {
+        return Live::Unavailable;
+    };
+    let Some(tokens) = obj_of(&root, "tokens") else {
+        return Live::Unavailable;
+    };
+    let Some(token) = str_of(tokens, "access_token").filter(|token| !token.is_empty()) else {
+        return Live::Unavailable;
+    };
+    // An already-expired JWT cannot authenticate, so skip the request and ask
+    // for renewal instead of spending the HTTP deadline on a guaranteed 401.
+    if core_io::jwt_expired(token, now) {
+        return Live::Expired;
+    }
     let account = str_of(tokens, "account_id").unwrap_or("");
     let headers = [
         ("Authorization", format!("Bearer {token}")),
@@ -99,38 +140,199 @@ pub fn codex_live_with_timeout(
         ("Accept", "application/json".to_string()),
         ("User-Agent", "agent-quota".to_string()),
     ];
-    let (status, _, body) = http_get(url, &headers, timeout)?;
-    if status != 200 {
-        return None;
+    let Some((status, _, body)) = http_get(url, &headers, timeout) else {
+        return Live::Unavailable;
+    };
+    if status == 401 {
+        return Live::Expired;
     }
-    let mut reading = parse_codex_usage(&body, now)?;
-    reading.reset_credits = Some(ResetCredits::unavailable());
+    if status != 200 {
+        return Live::Unavailable;
+    }
+    let Some(mut reading) = parse_codex_usage(&body, now) else {
+        return Live::Unavailable;
+    };
+    let balance = reading
+        .details
+        .iter()
+        .find(|detail| detail.label == "Credits")
+        .map(|detail| detail.value.clone());
     let reset_url = format!(
         "{}/rate-limit-reset-credits",
         url.strip_suffix("/usage").unwrap_or(url)
     );
-    if let Some((status, _, body)) = http_get(&reset_url, &headers, timeout) {
-        if status == 200 {
-            if let Some(count) = parse_codex_reset_credits(&body) {
-                let mut credits = ResetCredits::available();
-                if count > 0 {
-                    credits.grants.push(ResetCreditGrant {
-                        kind: ResetCreditKind::Unknown,
-                        count,
-                        expires_at: None,
-                    });
-                }
-                reading.reset_credits = Some(credits);
-                reading.details.push(crate::model::Detail {
-                    label: "Banked resets".to_string(),
-                    value: format!("{count} available"),
-                    reset_at: None,
-                    reset_text: String::new(),
-                });
-            }
+    // The reset count changes rarely, so one HTTP call serves every live read
+    // for 15 min unless the Credits balance moved (ADR 0001).
+    let identity = identity_of(account, token);
+    let (count, fetched_at) = banked_reset_count(
+        &identity,
+        balance.as_deref(),
+        &reset_url,
+        &headers,
+        timeout,
+        now,
+    );
+    reading.reset_credits = Some(ResetCredits::unavailable());
+    if let Some(count) = count {
+        let mut credits = ResetCredits::available();
+        credits.observed_at = fetched_at;
+        if count > 0 {
+            credits.grants.push(ResetCreditGrant {
+                kind: ResetCreditKind::Unknown,
+                count,
+                expires_at: None,
+            });
+        }
+        reading.reset_credits = Some(credits);
+        reading.details.push(Detail {
+            label: "Banked resets".to_string(),
+            value: format!("{count} available"),
+            reset_at: None,
+            reset_text: String::new(),
+        });
+    }
+    // A rollout push carries these rows until the next live read (ADR 0001
+    // decision 4). Only the hash leaves this function; the token never does.
+    store_carry(&identity, &reading);
+    Live::Read(Box::new(reading))
+}
+
+/// `wham/rate-limit-reset-credits` at most every 15 min per endpoint and
+/// identity, or sooner when the `Credits` balance moved. Between calls the
+/// cached count is reused with the `observed_at` of its own fetch.
+const RESET_CREDITS_TTL: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Clone, Default)]
+struct ResetCacheEntry {
+    balance: Option<String>,
+    count: Option<i64>,
+    fetched_at: Option<DateTime<Utc>>,
+}
+
+/// The last live HTTP read's auxiliary rows, keyed by account hash: the
+/// `Credits` and `Banked resets` details plus `reset_credits`. A rollout push
+/// attaches them only for the matching identity.
+#[derive(Clone, Default)]
+struct CodexCarry {
+    credits: Option<Detail>,
+    banked: Option<Detail>,
+    reset_credits: Option<ResetCredits>,
+}
+
+static RESET_CACHE: std::sync::LazyLock<Mutex<HashMap<String, ResetCacheEntry>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+static CARRY: std::sync::LazyLock<Mutex<HashMap<String, CodexCarry>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn lock<T>(cell: &'static Mutex<T>) -> MutexGuard<'static, T> {
+    cell.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// The signed-in account's `identity_of`, read fresh from `auth.json` so a
+/// rollout push never borrows another account's carried rows.
+fn codex_identity(home: &Path) -> Option<String> {
+    let bytes = core_io::share_read_file(&home.join("auth.json")).ok()?;
+    let root = core_io::parse_json(&core_io::text_of(&bytes)).ok()?;
+    let tokens = obj_of(&root, "tokens")?;
+    let token = str_of(tokens, "access_token").filter(|token| !token.is_empty())?;
+    let account = str_of(tokens, "account_id").unwrap_or("");
+    Some(identity_of(account, token))
+}
+
+/// `sha256(account_id + NUL + access_token)`: the only account identity that
+/// leaves `auth.json`, which stays read-only and unlogged.
+fn identity_of(account: &str, token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(account.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(token.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+fn banked_reset_count(
+    identity: &str,
+    balance: Option<&str>,
+    reset_url: &str,
+    headers: &[(&str, String)],
+    timeout: Duration,
+    now: DateTime<Utc>,
+) -> (Option<i64>, Option<DateTime<Utc>>) {
+    // A count answers only for the endpoint that returned it.
+    let key = format!("{reset_url}\0{identity}");
+    if let Some(hit) = lock(&RESET_CACHE).get(&key) {
+        let fresh = hit.fetched_at.is_some_and(|at| {
+            now.signed_duration_since(at)
+                < chrono::Duration::from_std(RESET_CREDITS_TTL).unwrap_or(chrono::Duration::MAX)
+        });
+        if fresh && hit.balance.as_deref() == balance {
+            return (hit.count, hit.fetched_at);
         }
     }
-    Some(reading)
+    let mut fetched = None;
+    if let Some((status, _, body)) = http_get(reset_url, headers, timeout) {
+        if status == 200 {
+            fetched = Some((parse_codex_reset_credits(&body), Some(now)));
+        }
+    }
+    match fetched {
+        Some((count, at)) => {
+            lock(&RESET_CACHE).insert(
+                key,
+                ResetCacheEntry {
+                    balance: balance.map(str::to_string),
+                    count,
+                    fetched_at: at,
+                },
+            );
+            (count, at)
+        }
+        // A failed fetch keeps serving the last verified count, if any.
+        None => lock(&RESET_CACHE)
+            .get(&key)
+            .map(|hit| (hit.count, hit.fetched_at))
+            .unwrap_or((None, None)),
+    }
+}
+
+fn store_carry(identity: &str, reading: &Reading) {
+    lock(&CARRY).insert(
+        identity.to_string(),
+        CodexCarry {
+            credits: reading
+                .details
+                .iter()
+                .find(|detail| detail.label == "Credits")
+                .cloned(),
+            banked: reading
+                .details
+                .iter()
+                .find(|detail| detail.label == "Banked resets")
+                .cloned(),
+            reset_credits: reading.reset_credits.clone(),
+        },
+    );
+}
+
+/// Attaches the last live read's `Credits` / `Banked resets` rows when this
+/// push's signed-in account matches the verified one. Any other or missing
+/// identity gets none.
+fn attach_carry(mut reading: Reading, home: &Path) -> Reading {
+    let Some(identity) = codex_identity(home) else {
+        return reading;
+    };
+    let Some(carry) = lock(&CARRY).get(&identity).cloned() else {
+        return reading;
+    };
+    if let Some(detail) = carry.credits {
+        reading.details.push(detail);
+    }
+    if let Some(detail) = carry.banked {
+        reading.details.push(detail);
+    }
+    if carry.reset_credits.is_some() {
+        reading.reset_credits = carry.reset_credits;
+    }
+    reading
 }
 
 /// `quota.ParseCodexUsage`: `/backend-api/wham/usage` carries the same primary
@@ -481,8 +683,10 @@ fn http_get(
     headers: &[(&str, String)],
     timeout: Duration,
 ) -> Option<(u16, String, String)> {
-    let client = Client::builder().timeout(timeout).build().ok()?;
-    let mut request = client.get(url);
+    // One shared client (ADR 0001 guardrail 4); each request sets its own
+    // deadline. `None` is the reader's existing "Couldn't reach …" failure.
+    let client = crate::http::client()?;
+    let mut request = client.get(url).timeout(timeout);
     for (name, value) in headers {
         request = request.header(*name, value);
     }
@@ -547,6 +751,128 @@ pub(crate) fn str_of<'a>(o: &'a JsonValue, name: &str) -> Option<&'a str> {
 pub(crate) fn obj_of<'a>(o: &'a JsonValue, name: &str) -> Option<&'a JsonValue> {
     let value = o.get(name)?;
     value.props().map(|_| value)
+}
+
+/// Watches Codex's newest rollout for a `rate_limits` line newer than the last
+/// push (ADR 0001). The local watch polls it every tick.
+#[derive(Default)]
+pub struct CodexRolloutWatch {
+    last_scan: Option<Instant>,
+    newest: Option<PathBuf>,
+    last_stat: Option<(SystemTime, u64)>,
+    last_push: Option<DateTime<Utc>>,
+}
+
+impl CodexRolloutWatch {
+    /// Stats the newest rollout every tick; on change, tail-scans it and
+    /// pushes when its `observed_at` is newer than the last push. The first
+    /// tick may push the current state. The sessions tree is rescanned at
+    /// most every 10 s, newest day dirs first, bounded.
+    pub fn tick(&mut self, now: DateTime<Utc>) -> crate::local_watch::LocalSignal {
+        let home = codex_home();
+        if self
+            .last_scan
+            .is_none_or(|at| at.elapsed() >= ROLLOUT_RESCAN)
+        {
+            self.newest = newest_rollout(&home.join("sessions"));
+            self.last_scan = Some(Instant::now());
+        }
+        let mut signal = crate::local_watch::LocalSignal::default();
+        let Some(path) = self.newest.clone() else {
+            return signal;
+        };
+        // `DirEntry::metadata` is stale for files Codex holds open, so the
+        // tick always stats by path.
+        let Ok(meta) = std::fs::metadata(&path) else {
+            self.newest = None;
+            return signal;
+        };
+        let stat = (
+            meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            meta.len(),
+        );
+        if self.last_stat == Some(stat) {
+            return signal;
+        }
+        self.last_stat = Some(stat);
+        // A shrunken or unreadable rollout fails soft: no push until the next
+        // change.
+        let Ok(Some(reading)) = rollout_limits(&path, now) else {
+            return signal;
+        };
+        let observed = reading.observed_at;
+        if !observed.is_some_and(|at| self.last_push.is_none_or(|last| at > last)) {
+            return signal;
+        }
+        self.last_push = observed;
+        signal.push = Some(attach_carry(reading, &home));
+        signal
+    }
+}
+
+/// The sessions tree is rescanned at most this often; every tick in between
+/// only stats the newest rollout.
+const ROLLOUT_RESCAN: Duration = Duration::from_secs(10);
+
+/// Cap on rollout candidates per rescan; day dirs are visited newest-first.
+const ROLLOUT_CANDIDATES: usize = 32;
+
+/// What sorts one rollout candidate above another: the file's last event,
+/// then its modified time (field order is the rank order).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RolloutRank {
+    event: Option<DateTime<Utc>>,
+    modified: SystemTime,
+}
+
+/// The newest `rollout-*.jsonl` under `sessions/YYYY/MM/DD`, by modified
+/// time. Newest day dirs are visited first and the walk stops at the cap, so
+/// a deep history never costs more than a bounded rescan.
+fn newest_rollout(sessions: &Path) -> Option<PathBuf> {
+    // Ranked by each file's last event, then its modified time: Windows can
+    // stamp rapidly written rollouts with the same mtime, and Codex keeps a
+    // session's file open (the same reason [`codex_in`] ranks by event).
+    let mut best: Option<(RolloutRank, PathBuf)> = None;
+    let mut seen = 0;
+    for year in sorted_children(sessions) {
+        for month in sorted_children(&year) {
+            for day in sorted_children(&month) {
+                for rollout in sorted_children(&day) {
+                    if !rollout
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("rollout-"))
+                        || rollout.extension().is_none_or(|ext| ext != "jsonl")
+                    {
+                        continue;
+                    }
+                    if let Ok(meta) = std::fs::metadata(&rollout) {
+                        let rank = RolloutRank {
+                            event: last_event(&rollout),
+                            modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                        };
+                        if best.as_ref().is_none_or(|(held, _)| rank > *held) {
+                            best = Some((rank, rollout));
+                        }
+                    }
+                    seen += 1;
+                    if seen >= ROLLOUT_CANDIDATES {
+                        return best.map(|(_, path)| path);
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+/// A directory's children, newest name first (empty when unreadable).
+fn sorted_children(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort_by(|a, b| b.cmp(a));
+    paths
 }
 
 #[cfg(test)]

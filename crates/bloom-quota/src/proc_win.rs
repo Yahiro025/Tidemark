@@ -7,24 +7,31 @@
 //! cannot take (`\r`, `\n`, NUL).
 
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
     SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, HDESK,
+};
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW,
+    CreateProcessW, GetExitCodeProcess, OpenProcess, ResumeThread, TerminateProcess,
+    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_INFORMATION,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    STARTUPINFOW,
 };
 
 /// `CREATE_NO_WINDOW`, exported so the test and the spawn path share one value.
@@ -277,6 +284,199 @@ impl ProcChild {
     }
 }
 
+/// Sequence for desktop names this process has made.
+static DESKTOP_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// A GUI app started on a private desktop, owned by a kill-on-close job.
+/// Dropping it terminates the whole tree and closes the desktop.
+pub struct HiddenApp {
+    job: JobHandle,
+    desktop: HDESK,
+    pid: u32,
+}
+
+impl HiddenApp {
+    /// The direct child's pid.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+}
+
+impl Drop for HiddenApp {
+    fn drop(&mut self) {
+        self.job.terminate();
+        unsafe {
+            let _ = CloseDesktop(self.desktop);
+        }
+    }
+}
+
+/// Start `exe` on a private desktop, in its own kill-on-close job, so none of
+/// the windows it creates ever reach the user's screen.
+///
+/// The login-start flag is not enough: measured on the real signed-in profile,
+/// `Grok Bot.exe --opened-at-login` still showed its main window within 3 s.
+/// A process created with `lpDesktop` set to a desktop made here runs normally
+/// — it refreshed its sign-in 2.4 s after start — while every window it makes
+/// lives on a desktop the user never sees. `CREATE_NO_WINDOW` keeps any
+/// console hidden too.
+pub fn start_hidden(exe: &Path, args: &[&str]) -> io::Result<HiddenApp> {
+    let job = JobHandle::create()?;
+    let name = format!(
+        "BloomRenew-{}-{}",
+        std::process::id(),
+        DESKTOP_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut name_wide = wide(OsStr::new(&name));
+    let desktop = unsafe {
+        CreateDesktopW(
+            PCWSTR(name_wide.as_ptr()),
+            PCWSTR::null(),
+            None,
+            DESKTOP_CONTROL_FLAGS(0),
+            GENERIC_ALL.0,
+            None,
+        )
+    }
+    .map_err(io_error)?;
+
+    let mut command = Vec::new();
+    append_quoted(&mut command, exe.as_os_str(), true);
+    for arg in args {
+        command.push(u16::from(b' '));
+        append_quoted(&mut command, OsStr::new(arg), false);
+    }
+    command.push(0);
+    let exe_wide = wide(exe.as_os_str());
+    let directory = exe.parent().map(|dir| wide(dir.as_os_str()));
+
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: PWSTR(name_wide.as_mut_ptr()),
+        ..Default::default()
+    };
+    let mut info = PROCESS_INFORMATION::default();
+    let created = unsafe {
+        CreateProcessW(
+            PCWSTR(exe_wide.as_ptr()),
+            Some(PWSTR(command.as_mut_ptr())),
+            None,
+            None,
+            false,
+            CREATE_SUSPENDED | CREATE_NO_WINDOW,
+            None,
+            directory
+                .as_ref()
+                .map_or(PCWSTR::null(), |dir| PCWSTR(dir.as_ptr())),
+            &startup,
+            &mut info,
+        )
+    };
+    if let Err(error) = created {
+        unsafe {
+            let _ = CloseDesktop(desktop);
+        }
+        return Err(io_error(error));
+    }
+    // Assign while still suspended, so a fast child cannot start work outside
+    // the job. Unlike a CLI child, an app left outside the job would keep its
+    // single-instance lock on a desktop nobody sees, so the user could never
+    // open it again: refuse to start it at all.
+    let assigned = unsafe { AssignProcessToJobObject(job.0, info.hProcess) };
+    let resumed =
+        assigned
+            .map_err(io_error)
+            .and_then(|()| match unsafe { ResumeThread(info.hThread) } {
+                u32::MAX => Err(io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+    unsafe {
+        if resumed.is_err() {
+            let _ = TerminateProcess(info.hProcess, 1);
+        }
+        let _ = CloseHandle(info.hThread);
+        let _ = CloseHandle(info.hProcess);
+    }
+    if let Err(error) = resumed {
+        unsafe {
+            let _ = CloseDesktop(desktop);
+        }
+        return Err(error);
+    }
+    Ok(HiddenApp {
+        job,
+        desktop,
+        pid: info.dwProcessId,
+    })
+}
+
+fn wide(text: &OsStr) -> Vec<u16> {
+    text.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// The MSVC CRT's argument quoting, so a quoted command line reaches the app
+/// as the arguments it was given. `force` keeps the executable token quoted.
+fn append_quoted(line: &mut Vec<u16>, arg: &OsStr, force: bool) {
+    let units: Vec<u16> = arg.encode_wide().collect();
+    let quote = force
+        || units.is_empty()
+        || units.iter().any(|&unit| {
+            unit == u16::from(b' ') || unit == u16::from(b'\t') || unit == u16::from(b'"')
+        });
+    if !quote {
+        line.extend_from_slice(&units);
+        return;
+    }
+    line.push(u16::from(b'"'));
+    let mut backslashes = 0;
+    for unit in units {
+        if unit == u16::from(b'\\') {
+            backslashes += 1;
+            continue;
+        }
+        let doubled = if unit == u16::from(b'"') {
+            backslashes * 2 + 1
+        } else {
+            backslashes
+        };
+        line.extend(std::iter::repeat_n(u16::from(b'\\'), doubled));
+        backslashes = 0;
+        line.push(unit);
+    }
+    line.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes * 2));
+    line.push(u16::from(b'"'));
+}
+
+/// ADR guardrail 5: at most two CLI children run at once, so startup and
+/// popover-open bursts never stack five CLI runtimes in RAM. Waiting for a
+/// permit does not consume the run's own timeout: the deadline starts after
+/// the acquire. `run` is the only holder; nothing it calls acquires again.
+static PERMITS: LazyLock<Mutex<usize>> = LazyLock::new(|| Mutex::new(2));
+static PERMIT_WAIT: LazyLock<Condvar> = LazyLock::new(Condvar::new);
+
+/// Held while one bounded child runs; dropping it hands the permit on. The
+/// guard (not manual release) covers every error path out of `run`.
+struct PermitGuard;
+
+impl Drop for PermitGuard {
+    fn drop(&mut self) {
+        let mut held = PERMITS.lock().unwrap_or_else(|held| held.into_inner());
+        *held += 1;
+        PERMIT_WAIT.notify_one();
+    }
+}
+
+fn acquire_permit() -> PermitGuard {
+    let mut held = PERMITS.lock().unwrap_or_else(|held| held.into_inner());
+    while *held == 0 {
+        held = PERMIT_WAIT
+            .wait(held)
+            .unwrap_or_else(|held| held.into_inner());
+    }
+    *held -= 1;
+    PermitGuard
+}
+
 /// A bounded child run.
 pub struct ProcRunner {
     program: OsString,
@@ -285,6 +485,7 @@ pub struct ProcRunner {
     output_cap: Option<usize>,
     envs: Vec<(OsString, OsString)>,
     current_dir: Option<PathBuf>,
+    stdin_until: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 /// What one bounded run produced.
@@ -307,11 +508,24 @@ impl ProcRunner {
             output_cap: None,
             envs: Vec::new(),
             current_dir: None,
+            stdin_until: None,
         }
     }
 
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Pipe `bytes` to the child's stdin, then hold stdin open until the
+    /// stdout reader has seen `close_after` (or the child ends or times out),
+    /// then drop it so the child sees EOF. `codex app-server` exits on stdin
+    /// EOF and drops a JSON-RPC request still in flight: writing the requests
+    /// and closing at once exited in 0.37 s without refreshing, so the caller
+    /// waits for the response marker first. Without this call stdin stays
+    /// `Stdio::null()`.
+    pub fn stdin_until(mut self, bytes: &[u8], close_after: &[u8]) -> Self {
+        self.stdin_until = Some((bytes.to_vec(), close_after.to_vec()));
         self
     }
 
@@ -334,7 +548,11 @@ impl ProcRunner {
     fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
         command.args(&self.args);
-        command.stdin(Stdio::null());
+        command.stdin(if self.stdin_until.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
         command.stdout(Stdio::piped());
         command.stderr(Stdio::piped());
         command.creation_flags(CREATE_NO_WINDOW_FLAG);
@@ -358,13 +576,36 @@ impl ProcRunner {
     /// Run to exit, a deadline, or the output cap. A timeout or an overrun kills
     /// the whole tree.
     pub fn run(self) -> io::Result<ProcOutput> {
+        // Acquire before spawning; the child's deadline starts after this.
+        let _permit = acquire_permit();
         let mut spawned = self.spawn()?;
         let pid = spawned.pid();
         let overflow = Arc::new(AtomicBool::new(false));
         let stdout = spawned.child.stdout.take();
         let stderr = spawned.child.stderr.take();
-        let out_reader = stdout.map(|s| read_bounded(s, self.output_cap, overflow.clone()));
-        let err_reader = stderr.map(|s| read_bounded(s, self.output_cap, overflow.clone()));
+        let mut close_signal = None;
+        let mut stdin_job = None;
+        if let Some((bytes, close_after)) = self.stdin_until {
+            let (sender, receiver) = mpsc::channel();
+            close_signal = Some((close_after, sender));
+            stdin_job = Some((bytes, receiver));
+        }
+        let out_reader = stdout
+            .map(|reader| read_bounded(reader, self.output_cap, overflow.clone(), close_signal));
+        let err_reader =
+            stderr.map(|reader| read_bounded(reader, self.output_cap, overflow.clone(), None));
+        let writer =
+            stdin_job
+                .zip(spawned.child.stdin.take())
+                .map(|((bytes, receiver), mut stdin)| {
+                    std::thread::spawn(move || {
+                        let _ = stdin.write_all(&bytes);
+                        let _ = stdin.flush();
+                        // The stdout reader signals on the marker; a sender dropped
+                        // at EOF or after the tree kill also releases this wait.
+                        let _ = receiver.recv();
+                    })
+                });
 
         let deadline = Instant::now() + self.timeout;
         let mut timed_out = false;
@@ -389,6 +630,11 @@ impl ProcRunner {
         drop(spawned);
         let (stdout, out_overflow) = out_reader.map(join_reader).unwrap_or_default();
         let (stderr, err_overflow) = err_reader.map(join_reader).unwrap_or_default();
+        // The stdout reader has ended, so its sender is gone and the writer
+        // can drop stdin. Joining keeps it from outliving the run.
+        if let Some(writer) = writer {
+            let _ = writer.join();
+        }
         Ok(ProcOutput {
             pid,
             code,
@@ -404,6 +650,7 @@ fn read_bounded(
     mut reader: impl Read + Send + 'static,
     cap: Option<usize>,
     overflow: Arc<AtomicBool>,
+    mut close_signal: Option<(Vec<u8>, mpsc::Sender<()>)>,
 ) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
     std::thread::spawn(move || {
         let mut out = Vec::new();
@@ -425,6 +672,15 @@ fn read_bounded(
                         }
                     }
                     out.extend_from_slice(&buffer[..n]);
+                    let matched = close_signal.as_ref().is_some_and(|(pattern, _)| {
+                        !pattern.is_empty()
+                            && out.windows(pattern.len()).any(|window| window == pattern)
+                    });
+                    if matched {
+                        if let Some((_, sender)) = close_signal.take() {
+                            let _ = sender.send(());
+                        }
+                    }
                 }
                 Err(_) => break,
             }
@@ -488,6 +744,35 @@ pub fn process_exited(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_app_runs_and_dies_with_its_handle() {
+        let exe = system32().join("cmd.exe");
+        let app = start_hidden(&exe, &["/c", "ping -n 30 127.0.0.1 >nul"]).expect("start");
+        let pid = app.pid();
+        assert!(process_alive(pid), "the hidden child did not start");
+        drop(app);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while process_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!process_alive(pid), "child {pid} survived its hidden app");
+    }
+
+    #[test]
+    fn hidden_app_writes_a_file_while_it_runs() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let marker = dir.path().join("ran");
+        let command = format!("copy /y nul {}", marker.display());
+        let exe = system32().join("cmd.exe");
+        // Holds the job and desktop open until the end of the test.
+        let _app = start_hidden(&exe, &["/c", &command]).expect("start");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(marker.exists(), "the hidden child never wrote its file");
+    }
 
     #[test]
     fn bat_argument_quoting_matches_std() {
@@ -564,5 +849,55 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!process_alive(pid), "child {pid} survived its job handle");
+    }
+
+    #[test]
+    fn stdin_until_releases_stdin_after_the_marker() {
+        // findstr buffers its stdout until EOF, so the child here flushes
+        // each line for the reader to see the marker while stdin is open.
+        let started = Instant::now();
+        let out = ProcRunner::new(
+            "powershell.exe",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "while (($line = [Console]::In.ReadLine()) -ne $null) { [Console]::Out.WriteLine($line); [Console]::Out.Flush() }",
+            ],
+        )
+        .timeout(Duration::from_secs(10))
+        .stdin_until(b"ping\r\n", b"ping")
+        .run()
+        .expect("spawn");
+        assert!(!out.timed_out, "stdin was not closed after the marker");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("ping"),
+            "missing echo: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    #[test]
+    fn stdin_until_holds_stdin_until_the_deadline() {
+        let started = Instant::now();
+        let out = ProcRunner::new(
+            "powershell.exe",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "while (($line = [Console]::In.ReadLine()) -ne $null) { [Console]::Out.WriteLine($line); [Console]::Out.Flush() }",
+            ],
+        )
+        .timeout(Duration::from_millis(1500))
+        .stdin_until(b"ping\r\n", b"never")
+        .run()
+        .expect("spawn");
+        assert!(out.timed_out, "stdin closed without the marker");
+        assert!(
+            started.elapsed() >= Duration::from_millis(1400),
+            "stdin closed before the deadline"
+        );
     }
 }

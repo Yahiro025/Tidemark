@@ -217,6 +217,6 @@ mod tests {
         assert_eq!(arc_color(palette, 75.0), palette.amber);
         assert_eq!(arc_color(palette, 95.0), palette.red);
         let dark = RingPalette::dark();
-        assert_eq!(arc_color(dark, 10.0), crate::model::theme::DARK_GREEN);
+        assert_eq!(arc_color(dark, 10.0), crate::model::theme::DARK_OK);
     }
 }

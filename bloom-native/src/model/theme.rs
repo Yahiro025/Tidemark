@@ -1,23 +1,31 @@
 //! Design tokens for the taskbar pill and the Settings window.
 //!
-//! The values are the shipping taskbar strip's own (`bloom/src/taskbar.css` in
-//! the reference commit): one warm cream capsule with dark ink on both light
-//! and dark Windows bars, and the usage bands from the ring's own palette.
+//! The brand palette (`assets/brand/BRAND.md`) is charcoal ink, warm sand and
+//! two sea blues. The pill keeps its warm cream capsule; usage reads as calm
+//! water (slate) until it turns amber or red.
+
+// Brand palette, sampled from the Tidemark reference board.
+pub const BRAND_INK: u32 = 0x24272a;
+pub const BRAND_STONE: u32 = 0xbbb5ae;
+pub const BRAND_SAND: u32 = 0xe6dfd7;
+pub const BRAND_MIST: u32 = 0x8ba8b6;
+pub const BRAND_SLATE: u32 = 0x5b717f;
 
 // The pill's warm cream surface, one tone on every taskbar.
 pub const SURFACE: u32 = 0xfaf8f5;
-/// Hairline inset edge: rgba(28, 25, 23, 0.10) over the cream.
-pub const SURFACE_EDGE: u32 = 0xe7e4e0;
-pub const TEXT_PRIMARY: u32 = 0x1c1917;
-pub const TEXT_MUTED: u32 = 0x57534e;
-/// The selected mark's terracotta underline.
-pub const SELECTION: u32 = 0xc2410c;
-/// The ring track: rgba(24, 24, 27, 0.11) over the cream.
-pub const TRACK: u32 = 0xe2ded9;
+/// Hairline inset edge: rgba(36, 39, 42, 0.10) over the cream.
+pub const SURFACE_EDGE: u32 = 0xe6e4e1;
+pub const TEXT_PRIMARY: u32 = BRAND_INK;
+pub const TEXT_MUTED: u32 = 0x5d5f62;
+/// The selected mark's underline: the brand's slate, not a second accent.
+pub const SELECTION: u32 = BRAND_SLATE;
+/// The ring track: rgba(36, 39, 42, 0.11) over the cream.
+pub const TRACK: u32 = 0xe2e0dd;
 
-// Usage bands, from the ring's `data-band` colours.
-pub const ACCENT: u32 = 0x10b981;
-pub const WARN: u32 = 0xf97316;
+// Usage bands. Healthy usage is slate water; warn and danger stay semantic.
+pub const ACCENT: u32 = BRAND_SLATE;
+/// Keeps warning meters distinct on cream, including over a dark taskbar.
+pub const WARN: u32 = 0xbb641c;
 pub const DANGER: u32 = 0xdc2626;
 /// The muted amber/red the strip's compact digits use.
 pub const STRIP_AMBER: u32 = 0xb45309;
@@ -38,20 +46,20 @@ pub const SPACE_1: f32 = 4.0;
 pub const SPACE_2: f32 = 8.0;
 pub const SPACE_3: f32 = 12.0;
 
-/// The pill's own vertical inset inside the bar: `calc(100% - 8px)`.
-pub const PILL_VERTICAL_INSET: f32 = 8.0;
-/// One resting agent segment: 42 wide, 40 tall at 100%.
-pub const SEGMENT_MIN_W: f32 = 42.0;
-pub const SEGMENT_MIN_H: f32 = 40.0;
+/// The pill's own vertical inset inside the bar: `calc(100% - 10px)`.
+pub const PILL_VERTICAL_INSET: f32 = 10.0;
+/// One resting agent segment: 36 wide, 36 tall at 100%.
+pub const SEGMENT_MIN_W: f32 = 36.0;
+pub const SEGMENT_MIN_H: f32 = 36.0;
 /// The "+N folded" segment.
 pub const MORE_SEGMENT_W: f32 = 30.0;
 /// The ring target inside a segment.
-pub const RING_SIZE: f32 = 32.0;
+pub const RING_SIZE: f32 = 26.0;
 /// The mark's inset inside its ring box.
 pub const RING_MARK_INSET: f32 = 4.0;
-/// The hairline under the selected mark: `14x2`, terracotta, fully round.
-pub const SELECTION_BAR_W: f32 = 14.0;
-pub const SELECTION_BAR_H: f32 = 2.0;
+/// The hairline under the selected mark: `12x2.5`, slate, fully round.
+pub const SELECTION_BAR_W: f32 = 12.0;
+pub const SELECTION_BAR_H: f32 = 2.5;
 /// The hover capsule's wash: rgba(28, 25, 23, 0.08).
 pub const HOVER_WASH: u32 = 0xf2efec;
 /// 0.08 of ink over cream, as an alpha for `hsla` call sites.
@@ -60,21 +68,38 @@ pub const HOVER_WASH_ALPHA: f32 = 0.08;
 pub const ROW_SELECTED_ALPHA: f32 = 0.085;
 pub const ROW_SELECTED_EDGE_ALPHA: f32 = 0.08;
 
-// The dark hero card. Reference `.qs-display.spotlight-card`.
-pub const CARD_DARK: u32 = 0x121318;
+// The dark hero card: the brand's charcoal ink.
+pub const CARD_DARK: u32 = BRAND_INK;
 pub const CARD_DARK_EDGE_ALPHA: f32 = 0.1;
 pub const CARD_DARK_INK: u32 = 0xf4f2f6;
 pub const CARD_DARK_INK_STRONG: u32 = 0xf5f5f7;
 pub const CARD_DARK_INK_BODY: u32 = 0xd1d1d6;
 pub const CARD_DARK_MUTED: u32 = 0x9898a0;
 pub const CARD_DARK_CAPTION: u32 = 0x8e8e93;
-pub const CARD_DARK_TRACK_ALPHA: f32 = 0.14;
+pub const CARD_DARK_TRACK_ALPHA: f32 = 0.18;
 pub const CARD_DARK_DIVIDER_ALPHA: f32 = 0.08;
-/// Dark-card usage bands: the reference's LED greens and ambers.
-pub const DARK_GREEN: u32 = 0x32d74b;
-pub const DARK_AMBER: u32 = 0xffd60a;
-pub const DARK_RED: u32 = 0xff453a;
+/// Dark-card usage bands. Healthy is the brand's mist blue, matching the
+/// slate rings on cream; amber and red stay the reference's LED tones.
+pub const DARK_OK: u32 = BRAND_MIST;
+pub const DARK_AMBER: u32 = 0xf2b95c;
+pub const DARK_RED: u32 = 0xf77865;
 /// The reference's red for a failed row's reason text.
 pub const DARK_ERROR: u32 = 0xff6961;
-/// A failed ring's track carries this red at 40% alpha.
-pub const FAILED_TRACK_RED: u32 = 0xff453a;
+
+// macOS Settings chrome, warmed to the brand: a sand-gray window, a darker
+// sidebar, white grouped cards, and the brand slate as the system accent
+// (macOS tints the default button and switches with the accent colour).
+pub const SETTINGS_WINDOW_BG: u32 = 0xf5f2ee;
+pub const SETTINGS_SIDEBAR: u32 = 0xebe6e0;
+pub const SETTINGS_CARD: u32 = 0xffffff;
+pub const SETTINGS_CARD_EDGE: u32 = 0xe4ded7;
+pub const SETTINGS_DIVIDER: u32 = 0xebe6df;
+pub const SETTINGS_SELECTED: u32 = 0xddd6ce;
+pub const SETTINGS_ACCENT: u32 = BRAND_SLATE;
+pub const SETTINGS_SWITCH_ON: u32 = BRAND_SLATE;
+pub const TRAFFIC_CLOSE: u32 = 0xff5f57;
+pub const TRAFFIC_MINIMIZE: u32 = 0xfebc2e;
+pub const TRAFFIC_ZOOM: u32 = 0x28c840;
+/// Traffic-light glyphs as `0xRRGGBBAA`: semi-transparent black, drawn with
+/// `rgba`, the way the symbols sit etched into the colored dots.
+pub const TRAFFIC_GLYPH_RGBA: u32 = 0x00000099;

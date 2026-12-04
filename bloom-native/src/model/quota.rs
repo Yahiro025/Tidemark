@@ -213,6 +213,79 @@ pub fn evaluate_quota_watches(
 /// count: a failed reader explains itself on its own row.
 pub const QUOTA_FOOTER: &str = "Just checked";
 
+/// The inspected hero card's reading age: `observed_at`, falling back to
+/// `last_good_at`. `Just now` under a minute, `Nm ago` under an hour, `Nh
+/// ago` beyond. `None` when the reading carries no timestamp, so the card
+/// paints no age instead of inventing one.
+pub fn reading_age_label(agent: &QuotaAgent, now: QuotaInstant) -> Option<String> {
+    let at = agent
+        .observed_instant()
+        .or_else(|| agent.last_good_instant())?;
+    Some(short_age(now.unix.saturating_sub(at.unix)))
+}
+
+/// The popover footer's single status line.
+///
+/// `Checking…` while any visible check is in flight; otherwise the age of the
+/// newest `last_good_at` (falling back to `observed_at`) on screen:
+/// `Just checked` under a minute, `Checked Nm ago` under an hour, `Checked
+/// Nh ago` beyond. Hydration, an empty roster, and a fully hidden list each
+/// name themselves instead of borrowing the checked sentence. A failed row
+/// explains itself on its own line; the footer never carries a global failure
+/// count.
+pub fn popover_footer_label(
+    visible: &[&QuotaAgent],
+    busy: bool,
+    refreshing: bool,
+    now: QuotaInstant,
+) -> String {
+    if busy || refreshing {
+        return "Checking\u{2026}".to_string();
+    }
+    if visible.is_empty() {
+        return "Refresh".to_string();
+    }
+    if visible
+        .iter()
+        .all(|agent| agent.state == QuotaState::Waiting)
+    {
+        return "Waiting for quota readings\u{2026}".to_string();
+    }
+    let newest = visible
+        .iter()
+        .filter_map(|agent| {
+            agent
+                .last_good_instant()
+                .or_else(|| agent.observed_instant())
+        })
+        .max();
+    match newest {
+        None => QUOTA_FOOTER.to_string(),
+        Some(at) => {
+            let age = now.unix.saturating_sub(at.unix);
+            if age < 60 {
+                QUOTA_FOOTER.to_string()
+            } else if age < 3_600 {
+                format!("Checked {}m ago", age / 60)
+            } else {
+                format!("Checked {}h ago", age / 3_600)
+            }
+        }
+    }
+}
+
+/// `Just now` under a minute, `Nm ago` under an hour, `Nh ago` beyond, for a
+/// non-negative age in seconds.
+fn short_age(age_secs: i64) -> String {
+    if age_secs < 60 {
+        "Just now".to_string()
+    } else if age_secs < 3_600 {
+        format!("{}m ago", age_secs / 60)
+    } else {
+        format!("{}h ago", age_secs / 3_600)
+    }
+}
+
 // MARK: Snapshot schema (quota/service_protocol.go)
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1054,6 +1127,40 @@ pub fn detail_rows(
     Vec::new()
 }
 
+/// The detail row the headline and its reset both read.
+///
+/// The odometer prints the agent's own percentage, so the reset beside it has
+/// to come from the row carrying that same percentage — even when that row
+/// has no reset and another window does. Falling through to another window's
+/// reset is what paired one window's number with a different window's clock.
+pub fn primary_row_for<'a>(
+    agent: &QuotaAgent,
+    rows: &'a [QuotaMetricRow],
+) -> Option<&'a QuotaMetricRow> {
+    match agent.used_percent() {
+        Some(used) => rows
+            .iter()
+            .find(|row| row.used.map(clamp_percent) == Some(used)),
+        None => rows.iter().find(|row| row.reset.is_some()),
+    }
+}
+
+/// The second line under a degraded list row.
+///
+/// Always leads with the state word so it survives truncation from the right,
+/// then the freshest facts the hero already keeps: the last-verified time for
+/// a stale reading, the failure reason for a failed one.
+pub fn row_subline(agent: &QuotaAgent, now: QuotaInstant) -> Option<String> {
+    match agent.state {
+        QuotaState::Stale => Some(match last_verified_label(agent.last_good_instant(), now) {
+            Some(label) => format!("Stale \u{00b7} {label}"),
+            None => "Stale \u{00b7} showing last verified reading".to_string(),
+        }),
+        QuotaState::Failed => agent.err.clone().or_else(|| agent.detail.clone()),
+        _ => None,
+    }
+}
+
 /// `detailRows` strips a trailing `used` from a reader's free-form value.
 fn strip_used_suffix(text: &str) -> String {
     let trimmed = text.trim_end();
@@ -1121,22 +1228,22 @@ pub fn taskbar_inline_limits(agent: &QuotaAgent) -> InlineSummary {
     };
 
     let items = match (five_h, day, week, month) {
-        (Some(five_h), _, Some(week), _) => Some(pair("5h", five_h, "Wk", week)),
-        (None, Some(day), Some(week), _) => Some(pair("Day", day, "Wk", week)),
+        (Some(five_h), _, Some(week), _) => Some(pair("5 hours", five_h, "Weekly", week)),
+        (None, Some(day), Some(week), _) => Some(pair("Daily", day, "Weekly", week)),
         (Some(five_h), _, None, _) => Some(vec![InlineLimit {
-            label: "5h",
+            label: "5 hours",
             used: pct(five_h),
         }]),
         (None, _, Some(week), _) => Some(vec![InlineLimit {
-            label: "Wk",
+            label: "Weekly",
             used: pct(week),
         }]),
         (None, None, None, Some(month)) => Some(vec![InlineLimit {
-            label: "Mo",
+            label: "Monthly",
             used: pct(month),
         }]),
         (None, Some(day), None, None) => Some(vec![InlineLimit {
-            label: "Day",
+            label: "Daily",
             used: pct(day),
         }]),
         _ => None,
@@ -1815,5 +1922,220 @@ mod tests {
         assert_eq!(QuotaWatchStatus::Armed.label(), "Watching for < 100%");
         assert_eq!(QuotaWatchStatus::Ready.label(), "Ready (Disarmed)");
         assert_eq!(QuotaWatchStatus::default(), QuotaWatchStatus::Idle);
+    }
+
+    /// Formats `unix` as the `Z`-suffixed RFC3339 the readers send, so tests
+    /// can stamp readings at exact ages without a clock.
+    fn rfc3339(unix: i64) -> String {
+        let days = unix.div_euclid(86_400);
+        let secs = unix.rem_euclid(86_400);
+        let (year, month, day) = civil_from_days(days);
+        format!(
+            "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+            secs / 3_600,
+            secs % 3_600 / 60,
+            secs % 60
+        )
+    }
+
+    /// An ok reading stamped `observed_ago` / `last_good_ago` seconds before
+    /// `now_unix`; `None` leaves that timestamp unset.
+    fn stamped(
+        id: &str,
+        observed_ago: Option<i64>,
+        last_good_ago: Option<i64>,
+        now_unix: i64,
+    ) -> QuotaAgent {
+        let mut agent = QuotaAgent::waiting(id);
+        agent.state = QuotaState::Ok;
+        agent.used = Some(10.0);
+        agent.observed_at = observed_ago.map(|ago| rfc3339(now_unix - ago));
+        agent.last_good_at = last_good_ago.map(|ago| rfc3339(now_unix - ago));
+        agent
+    }
+
+    #[test]
+    fn hero_age_reads_observed_then_last_good() {
+        let now_unix = 1_700_000_000;
+        let now = QuotaInstant::from_unix(now_unix);
+        // `observed_at` wins over an older `last_good_at`.
+        let agent = stamped("claude", Some(30), Some(300), now_unix);
+        assert_eq!(reading_age_label(&agent, now).as_deref(), Some("Just now"));
+        // Without `observed_at` the last good time stands in.
+        let agent = stamped("claude", None, Some(90), now_unix);
+        assert_eq!(reading_age_label(&agent, now).as_deref(), Some("1m ago"));
+        // No timestamp means no age, never an invented one.
+        let agent = stamped("claude", None, None, now_unix);
+        assert_eq!(reading_age_label(&agent, now), None);
+        // Boundaries: 59 s is still just now, 60 s is a minute; 59 min holds
+        // the minute, 60 min turns the hour.
+        for (ago, expected) in [
+            (59, "Just now"),
+            (60, "1m ago"),
+            (59 * 60, "59m ago"),
+            (60 * 60, "1h ago"),
+        ] {
+            let agent = stamped("claude", Some(ago), None, now_unix);
+            assert_eq!(
+                reading_age_label(&agent, now).as_deref(),
+                Some(expected),
+                "{ago}s ago"
+            );
+        }
+    }
+
+    #[test]
+    fn the_footer_names_busy_then_the_newest_check_age() {
+        let now_unix = 1_700_000_000;
+        let now = QuotaInstant::from_unix(now_unix);
+        fn refs(agents: &[QuotaAgent]) -> Vec<&QuotaAgent> {
+            agents.iter().collect()
+        }
+        // Any check in flight reads as checking, even with data on screen.
+        let idle = vec![stamped("claude", Some(30), Some(30), now_unix)];
+        assert_eq!(
+            popover_footer_label(&refs(&idle), true, false, now),
+            "Checking\u{2026}"
+        );
+        assert_eq!(
+            popover_footer_label(&refs(&idle), false, true, now),
+            "Checking\u{2026}"
+        );
+        // The empty body explains the state; the footer names its action.
+        let empty: Vec<QuotaAgent> = Vec::new();
+        assert_eq!(
+            popover_footer_label(&refs(&empty), false, false, now),
+            "Refresh"
+        );
+        // Hydration: every visible row still waiting.
+        let waiting: Vec<QuotaAgent> = QUOTA_AGENT_IDS
+            .iter()
+            .map(|id| QuotaAgent::waiting(id))
+            .collect();
+        assert_eq!(
+            popover_footer_label(&refs(&waiting), false, false, now),
+            "Waiting for quota readings\u{2026}"
+        );
+        // Boundaries read off the newest `last_good_at`: under a minute is
+        // just checked, then minutes, then hours.
+        for (ago, expected) in [
+            (30, "Just checked"),
+            (59, "Just checked"),
+            (60, "Checked 1m ago"),
+            (59 * 60, "Checked 59m ago"),
+            (60 * 60, "Checked 1h ago"),
+        ] {
+            let list = vec![stamped("claude", None, Some(ago), now_unix)];
+            assert_eq!(
+                popover_footer_label(&refs(&list), false, false, now),
+                expected,
+                "{ago}s ago"
+            );
+        }
+        // The newest visible reading wins, whatever the roster order; a missing
+        // timestamp is simply not a candidate.
+        let list = vec![
+            stamped("claude", None, Some(600), now_unix),
+            stamped("codex", None, Some(30), now_unix),
+            stamped("kiro", None, None, now_unix),
+        ];
+        assert_eq!(
+            popover_footer_label(&refs(&list), false, false, now),
+            "Just checked"
+        );
+        // `observed_at` stands in where `last_good_at` is missing.
+        let list = vec![stamped("codex", Some(61), None, now_unix)];
+        assert_eq!(
+            popover_footer_label(&refs(&list), false, false, now),
+            "Checked 1m ago"
+        );
+        // No timestamp anywhere keeps the idle sentence, never a failure
+        // count: a failed row explains itself on its own line.
+        let list = vec![stamped("devin", None, None, now_unix)];
+        assert_eq!(
+            popover_footer_label(&refs(&list), false, false, now),
+            "Just checked"
+        );
+        let degraded = agents(STALE_AND_FAILED);
+        let degraded_refs: Vec<&QuotaAgent> = degraded.readings.iter().collect();
+        assert_eq!(
+            popover_footer_label(&degraded_refs, true, false, now),
+            "Checking\u{2026}"
+        );
+        assert!(!popover_footer_label(&degraded_refs, false, false, now).contains("fail"));
+    }
+
+    #[test]
+    fn the_headline_reset_always_belongs_to_the_headline_window() {
+        let now = instant("2026-12-01T16:00:00Z");
+        // A matching window without a reset keeps no reset instead of
+        // borrowing the other window's clock.
+        let rows = vec![
+            QuotaMetricRow {
+                label: "Day".to_string(),
+                used: Some(7.5),
+                value: "8%".to_string(),
+                reset: None,
+                reset_clock: None,
+            },
+            QuotaMetricRow {
+                label: "Week".to_string(),
+                used: Some(22.0),
+                value: "22%".to_string(),
+                reset: Some("resets in 3h".to_string()),
+                reset_clock: None,
+            },
+        ];
+        let mut devin = QuotaAgent::waiting("devin");
+        devin.state = QuotaState::Ok;
+        devin.used = Some(7.5);
+        let primary = primary_row_for(&devin, &rows).expect("day row");
+        assert_eq!(primary.label, "Day");
+        assert!(primary.reset.is_none());
+        // An unmatched headline gets no reset. A reset can stand on its own.
+        devin.used = Some(99.0);
+        assert!(primary_row_for(&devin, &rows).is_none());
+        devin.used = None;
+        assert_eq!(
+            primary_row_for(&devin, &rows).expect("week row").label,
+            "Week"
+        );
+        // The matching window's own reset still wins when it has one.
+        let degraded = agents(STALE_AND_FAILED);
+        let claude = agent(&degraded, "claude");
+        let claude_rows = detail_rows(claude, now, ResetClockMode::Countdown);
+        let session = primary_row_for(claude, &claude_rows).expect("session row");
+        assert_eq!(session.label, "Session");
+        assert!(session
+            .reset
+            .as_deref()
+            .is_some_and(|reset| reset.contains("1h 30m")));
+    }
+
+    #[test]
+    fn degraded_rows_carry_a_state_led_subline() {
+        let degraded = agents(STALE_AND_FAILED);
+        let now = instant("2026-12-01T16:00:00Z");
+        let claude = agent(&degraded, "claude");
+        assert_eq!(
+            row_subline(claude, now).as_deref(),
+            Some("Stale \u{00b7} last verified 3:45 PM")
+        );
+        let devin = agent(&degraded, "devin");
+        assert_eq!(
+            row_subline(devin, now).as_deref(),
+            Some("credentials missing")
+        );
+        assert_eq!(row_subline(agent(&degraded, "qoder"), now), None);
+        let live = agents(ALL_11);
+        assert_eq!(row_subline(agent(&live, "codex"), now), None);
+        // A stale reading with no observation yet still names its state.
+        let mut bare = QuotaAgent::waiting("claude");
+        bare.state = QuotaState::Stale;
+        bare.used = Some(10.0);
+        assert_eq!(
+            row_subline(&bare, now).as_deref(),
+            Some("Stale \u{00b7} showing last verified reading")
+        );
     }
 }

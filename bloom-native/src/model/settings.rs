@@ -18,6 +18,8 @@ use serde_json::{json, Map, Value};
 
 use super::quota::parse_hidden_agents;
 
+pub const BLOOM_BUILD_VERSION: &str = "5.0.0-dev";
+
 /// The keys this build reads and writes. Everything else is preserved in
 /// [`Settings::extras`], including every setting the old notch shell owned:
 /// moving it there keeps the value on disk instead of deleting it.

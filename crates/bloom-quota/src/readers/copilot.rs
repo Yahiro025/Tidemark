@@ -6,6 +6,7 @@
 //! a good 0% reading, not a failure.
 
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
@@ -17,6 +18,54 @@ use crate::proc_win::{self, ProcRunner};
 use crate::time_parse::{format_local, parse_time};
 
 const COPILOT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The last 200's `(ETag, reading)`: no credentials, just the validator and
+/// the parsed numbers. A `304` replays the reading with a fresh `observed_at`.
+static ETAG_CACHE: LazyLock<Mutex<Option<(String, Reading)>>> = LazyLock::new(|| Mutex::new(None));
+
+fn cached() -> Option<(String, Reading)> {
+    ETAG_CACHE
+        .lock()
+        .unwrap_or_else(|cached| cached.into_inner())
+        .clone()
+}
+
+/// Split `gh api -i` stdout into status code, ETag, and body. Observed on this
+/// machine: `HTTP/2.0 200 OK`, one `Etag: W/"..."` header, a blank line, then
+/// JSON (`gh` keeps that layout even for errors, so anything else falls back
+/// to today's plain-body parse).
+fn split_verbose(out: &str) -> (Option<u16>, Option<String>, &str) {
+    let (head, body) = match out.find("\r\n\r\n") {
+        Some(at) => (&out[..at], &out[at + 4..]),
+        None => match out.find("\n\n") {
+            Some(at) => (&out[..at], &out[at + 2..]),
+            None => return (None, None, out),
+        },
+    };
+    let mut lines = head.lines();
+    let first = lines.next().unwrap_or("");
+    if !first.starts_with("HTTP/") {
+        return (None, None, out);
+    }
+    let status = first
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok());
+    let mut etag = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("etag") {
+            let value = value.trim();
+            if !value.is_empty() {
+                etag = Some(value.to_string());
+                break;
+            }
+        }
+    }
+    (status, etag, body)
+}
 
 fn num_of(value: &JsonValue, name: &str) -> Option<f64> {
     value.get(name)?.as_f64()
@@ -305,17 +354,43 @@ fn joined_output(out: &proc_win::ProcOutput) -> String {
 }
 
 /// The reader against a given `gh` binary, for tests and the live path.
+/// Conditional `GET` complies with GitHub's `private, max-age=60` directive: a
+/// `304` costs no `core` rate-limit quota, so the cached numbers are replayed
+/// with a fresh `observed_at` instead of spawning another full read.
 pub fn read_with(exe: &Path, now: DateTime<Utc>) -> Reading {
-    let out = match ProcRunner::new(exe, &["api", "copilot_internal/user"])
-        .timeout(COPILOT_TIMEOUT)
-        .run()
-    {
+    let previous = cached();
+    let conditional;
+    let mut args = vec!["api", "-i"];
+    if let Some((etag, _)) = &previous {
+        conditional = format!("If-None-Match: {etag}");
+        args.extend(["-H", conditional.as_str()]);
+    }
+    args.push("copilot_internal/user");
+    let out = match ProcRunner::new(exe, &args).timeout(COPILOT_TIMEOUT).run() {
         Ok(out) => out,
         Err(e) => return Reading::fail(format!("gh failed: {e}")),
     };
     if out.timed_out {
         return Reading::fail("gh didn't answer in time.");
     }
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (status, etag, body) = split_verbose(&stdout);
+    // gh 2.102 prints `HTTP/2.0 401 Unauthorized` for a revoked token; the
+    // old "not logged in" text check never matched it. gh owns this token and
+    // cannot renew it unattended, so this is a plain failure, not a renewal.
+    if status == Some(401) {
+        return Reading::fail("GitHub refused gh’s sign-in — run gh auth login to renew it.");
+    }
+    if status == Some(304) {
+        if let Some((_, mut reading)) = previous {
+            // The quota is unchanged: same numbers, fresh age.
+            reading.observed_at = Some(now);
+            return reading;
+        }
+    }
+    // Today's failure mapping runs on the whole output (headers included);
+    // the usage parse runs on the `-i` body, or the whole output when `gh`
+    // printed no headers (older fakes and plain `gh api`).
     let text = joined_output(&out);
     let lower = text.to_lowercase();
     if lower.contains("not logged in") || lower.contains("not authenticated") {
@@ -324,7 +399,21 @@ pub fn read_with(exe: &Path, now: DateTime<Utc>) -> Reading {
     if lower.contains("not found") && lower.contains("404") {
         return Reading::fail("This gh account has no Copilot.");
     }
-    parse_copilot(&text, now)
+    let parsed = if status.is_some() { body } else { &text };
+    let mut reading = parse_copilot(parsed, now);
+    if reading.ok() {
+        // Snapshots without a server timestamp still get an honest age.
+        if reading.observed_at.is_none() {
+            reading.observed_at = Some(now);
+        }
+        if let Some(etag) = etag {
+            ETAG_CACHE
+                .lock()
+                .unwrap_or_else(|cached| cached.into_inner())
+                .replace((etag, reading.clone()));
+        }
+    }
+    reading
 }
 
 pub struct CopilotReader;

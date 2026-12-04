@@ -1,5 +1,4 @@
-//! Agents & Watch: which agents the pill draws, how it draws them, and the
-//! Quota-Ready Watch switch.
+//! Agents & Watch: which agents the pill draws and the Quota-Ready Watch.
 
 use crate::model::quota::{agent_name, QUOTA_AGENT_IDS};
 use crate::model::settings::Settings;
@@ -7,47 +6,36 @@ use crate::model::settings::Settings;
 use super::{row, Control, Group};
 
 pub fn groups(settings: &Settings) -> Vec<Group> {
-    let hidden = settings.quota_hidden_agents.len();
-    let mut agents = vec![row(
-        "Hidden Agents",
-        if hidden == 0 {
-            format!("All {} agents are drawn", QUOTA_AGENT_IDS.len())
-        } else {
-            format!(
-                "{hidden} hidden: {}",
-                settings
-                    .quota_hidden_agents
-                    .iter()
-                    .map(|id| agent_name(id))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+    let hidden = settings.hidden_agents();
+    let agents = QUOTA_AGENT_IDS
+        .iter()
+        .map(|id| {
+            let id: &'static str = id;
+            // No per-row subtitle: the group title says it once.
+            row(
+                agent_name(id),
+                String::new(),
+                Control::AgentToggle {
+                    agent: id,
+                    visible: !hidden.iter().any(|hidden_id| hidden_id.as_str() == id),
+                },
             )
-        },
-        Control::Readout {
-            key: "bloom-quota-hidden-agents",
-            value: settings.quota_hidden_agents.join(", "),
-        },
-    )];
-    if settings.quota_hidden_agents.is_empty() {
-        agents[0].desc = format!(
-            "Every roster agent is drawn: {}",
-            QUOTA_AGENT_IDS
-                .iter()
-                .map(|id| agent_name(id))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
+        })
+        .collect::<Vec<_>>();
 
     vec![
         Group {
-            title: "Agents",
+            // One header line, not two: the tab already says Agents, so the
+            // group title carries the line the eleven subtitles repeated.
+            title: "Show in the pill",
+            caption: "",
             rows: agents,
         },
         Group {
             title: "Pill",
+            caption: "",
             rows: vec![row(
-                "Keep Popover Open",
+                "Keep popover open",
                 "Pin the Agent quota popover until it is dismissed",
                 Control::Toggle {
                     key: "bloom-quota-pinned",
@@ -57,8 +45,9 @@ pub fn groups(settings: &Settings) -> Vec<Group> {
         },
         Group {
             title: "Watch",
+            caption: "",
             rows: vec![row(
-                "Quota-Ready Watch",
+                "Quota-ready watch",
                 "Alert once when an agent's restricting windows are all below 100%",
                 Control::Toggle {
                     key: "bloom-quota-watch-enabled",

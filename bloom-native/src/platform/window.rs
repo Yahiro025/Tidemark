@@ -13,20 +13,23 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromWindow, SetWindowRgn,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, RGN_OR,
+    ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromWindow,
+    SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTONEAREST, RGN_OR,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
-    HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WM_DPICHANGED,
-    WM_MOUSEACTIVATE, WM_NCHITTEST, WM_STYLECHANGED, WS_CAPTION, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    FindWindowW, GetClientRect, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    LoadImageW, SendMessageW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV,
+    HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED,
+    MA_NOACTIVATE, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    WM_DPICHANGED, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SETICON, WM_STYLECHANGED, WS_CAPTION,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 /// `WM_MOUSELEAVE` is 0x02A3. `windows` 0.62 exports only the non-client
@@ -45,6 +48,9 @@ pub type PillHandle = HWND;
 static HIT: Mutex<Option<HitMap>> = Mutex::new(None);
 static STAMP: Mutex<Option<AdoptOptions>> = Mutex::new(None);
 static DPI_CHANGED: AtomicBool = AtomicBool::new(false);
+/// Set when `Shell_TrayWnd` has risen above the pill in the topmost z-order
+/// (for example after clicking the taskbar or opening Start).
+static RAISE_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// Set when the pointer leaves the pill HWND. GPUI's own leave handler only
 /// reports window hover to the app shell, so the pill needs its own signal.
 static POINTER_LEFT: AtomicBool = AtomicBool::new(false);
@@ -111,6 +117,37 @@ pub fn window_hwnd(window: &gpui::Window) -> Option<HWND> {
         RawWindowHandle::Win32(win) => Some(HWND(win.hwnd.get() as *mut _)),
         _ => None,
     }
+}
+
+pub(crate) fn set_app_icon(window: &gpui::Window) -> anyhow::Result<()> {
+    let hwnd = window_hwnd(window).ok_or(AdoptError::NoRawHandle)?;
+    unsafe {
+        let module = GetModuleHandleW(None)?;
+        // Resource 1 in tidemark.rc. MAKEINTRESOURCE passes that integer ID as the
+        // pointer value, so ptr::dangling (address 2) would load the wrong icon.
+        // Windows owns these shared icon handles.
+        let resource = PCWSTR(std::ptr::without_provenance(1));
+        for (kind, width, height) in [
+            (ICON_SMALL, SM_CXSMICON, SM_CYSMICON),
+            (ICON_BIG, SM_CXICON, SM_CYICON),
+        ] {
+            let icon = LoadImageW(
+                Some(module.into()),
+                resource,
+                IMAGE_ICON,
+                GetSystemMetrics(width),
+                GetSystemMetrics(height),
+                LR_SHARED,
+            )?;
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(kind as usize)),
+                Some(LPARAM(icon.0 as isize)),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn required_hwnd(window: &gpui::Window) -> Result<HWND, AdoptError> {
@@ -345,19 +382,115 @@ pub fn take_dpi_changed() -> bool {
     DPI_CHANGED.swap(false, Ordering::SeqCst)
 }
 
+/// True once after `Shell_TrayWnd` moved above the pill in z-order.
+pub fn take_raise_requested() -> bool {
+    RAISE_REQUESTED.swap(false, Ordering::SeqCst)
+}
+
+fn has_painted_hit() -> bool {
+    HIT.lock()
+        .ok()
+        .and_then(|hit| hit.as_ref().map(|map| !map.painted().is_empty()))
+        .unwrap_or(false)
+}
+
+/// True when `Shell_TrayWnd` sits above `hwnd` in the topmost band.
+pub fn is_behind_taskbar(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    unsafe {
+        let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) else {
+            return false;
+        };
+        if tray.is_invalid() || tray == hwnd {
+            return false;
+        }
+        // Walk upward in z-order from `hwnd`. Reaching `tray` proves the
+        // taskbar is painting over the pill.
+        let mut cursor = hwnd;
+        for _ in 0..128 {
+            let Ok(prev) = GetWindow(cursor, GW_HWNDPREV) else {
+                break;
+            };
+            if prev.is_invalid() || prev == cursor {
+                break;
+            }
+            if prev == tray {
+                return true;
+            }
+            cursor = prev;
+        }
+        false
+    }
+}
+
+/// Safe to call from the taskbar observer thread: wakes the UI thread only
+/// when the pill is visibly painted and has slipped behind `Shell_TrayWnd`.
+pub fn check_taskbar_zorder() {
+    if !has_painted_hit() {
+        return;
+    }
+    let hwnd = pill_hwnd();
+    if is_behind_taskbar(hwnd) {
+        RAISE_REQUESTED.store(true, Ordering::SeqCst);
+        crate::platform::wake::wake();
+    }
+}
+
+/// Re-asserts topmost z-order above `Shell_TrayWnd` without activating or
+/// changing visibility. Must be called on the UI thread that owns `hwnd`.
+pub fn raise_above_taskbar(hwnd: HWND) -> Result<(), AdoptError> {
+    if hwnd.is_invalid() {
+        return Ok(());
+    }
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        )?;
+    }
+    Ok(())
+}
+
 /// Moves and sizes the pill window. Placement is not an animation: the frame
 /// only changes on a display or DPI event, and the spring runs inside the
 /// render, not in the OS.
 pub fn place(hwnd: HWND, rect: Rect) -> Result<(), AdoptError> {
+    let mut frame = RECT::default();
+    let mut client = RECT::default();
+    // The render target needs the monitor's full client size. Windows keeps
+    // a border around the transparent GPUI window after caption removal, and
+    // the border is uneven (1 px top, 9 px bottom at 125%), so the client
+    // inset is read exactly instead of split in half.
+    let (inset_left, inset_top, frame_width, frame_height) = unsafe {
+        match (
+            GetWindowRect(hwnd, &mut frame).is_ok() && GetClientRect(hwnd, &mut client).is_ok(),
+            client_origin(hwnd),
+        ) {
+            (true, Some((cx, cy))) => (
+                (cx - frame.left).max(0),
+                (cy - frame.top).max(0),
+                (frame.right - frame.left - (client.right - client.left)).max(0),
+                (frame.bottom - frame.top - (client.bottom - client.top)).max(0),
+            ),
+            _ => (0, 0, 0, 0),
+        }
+    };
     unsafe {
         SetWindowPos(
             hwnd,
-            None,
-            rect.x.round() as i32,
-            rect.y.round() as i32,
-            rect.w.round().max(0.0) as i32,
-            rect.h.round().max(0.0) as i32,
-            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+            Some(HWND_TOPMOST),
+            rect.x.round() as i32 - inset_left,
+            rect.y.round() as i32 - inset_top,
+            rect.w.round().max(0.0) as i32 + frame_width,
+            rect.h.round().max(0.0) as i32 + frame_height,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER,
         )?;
     }
     // The region lives in window-local pixels, so a move invalidates it even
@@ -424,10 +557,64 @@ pub fn work_area(hwnd: HWND) -> Option<Rect> {
     }
 }
 
+/// Moves a normal window to the center of its monitor's work area, keeping
+/// its size. GPUI's `WindowBounds::centered` centers on the full monitor
+/// (`rcMonitor`), so a bottom taskbar leaves the window half a taskbar too
+/// low; every coordinate here is physical, so non-100% scales need no
+/// conversion. Best effort like [`begin_caption_drag`]: on failure the
+/// window stays where GPUI put it.
+pub fn center_on_work_area(hwnd: HWND) {
+    let (mut frame, mut info) = (
+        RECT::default(),
+        MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        },
+    );
+    let (x, y) = unsafe {
+        if GetWindowRect(hwnd, &mut frame).is_err() {
+            return;
+        }
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_invalid() || !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return;
+        }
+        centered_origin(frame, info.rcWork)
+    };
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+    }
+}
+
+/// Top-left that centers `window` inside `work`. Truncates toward zero, so
+/// an odd spare pixel lands one px high/left; negative (off-primary)
+/// coordinates pass through unchanged.
+fn centered_origin(window: RECT, work: RECT) -> (i32, i32) {
+    (
+        work.left + (work.right - work.left - (window.right - window.left)) / 2,
+        work.top + (work.bottom - work.top - (window.bottom - window.top)) / 2,
+    )
+}
+
 fn rect_from(rect: RECT) -> Option<Rect> {
     let w = (rect.right - rect.left) as f32;
     let h = (rect.bottom - rect.top) as f32;
     (w > 0.0 && h > 0.0).then(|| Rect::new(rect.left as f32, rect.top as f32, w, h))
+}
+
+/// Screen-space origin of GPUI's paint area. A window can have invisible
+/// non-client borders even when the taskbar overlay looks frameless.
+pub fn client_origin(hwnd: PillHandle) -> Option<(i32, i32)> {
+    let mut origin = POINT::default();
+    unsafe { ClientToScreen(hwnd, &mut origin).as_bool() }.then_some((origin.x, origin.y))
 }
 
 /// DPI scale of the pill window, 1.0 when the API returns nothing useful.
@@ -497,6 +684,24 @@ mod tests {
             window_local_rects(&painted, (-1920, 0)),
             vec![(20, 8, 360, 48)]
         );
+    }
+
+    #[test]
+    fn centered_origin_uses_the_work_area_not_the_full_monitor() {
+        // Measured 125% laptop: 694x568 window, 1536x912 work area, 48 px taskbar.
+        let window = RECT {
+            left: 421,
+            top: 196,
+            right: 1115,
+            bottom: 764,
+        };
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1536,
+            bottom: 912,
+        };
+        assert_eq!(centered_origin(window, work), (421, 172));
     }
 
     #[test]

@@ -812,6 +812,7 @@ dependencies = [
  "arboard",
  "arc-swap",
  "bloom-quota",
+ "embed-resource",
  "flume",
  "gpui",
  "image",

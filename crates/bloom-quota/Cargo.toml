@@ -30,17 +30,24 @@ aes-gcm = "0.10"
 base64 = "0.22"
 sha2 = "0.10"
 glob = "0.3"
+# ToolHelp: the local watch's process scan, which keeps a provider whose app is
+# running on its active heartbeat (ADR 0001).
 windows = { version = "0.62", features = [
   "Win32_Foundation",
   "Win32_Security",
   "Win32_Security_Cryptography",
   "Win32_Storage_FileSystem",
+  "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_IO",
   "Win32_System_JobObjects",
   "Win32_System_Memory",
   "Win32_System_Pipes",
+  "Win32_System_StationsAndDesktops",
   "Win32_System_Threading",
   "Win32_System_Console",
+  # CreateDesktopW is gated on Win32_Graphics_Gdi in the windows crate; the
+  # private desktop is what keeps a renewal-launched GUI app off the screen.
+  "Win32_Graphics_Gdi",
 ] }
 
 [dev-dependencies]

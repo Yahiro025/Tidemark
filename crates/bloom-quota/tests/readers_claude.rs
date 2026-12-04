@@ -24,7 +24,7 @@ use bloom_quota::claude_snapshot::{
     claude_snapshot_reading, record_claude_reading_snapshot,
 };
 use bloom_quota::claude_watch::{
-    claude_config_push, read_claude_credentials, watch_claude_config, ClaudeConfigOutcome,
+    claude_config_push, claude_statusline_push, read_claude_credentials, ClaudeConfigOutcome,
     ClaudeConfigWatch, CLAUDE_CONFIG_RETRIES,
 };
 use bloom_quota::model::{
@@ -331,6 +331,30 @@ fn claude_cached_usage_explains_unavailable_resets() {
 }
 
 #[test]
+fn expired_sign_in_fallback_keeps_the_renewal_signal() {
+    let env = TestEnv::new();
+    let now = fixed_now();
+    env.credentials("expired-token", now - chrono::Duration::minutes(1));
+    let config = format!(
+        "{{\"oauthAccount\":{{\"accountUuid\":\"same-account\"}},\"cachedUsageUtilization\":{{\"accountUuid\":\"same-account\",\"fetchedAtMs\":{},\"utilization\":{{\"five_hour\":{{\"utilization\":62,\"resets_at\":\"{}\"}},\"seven_day\":{{\"utilization\":51,\"resets_at\":\"{}\"}},\"cedar_ember\":null}}}}}}",
+        (now - chrono::Duration::hours(1)).timestamp_millis(),
+        (now + chrono::Duration::hours(1)).to_rfc3339(),
+        (now + chrono::Duration::hours(48)).to_rfc3339()
+    );
+    std::fs::write(env.config().join(".claude.json"), config).expect("config");
+    let reading = read_claude(now);
+    assert!(
+        reading.ok(),
+        "the cached usage should still show: {reading:?}"
+    );
+    assert!(
+        reading.sign_in_expired,
+        "a cached fallback must keep the renewal signal"
+    );
+    let _ = env;
+}
+
+#[test]
 fn claude_snapshot_is_scoped_by_config_and_session() {
     let mut env = TestEnv::new();
     let base = fixed_now();
@@ -542,7 +566,7 @@ fn claude_config_watch_retries_incomplete_write_then_waits_for_change() {
 }
 
 #[test]
-fn claude_config_watch_honors_visibility_and_stops() {
+fn claude_config_watch_honors_visibility() {
     let env = TestEnv::new();
     let now = fixed_now();
     let config = env.config();
@@ -567,11 +591,6 @@ fn claude_config_watch_honors_visibility_and_stops() {
     watch.tick(now);
     assert_eq!(changes.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert_eq!(poller.display("claude").0, bloom_quota::State::Waiting);
-
-    let (stop, stopped) = std::sync::mpsc::channel::<()>();
-    let thread = std::thread::spawn(move || watch_claude_config(poller, stopped));
-    drop(stop);
-    thread.join().expect("watch thread");
 }
 
 #[test]
@@ -745,4 +764,171 @@ fn claude_redacted_fixture_has_no_live_secret() {
         value["claudeAiOauth"]["accessToken"].as_str(),
         Some("REDACTED_TEST_TOKEN")
     );
+}
+
+#[test]
+fn claude_statusline_push_carries_verified_resets_and_fable() {
+    let env = TestEnv::new();
+    let now = fixed_now();
+    let history_at = now - chrono::Duration::minutes(10);
+    let snap_at = now - chrono::Duration::minutes(1);
+    env.credentials("token-push-a", now + chrono::Duration::hours(3));
+    let identity = claude_credential_identity(
+        &std::fs::read_to_string(env.config().join(".credentials.json")).expect("credentials"),
+    );
+    assert!(!identity.is_empty());
+    let mut history = verified_reading(history_at, 62.0);
+    history.details.push(Reading::percent_detail(
+        "Weekly · Fable",
+        57.0,
+        Some(history_at + chrono::Duration::hours(48)),
+    ));
+    assert!(record_claude_reset_history(&identity, &history, history_at));
+    assert!(capture_claude_snapshot(
+        &statusline_input("push-session", 37.0, 1794920400, 1795089600, 1000),
+        snap_at
+    ));
+    let push = claude_statusline_push(now).expect("push");
+    assert_eq!(push.used, Some(37.0));
+    assert_eq!(push.observed_at, Some(snap_at));
+    let credits = push.reset_credits.expect("credits");
+    assert_eq!(credits.status, ResetCreditStatus::Available);
+    assert_eq!(credits.observed_at, Some(history_at));
+    assert_eq!(credits.grants.len(), 1);
+    assert_eq!(credits.grants[0].count, 1);
+    let banked = push
+        .details
+        .iter()
+        .find(|detail| detail.label == "Banked resets")
+        .expect("Banked resets row");
+    assert_eq!(banked.value, "1 available");
+    let fable = push
+        .details
+        .iter()
+        .find(|detail| detail.label == "Weekly · Fable")
+        .expect("Fable row");
+    assert_eq!(fable.value, "57% used");
+    assert_eq!(
+        fable.reset_at,
+        Some(history_at + chrono::Duration::hours(48))
+    );
+
+    env.credentials("token-push-b", now + chrono::Duration::hours(3));
+    let push = claude_statusline_push(now).expect("push for the new sign-in");
+    assert_eq!(push.used, Some(37.0));
+    let credits = push.reset_credits.expect("credits");
+    assert_eq!(credits.status, ResetCreditStatus::Unavailable);
+    assert_eq!(
+        credits.reason,
+        "Banked resets have not been verified for this sign-in."
+    );
+    assert!(credits.grants.is_empty());
+    assert!(!push
+        .details
+        .iter()
+        .any(|detail| detail.label == "Banked resets"));
+    assert!(!push
+        .details
+        .iter()
+        .any(|detail| detail.label == "Weekly · Fable"));
+}
+
+#[tokio::test]
+async fn wiremock_claude_fallback_prefers_the_newest_local_usage() {
+    let now = fixed_now();
+    reset_backoff();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/oauth/usage"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "600")
+                .set_body_raw(b"{}".to_vec(), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    let endpoints = ClaudeEndpoints {
+        request: format!("{}/api/oauth/usage?cedar_ember=1", server.uri()),
+        backoff: format!("{}/api/oauth/usage", server.uri()),
+    };
+    let (fresh, history_wins) = tokio::task::spawn_blocking(move || {
+        let mut env = TestEnv::new();
+        // A fresh snapshot beats older verified history: the snapshot's usage
+        // wins, with the history's resets and Fable row riding along.
+        env.credentials("token-fallback", now + chrono::Duration::hours(3));
+        let identity = claude_credential_identity(
+            &std::fs::read_to_string(env.config().join(".credentials.json")).expect("credentials"),
+        );
+        let history_at = now - chrono::Duration::minutes(4);
+        let mut history = verified_reading(history_at, 62.0);
+        history.details.push(Reading::percent_detail(
+            "Weekly · Fable",
+            57.0,
+            Some(history_at + chrono::Duration::hours(48)),
+        ));
+        assert!(record_claude_reset_history(&identity, &history, history_at));
+        let snap_at = now - chrono::Duration::minutes(1);
+        assert!(capture_claude_snapshot(
+            &statusline_input("fresh-session", 37.0, 1794920400, 1795089600, 1000),
+            snap_at
+        ));
+        let fresh = read_claude_at(now, &endpoints);
+        // Newer verified history beats an older snapshot outright. The switched
+        // config dir is a new scope, so credentials go there, not `env.config()`.
+        let scope_dir = env.switch_config();
+        write_credentials(
+            &scope_dir,
+            "token-fallback",
+            now + chrono::Duration::hours(3),
+        );
+        let identity = claude_credential_identity(
+            &std::fs::read_to_string(scope_dir.join(".credentials.json")).expect("credentials"),
+        );
+        assert!(capture_claude_snapshot(
+            &statusline_input("stale-session", 41.0, 1794920400, 1795089600, 1000),
+            now - chrono::Duration::minutes(4)
+        ));
+        let history_at = now - chrono::Duration::minutes(1);
+        assert!(record_claude_reset_history(
+            &identity,
+            &verified_reading(history_at, 62.0),
+            history_at
+        ));
+        let history_wins = read_claude_at(now, &endpoints);
+        (fresh, history_wins)
+    })
+    .await
+    .expect("read task");
+    assert_eq!(fresh.used, Some(37.0));
+    assert_eq!(fresh.observed_at, Some(now - chrono::Duration::minutes(1)));
+    let credits = fresh.reset_credits.expect("credits");
+    assert_eq!(credits.status, ResetCreditStatus::Stale);
+    assert_eq!(credits.grants.len(), 1);
+    assert_eq!(
+        credits.observed_at,
+        Some(now - chrono::Duration::minutes(4))
+    );
+    assert!(
+        credits.reason.contains("limiting usage checks"),
+        "reason = {}",
+        credits.reason
+    );
+    assert!(fresh
+        .details
+        .iter()
+        .any(|detail| detail.label == "Weekly · Fable" && detail.value == "57% used"));
+    assert_eq!(history_wins.used, Some(62.0));
+    assert_eq!(
+        history_wins.observed_at,
+        Some(now - chrono::Duration::minutes(1))
+    );
+    let credits = history_wins.reset_credits.expect("credits");
+    assert_eq!(credits.status, ResetCreditStatus::Stale);
+    assert_eq!(credits.grants.len(), 1);
+    assert!(
+        credits.reason.contains("limiting usage checks"),
+        "reason = {}",
+        credits.reason
+    );
+    reset_backoff();
 }

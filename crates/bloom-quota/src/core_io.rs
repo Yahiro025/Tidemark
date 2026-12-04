@@ -18,6 +18,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use chrono::{DateTime, Utc};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, GENERIC_READ, HANDLE,
@@ -284,6 +287,25 @@ fn utf16_lossy(bytes: &[u8], little_endian: bool) -> String {
 /// Read a file as text, with the BOM rules above.
 pub fn read_text_file(path: &Path) -> io::Result<String> {
     Ok(text_of(&share_read_file(path)?))
+}
+
+/// Whether a JWT access token's payload `exp` is within 60 s of `now`, the
+/// margin that lets the renewal wrapper act before the next request is
+/// guaranteed to be refused. A token that is not a decodable JWT proves
+/// nothing, so it is not called expired.
+pub fn jwt_expired(token: &str, now: DateTime<Utc>) -> bool {
+    let Some(payload) = token.split('.').nth(1) else {
+        return false;
+    };
+    let Ok(bytes) = URL_SAFE_NO_PAD.decode(payload) else {
+        return false;
+    };
+    let Ok(root) = parse_json(&text_of(&bytes)) else {
+        return false;
+    };
+    root.get("exp")
+        .and_then(JsonValue::as_f64)
+        .is_some_and(|exp| exp <= (now.timestamp() + 60) as f64)
 }
 
 // MARK: JSON
@@ -686,6 +708,33 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Instant;
+
+    #[test]
+    fn jwt_expiry_needs_a_decodable_payload() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        use chrono::{TimeZone, Utc};
+        let now = Utc.with_ymd_and_hms(2026, 11, 15, 1, 30, 0).unwrap();
+        let jwt = |payload: &str| {
+            format!(
+                "{}.{}.x",
+                URL_SAFE_NO_PAD.encode(b"{\"alg\":\"none\"}"),
+                URL_SAFE_NO_PAD.encode(payload)
+            )
+        };
+        assert!(jwt_expired(&jwt(r#"{"exp":1700000000}"#), now));
+        assert!(jwt_expired(
+            &jwt(&format!(r#"{{"exp":{}}}"#, now.timestamp() + 59)),
+            now
+        ));
+        assert!(!jwt_expired(
+            &jwt(&format!(r#"{{"exp":{}}}"#, now.timestamp() + 61)),
+            now
+        ));
+        for not_a_jwt in ["", "synthetic-token", "a.b", "a.!!!!.c", "a.b.c"] {
+            assert!(!jwt_expired(not_a_jwt, now), "{not_a_jwt}");
+        }
+    }
 
     #[test]
     fn share_open_allows_rename_while_streaming() {

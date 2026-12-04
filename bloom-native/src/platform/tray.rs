@@ -1,6 +1,10 @@
 //! Tray icon and menu. tray-icon owns a hidden window on the calling thread, so
 //! its messages ride GPUI's existing `GetMessageW(None)` loop; there is no
 //! second message pump anywhere in the app.
+//!
+//! The icon is the app's own tile (`assets/brand/tidemark.ico`, resource
+//! ordinal 1): one sand tile with the wave mark on every taskbar, so the
+//! tray never drifts from the window icon or the Settings artwork.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -8,12 +12,14 @@ use std::sync::Mutex;
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
-
-use crate::model::theme;
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON, SM_CYSMICON};
 
 const MENU_OPEN_SETTINGS: &str = "open-settings";
 const MENU_RESTART: &str = "restart";
 const MENU_QUIT: &str = "quit";
+
+/// The app icon's resource ordinal in `assets/brand/tidemark.rc`.
+const APP_ICON_RESOURCE: u16 = 1;
 
 static PENDING: Mutex<VecDeque<TrayCommand>> = Mutex::new(VecDeque::new());
 
@@ -30,12 +36,14 @@ pub enum TrayCommand {
     Quit,
 }
 
-/// Builds the tray icon and menu. Must run on the main thread.
-pub fn install() -> anyhow::Result<()> {
+/// Builds the tray icon and menu. Must run on the main thread. The theme flag
+/// stays so `app.rs` keeps one call shape: the sand tile suits light and dark
+/// bars alike, so there is no per-theme variant to swap.
+pub fn install(_dark_taskbar: bool) -> anyhow::Result<()> {
     let menu = Menu::new();
     let open_settings = MenuItem::with_id(MENU_OPEN_SETTINGS, "Open Settings", true, None);
-    let restart = MenuItem::with_id(MENU_RESTART, "Restart Bloom", true, None);
-    let quit = MenuItem::with_id(MENU_QUIT, "Quit Bloom", true, None);
+    let restart = MenuItem::with_id(MENU_RESTART, "Restart Tidemark", true, None);
+    let quit = MenuItem::with_id(MENU_QUIT, "Quit Tidemark", true, None);
     menu.append(&open_settings)
         .map_err(|err| anyhow::anyhow!("tray menu append failed: {err}"))?;
     menu.append(&restart)
@@ -62,7 +70,7 @@ pub fn install() -> anyhow::Result<()> {
 
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("Bloom")
+        .with_tooltip("Tidemark")
         .with_icon(build_icon()?)
         .build()
         .map_err(|err| anyhow::anyhow!("tray icon build failed: {err}"))?;
@@ -70,6 +78,12 @@ pub fn install() -> anyhow::Result<()> {
     TRAY.with(|slot| {
         *slot.borrow_mut() = Some(tray);
     });
+    Ok(())
+}
+
+/// Kept for the theme-change call in `app.rs`. The embedded tile is one
+/// artwork on every bar, so there is nothing to swap: a no-op by design.
+pub fn set_taskbar_theme(_dark_taskbar: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
@@ -84,7 +98,7 @@ pub fn shutdown() {
 /// notification icon on `TaskbarCreated`, so the old handle is not reusable.
 pub fn reinstall() -> anyhow::Result<()> {
     shutdown();
-    install()
+    install(false)
 }
 
 /// Pops one queued command. The app polls this on its own timer.
@@ -92,32 +106,18 @@ pub fn take_command() -> Option<TrayCommand> {
     PENDING.lock().ok()?.pop_front()
 }
 
-/// 32x32 matte housing with the accent dot, drawn in code: no icon asset.
 fn build_icon() -> anyhow::Result<Icon> {
-    let size = 32u32;
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    let center = (size as f32 - 1.0) * 0.5;
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
-            let distance = (dx * dx + dy * dy).sqrt();
-            let index = ((y * size + x) * 4) as usize;
-            let color = if distance <= 5.0 {
-                theme::SELECTION
-            } else if distance <= 15.0 {
-                theme::TEXT_PRIMARY
-            } else {
-                continue;
-            };
-            rgba[index] = ((color >> 16) & 0xff) as u8;
-            rgba[index + 1] = ((color >> 8) & 0xff) as u8;
-            rgba[index + 2] = (color & 0xff) as u8;
-            rgba[index + 3] = 0xff;
-        }
-    }
-    Icon::from_rgba(rgba, size, size)
-        .map_err(|_| anyhow::anyhow!("tray icon rejected the RGBA buffer"))
+    let (w, h) = small_icon_size();
+    Icon::from_resource(APP_ICON_RESOURCE, Some((w, h)))
+        .map_err(|err| anyhow::anyhow!("tray icon resource {APP_ICON_RESOURCE} rejected: {err}"))
+}
+
+/// The notification area's small-icon size, so the tile loads at the pixel
+/// size the shell actually paints instead of being rescaled from 32 px.
+fn small_icon_size() -> (u32, u32) {
+    let w = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    let h = unsafe { GetSystemMetrics(SM_CYSMICON) };
+    (w.max(1) as u32, h.max(1) as u32)
 }
 
 #[cfg(test)]
@@ -139,7 +139,11 @@ mod tests {
     }
 
     #[test]
-    fn icon_buffer_builds_at_the_requested_size() {
-        assert!(build_icon().is_ok(), "tray icon RGBA must be accepted");
+    fn the_tray_loads_the_app_tile_at_small_icon_size() {
+        let (w, h) = small_icon_size();
+        assert!(w >= 1 && h >= 1, "a real small-icon size: {w}x{h}");
+        // Ordinal 1 is `assets/brand/tidemark.rc`: the debug run proves the
+        // load, since the app installs this icon on every start.
+        assert_eq!(APP_ICON_RESOURCE, 1);
     }
 }

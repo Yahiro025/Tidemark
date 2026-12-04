@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Tidemark"><defs><linearGradient id="t" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#F7F4EF"/><stop offset="1" stop-color="#DDD6CD"/></linearGradient></defs>
+<rect x="8" y="8" width="240" height="240" rx="56" fill="url(#t)"/>
+<rect x="8.75" y="8.75" width="238.5" height="238.5" rx="55.25" fill="none" stroke="#000" stroke-opacity="0.12" stroke-width="1.5"/>
+<g transform="translate(128 126) scale(0.8) translate(-187 -63)"><defs>
+<linearGradient id="ic" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#B9CCD6"/><stop offset="1" stop-color="#8BA8B6"/></linearGradient>
+<linearGradient id="is" x1="0" y1="0" x2="1" y2="0.6"><stop offset="0" stop-color="#6E818D"/><stop offset="1" stop-color="#3F4A53"/></linearGradient>
+</defs><path d="M150 53C188 46 204 9 238 7C279 5 304 40 327 71C286 57 216 53 150 53Z" fill="url(#ic)"/><path d="M46 75C104 60 168 57 226 64C258 68 282 72 304 79C290 101 254 119 212 117C152 113 104 88 46 75Z" fill="url(#is)"/></g></svg>

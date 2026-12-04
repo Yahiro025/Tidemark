@@ -6,6 +6,9 @@
 //! - `--replay-fixture PATH` (or `BLOOM_QUOTA_REPLAY_FIXTURE`) feeds captured Go
 //!   readings, so parity runs before any reader is ported.
 //! - The five Claude hook flags dispatch to the P13 stubs.
+//! - `--antigravity-statusline` snapshots agy's status-line quota buckets and
+//!   relays the user's original statusLine renderer.
+//! - `--install-antigravity-feed` points agy's `statusLine` at this exe.
 //!
 //! This is a console binary: no `windows_subsystem`, so a parent that sets
 //! `CREATE_NO_WINDOW` gets readable pipes and no window flash.
@@ -23,7 +26,7 @@ use bloom_quota::readers::default_readers;
 use bloom_quota::replay::ReplayFixture;
 use bloom_quota::roster::ITEM_ALL;
 use bloom_quota::schedule::{visibility_on, Poller, Visibility};
-use bloom_quota::{core_io, hooks_activity, hooks_statusline};
+use bloom_quota::{antigravity_feed, core_io, hooks_activity, hooks_statusline};
 
 fn main() {
     std::process::exit(run());
@@ -50,6 +53,8 @@ fn run() -> i32 {
             "--claude-activity-bridge" => return hooks_activity::run_activity_bridge(),
             "--install-claude-activity" => return hooks_activity::install_claude_activity(),
             "--uninstall-claude-activity" => return hooks_activity::uninstall_claude_activity(),
+            "--antigravity-statusline" => return antigravity_feed::run_antigravity_statusline(),
+            "--install-antigravity-feed" => return antigravity_feed::install_antigravity_feed(),
             other => {
                 eprintln!("agentquota: unknown flag {other}");
                 return 2;
@@ -100,7 +105,7 @@ fn print_once(fixture: Option<&ReplayFixture>) -> i32 {
             .unwrap_or(if failed { 1 } else { 0 });
     }
     for reader in default_readers() {
-        let reading = reader.read(Utc::now());
+        let reading = bloom_quota::renew::read_renewing(reader.as_ref(), Utc::now());
         let used = match reading.used {
             Some(used) => format!("{}%", custom(used, 0)),
             None => {
@@ -153,7 +158,9 @@ fn run_service(fixture: Option<ReplayFixture>) -> i32 {
                     readers
                         .iter()
                         .find(|reader| reader.id() == id)
-                        .map(|reader| reader.read(Utc::now()))
+                        .map(|reader| {
+                            bloom_quota::renew::read_renewing(reader.as_ref(), Utc::now())
+                        })
                         .unwrap_or_else(|| Reading::fail("Unknown quota agent."))
                 },
                 visibility_on(&visible),
@@ -163,11 +170,10 @@ fn run_service(fixture: Option<ReplayFixture>) -> i32 {
     };
     let service = Service::with_visibility(Arc::clone(&poller), visible);
 
-    // A live session follows both Claude wake sources: the config cache is
-    // watched by stat and a status-line write signals the named event. Replay
-    // reads are frozen, so a watcher would only add host noise there.
-    let watchers =
-        live.then(|| bloom_quota::claude_watch::start_claude_watchers(Arc::clone(&poller)));
+    // A live session runs the local watch: provider files and the status-line
+    // relays push readings, and its tick starts whatever is due. Replay reads
+    // are frozen, so a watch would only add host noise there.
+    let watchers = live.then(|| bloom_quota::local_watch::start_local_watch(Arc::clone(&poller)));
 
     let (stop, stopped) = std::sync::mpsc::channel::<()>();
     let ticker = {

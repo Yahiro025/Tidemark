@@ -26,12 +26,13 @@ use gpui::{
 
 use crate::model::geometry::Rect;
 use crate::model::quota::{
-    agent_arcs, detail_rows, evaluate_quota_watches, visible_agents, QuotaAgent, QuotaArcs,
-    QuotaInstant, QuotaSnapshot, QuotaState, QuotaWatchEntry, QuotaWatchStatus, ResetClockMode,
+    agent_arcs, detail_rows, evaluate_quota_watches, taskbar_inline_limits, visible_agents,
+    whole_percent, QuotaAgent, QuotaArcs, QuotaInstant, QuotaSnapshot, QuotaState, QuotaWatchEntry,
+    QuotaWatchStatus, ResetClockMode,
 };
 use crate::model::taskbar::{
-    strip_layout, taskbar_idle_hidden, Alignment, Interaction, Orientation, PopupSide,
-    TaskbarHostSnapshot,
+    fit_taskbar_stack, strip_layout, taskbar_idle_hidden, Alignment, Interaction, Orientation,
+    PopupSide, StackFit, StackStage, TaskbarHostSnapshot, TASKBAR_MORE_HEIGHT, TASKBAR_ROW_HEIGHT,
 };
 use crate::model::theme;
 use crate::ui::assets::INTER_FAMILY;
@@ -42,8 +43,9 @@ pub const PILL_TITLE: &str = "Agent quota";
 
 /// The popover's logical width. Wide enough that `Antigravity` and
 /// `Command Code` fit their label column, and that a main row's percent, its
-/// reset and a hero row's `resets 4 Dec 4:00 AM` never touch each other.
-pub const POPOVER_W: f32 = 412.0;
+/// reset and a hero row's `resets 5 Dec 10:46 AM` never touch each other or
+/// clip.
+pub const POPOVER_W: f32 = 428.0;
 
 /// The popover's maximum height before content is clipped. Tall enough for the
 /// Antigravity group header plus the watch stage without trimming either.
@@ -55,20 +57,21 @@ pub const POPOVER_GAP: f32 = 8.0;
 // The popover's own vertical rhythm. Every block below is painted at exactly
 // this height, and `popover_height` sums the same numbers, so the card the
 // window publishes and the card the painter fills are one measurement.
-const HEADER_H: f32 = 42.0;
-const ROW_H: f32 = 34.0;
+const HEADER_H: f32 = 46.0;
+const ROW_H: f32 = 36.0;
 const ROW_GAP: f32 = 2.0;
+/// The collapsed list's `+N more` affordance: one muted line under the
+/// selected row. The height model counts exactly this, so the painter and
+/// the published region agree on the collapsed card.
+pub(crate) const MORE_H: f32 = 22.0;
 const LIST_PAD: f32 = 4.0; // top and bottom
-const HERO_MARGIN: f32 = 10.0;
+const HERO_MARGIN: f32 = 8.0;
 const HERO_PAD_Y: f32 = 14.0;
-// The hero head holds a 13 pt name line over a 34 pt odometer, so it is
-// taller than the 44 px the first port assumed; the number was overrunning
-// into the breakdown divider.
-const HERO_HEAD_H: f32 = 66.0;
+const HERO_HEAD_H: f32 = 52.0;
 const HERO_ROWS_MT: f32 = 12.0;
 const HERO_ROWS_PT: f32 = 10.0;
 const HERO_DIVIDER: f32 = 1.0;
-const METRIC_H: f32 = 16.0;
+const METRIC_H: f32 = 18.0;
 const METRIC_GAP: f32 = 6.0;
 /// One grouped metric's muted group name above its short window rows.
 const GROUP_HEAD_H: f32 = 16.0;
@@ -90,18 +93,23 @@ const BANKED_CHARS: usize = 44;
 const ERR_CHARS: usize = 46;
 const WATCH_MARGIN: f32 = 6.0;
 const WATCH_ROW_H: f32 = 36.0;
-const FOOTER_MARGIN: f32 = 10.0;
+const FOOTER_MARGIN: f32 = 4.0;
 const FOOTER_DIVIDER: f32 = 1.0;
 const FOOTER_PAD_TOP: f32 = 8.0;
-const FOOTER_PAD_BOTTOM: f32 = 2.0;
-const FOOTER_H: f32 = 24.0;
+const FOOTER_PAD_BOTTOM: f32 = 6.0;
+const FOOTER_H: f32 = 28.0;
 
 /// Width reserved inside the pill so one hovered mark expands inline without
-/// moving the outer window or the published region. The revealed readout is
-/// exactly this wide, so the reserve and its readout cannot disagree.
+/// moving the outer window or the published region. This is the widest a
+/// readout gets (two columns); narrower readouts reserve only their own
+/// width, so the capsule hugs the numbers.
 pub const TASKBAR_EXPAND_RESERVE: f32 = 128.0;
-/// One resting mark's width: the reference's `42px` target.
-pub const SEGMENT_W: f32 = 42.0;
+/// One readout column plus divider, gap and pad, with room to spare: "100%"
+/// at 18 px semibold under its longest label ("5 hours" at 10 px medium).
+/// A fixed full reserve left a one-column readout swimming in blank space.
+pub const READOUT_SINGLE_COLUMN_RESERVE: f32 = 76.0;
+/// One resting mark's width: the reference's `36px` target.
+pub const SEGMENT_W: f32 = theme::SEGMENT_MIN_W;
 /// The capsule's own horizontal padding: `padding: 0 4px`.
 pub const PILL_PAD_X: f32 = 4.0;
 /// The folded-counter segment.
@@ -129,10 +137,20 @@ impl RingPalette {
         }
     }
 
+    /// A failed mark's quiet track: dim stone, never a usage band. A failed
+    /// agent paints no fills, so a red full track read as high consumption;
+    /// the stone track plus the pill's small error dot cannot.
+    pub fn failed() -> Self {
+        Self {
+            track: alpha(theme::BRAND_STONE, 0.85),
+            ..Self::light()
+        }
+    }
+
     pub fn dark() -> Self {
         Self {
             track: alpha(0xffffff, theme::CARD_DARK_TRACK_ALPHA),
-            green: theme::DARK_GREEN,
+            green: theme::DARK_OK,
             amber: theme::DARK_AMBER,
             red: theme::DARK_RED,
         }
@@ -164,6 +182,9 @@ pub type StateHook = Rc<dyn Fn(&PillState)>;
 #[derive(Default, Clone)]
 pub struct PillHooks {
     pub on_refresh: Option<ViewHook>,
+    /// Fired when the popover opens, so the app can re-read stale providers.
+    /// Floor-guarded by the poller: opening the popover never forces a read.
+    pub on_popover_open: Option<Rc<dyn Fn()>>,
     pub on_toggle_pin: Option<FlagHook>,
     pub on_open_settings: Option<ViewHook>,
     /// Called after every state change, so the parked action loop wakes and
@@ -183,6 +204,11 @@ pub struct PillState {
     pub hidden: Vec<String>,
     pub host: TaskbarHostSnapshot,
     pub expanded: bool,
+    /// The agent list's own disclosure: collapsed to the selected row plus a
+    /// `+N more` strip until the pointer hovers the list, expanded to the
+    /// full flat roster after. The card height glides between the two; rows
+    /// swap instantly, never staggered.
+    pub list_expanded: bool,
     pub interaction: Interaction,
     pub pinned: bool,
     pub clock_mode: ResetClockMode,
@@ -201,31 +227,30 @@ pub struct PillState {
     pub capsule_id: Option<String>,
     /// 0..1 capsule expansion.
     pub hover_t: Tween,
+    /// Readouts folding away because the pointer moved on to another mark.
+    /// Each one closes on the same spring, over the same run, that opens the
+    /// new readout, so the two hand the width over instead of swapping it in
+    /// one frame. Restarted together, they never sum past one reserve.
+    pub leaving: Vec<(String, Tween)>,
     /// 0..1 popover fade and slide. Rises on enter, tucks on exit.
     pub open_t: Tween,
+    /// The selected mark's visible index, gliding between taskbar icons.
+    pub selected_bar_t: Tween,
+    /// The popover card's animated height, so a taller or shorter agent glides
+    /// instead of teleporting while the card is bottom-anchored.
+    pub card_h_t: Tween,
     /// 0..1 ring sweep from the previous reading to the new one.
     pub fill_t: Tween,
-    /// The value the odometer rolls from.
-    pub counter_from: u32,
-    pub counter_t: Tween,
-    pub counter_value: u32,
-    /// The hero ring's own sweep between two agents' arcs.
-    pub hero_prev_arcs: QuotaArcs,
-    pub hero_arc_t: Tween,
-    /// The hero LED meter's sweep between two agents' reading sets.
-    pub hero_prev_rows: Vec<f64>,
-    pub hero_meter_t: Tween,
+    /// The hero's used percentage, rolled one digit at a time. It runs on the
+    /// ticker's own clock, outlasting the ring sweep so the digits settle
+    /// after the ring lands.
+    pub ticker_t: Tween,
     /// Arc values from the previous snapshot, so a ring sweeps from them.
     pub previous_arcs: Vec<(String, QuotaArcs)>,
     /// The control under the pointer button right now, by id.
     pub pressed_id: Option<String>,
-    /// The row the shared hover highlight is on, where it sits, and how solid.
-    pub hovered_row_id: Option<String>,
-    pub row_hover_y: Tween,
-    pub row_hover_alpha: Tween,
-    /// 0..1 watch-stage slide, with its direction: `+1` in, `-1` back out.
+    /// Watch disclosure, from the collapsed row to the open controls.
     pub watch_stage_t: Tween,
-    pub watch_stage_dir: f32,
     pub watches: HashMap<String, QuotaWatchEntry>,
     pub watch_enabled: bool,
     pub watch_stage_open: bool,
@@ -243,6 +268,7 @@ impl Default for PillState {
             hidden: Vec::new(),
             host: TaskbarHostSnapshot::default(),
             expanded: false,
+            list_expanded: false,
             interaction: Interaction::None,
             pinned: false,
             clock_mode: ResetClockMode::Countdown,
@@ -252,22 +278,15 @@ impl Default for PillState {
             hovered_id: None,
             capsule_id: None,
             hover_t: Tween::settled(0.0),
+            leaving: Vec::new(),
             open_t: Tween::settled(0.0),
+            selected_bar_t: Tween::settled(0.0),
+            card_h_t: Tween::settled(0.0),
             fill_t: Tween::settled(1.0),
-            counter_from: 0,
-            counter_t: Tween::settled(0.0),
-            counter_value: 0,
-            hero_prev_arcs: QuotaArcs::default(),
-            hero_arc_t: Tween::settled(1.0),
-            hero_prev_rows: Vec::new(),
-            hero_meter_t: Tween::settled(1.0),
+            ticker_t: Tween::settled(0.0),
             previous_arcs: Vec::new(),
             pressed_id: None,
-            hovered_row_id: None,
-            row_hover_y: Tween::settled(0.0),
-            row_hover_alpha: Tween::settled(0.0),
-            watch_stage_t: Tween::settled(1.0),
-            watch_stage_dir: 1.0,
+            watch_stage_t: Tween::settled(0.0),
             watches: HashMap::new(),
             watch_enabled: false,
             watch_stage_open: false,
@@ -280,11 +299,15 @@ impl Default for PillState {
 
 impl PillState {
     pub fn from_snapshot(snapshot: &QuotaSnapshot) -> Self {
-        Self {
+        let mut state = Self {
             agents: snapshot.readings.clone(),
             selected_id: snapshot.readings.first().map(|agent| agent.id.clone()),
             ..Self::default()
-        }
+        };
+        // The first frame shows the reading itself: a popover opened later must
+        // never roll up from zero.
+        state.sync_ticker(false);
+        state
     }
 
     /// The readings the pill draws, in roster order minus the hidden ids.
@@ -307,6 +330,33 @@ impl PillState {
     /// The agent currently painted in the dark hero card.
     pub fn inspected(&self) -> Option<&QuotaAgent> {
         self.selected()
+    }
+
+    /// The percentage the dark hero prints, or `None` while the reading is
+    /// waiting or failed and the card shows its caption instead.
+    pub fn hero_percent(&self) -> Option<f64> {
+        let agent = self.inspected()?;
+        matches!(agent.state, QuotaState::Ok | QuotaState::Stale)
+            .then(|| agent.used_percent())
+            .flatten()
+    }
+
+    /// Points the hero odometer at the selected agent's reading. `animate`
+    /// starts a roll from the painted value; a fresh open and the first frame
+    /// land on the number instead, so an entrance never counts up from zero.
+    fn sync_ticker(&mut self, animate: bool) {
+        match self.hero_percent().map(whole_percent) {
+            Some(target) => self.ticker_t.to_curve(
+                target as f32,
+                self.now_ms,
+                feel().ticker_ms,
+                Curve::EaseOut,
+                animate && self.motion(),
+            ),
+            // Waiting, failed, or no agent: the card prints its own caption,
+            // so the reel rests at zero until a reading arrives.
+            None => self.ticker_t = Tween::settled(0.0),
+        }
     }
 
     /// The agent after the current selection, wrapping over the visible set.
@@ -342,19 +392,17 @@ impl PillState {
         !self.reduced_motion
     }
 
-    /// True while a tween or the refresh spin still needs frames.
+    /// True while a tween or a visible refresh indicator needs frames.
     pub fn animating(&self) -> bool {
         self.hover_t.active(self.now_ms)
+            || self.leaving.iter().any(|(_, t)| t.active(self.now_ms))
             || self.fill_t.active(self.now_ms)
-            || self.counter_t.active(self.now_ms)
+            || self.ticker_t.active(self.now_ms)
             || self.open_t.active(self.now_ms)
-            || self.hero_arc_t.active(self.now_ms)
-            || self.hero_meter_t.active(self.now_ms)
-            || self.row_hover_y.active(self.now_ms)
-            || self.row_hover_alpha.active(self.now_ms)
+            || self.selected_bar_t.active(self.now_ms)
+            || self.card_h_t.active(self.now_ms)
             || self.watch_stage_t.active(self.now_ms)
-            || self.refreshing()
-            || self.any_busy()
+            || (self.popover_visible() && self.motion() && (self.refreshing() || self.any_busy()))
     }
 
     /// The popover has to stay mounted while it fades out, not only while it is
@@ -368,6 +416,71 @@ impl PillState {
     /// capsule open after its close has settled.
     pub fn hover_capsule_active(&self) -> bool {
         self.hover_t.value(self.now_ms) > 0.01
+    }
+
+    /// Any readout still painted: the open one, or one handing its width to
+    /// the next mark. The pill keeps its reserve for as long as this holds.
+    pub fn readout_active(&self) -> bool {
+        self.hover_capsule_active()
+            || self
+                .leaving
+                .iter()
+                .any(|(_, t)| t.value(self.now_ms) > 0.01)
+    }
+
+    /// How far `id`'s own readout is open: the entering mark follows
+    /// `hover_t`, a mark that was just left follows its folding tween.
+    pub fn expand_of(&self, id: &str) -> f32 {
+        if self.capsule_id() == Some(id) {
+            return expand_for(self);
+        }
+        if self.reduced_motion {
+            return 0.0;
+        }
+        self.leaving
+            .iter()
+            .find(|(leaving, _)| leaving == id)
+            .map_or(0.0, |(_, t)| t.value(self.now_ms).clamp(0.0, 1.0))
+    }
+
+    /// Moving from one mark to another: the open readout folds while the new
+    /// one unfolds, both on the reveal spring over the same run. Every folding
+    /// readout restarts from its painted value at this instant, so with one
+    /// shared curve the shares always sum to at most one reserve and the
+    /// published region never has to grow mid-handoff.
+    pub fn hand_over_readout(&mut self, next: Option<&str>, run_ms: i64) {
+        let now = self.now_ms;
+        let fold = |value: f32| {
+            let mut tween = Tween::settled(value);
+            tween.to_curve(0.0, now, run_ms, Curve::Spring, true);
+            tween
+        };
+        self.leaving.retain(|(_, t)| t.value(now) > 0.01);
+        let Some(next) = next else {
+            return;
+        };
+        let previous = self.capsule_id().map(str::to_string);
+        if previous.as_deref() == Some(next) {
+            // Back onto the mark that is already open or closing: its own
+            // tween simply turns around.
+            return;
+        }
+        // A mark the pointer just left and came back to resumes from where
+        // its fold had reached instead of starting from shut.
+        let incoming = match self.leaving.iter().position(|(id, _)| id == next) {
+            Some(index) => self.leaving.remove(index).1.value(now),
+            None => 0.0,
+        };
+        for (_, tween) in &mut self.leaving {
+            *tween = fold(tween.value(now));
+        }
+        let outgoing = self.hover_t.value(now).clamp(0.0, 1.0);
+        if let Some(previous) = previous {
+            if outgoing > 0.01 {
+                self.leaving.push((previous, fold(outgoing)));
+            }
+        }
+        self.hover_t = Tween::settled(incoming.clamp(0.0, 1.0));
     }
 
     /// The mark whose readout is painted: the hovered one, or the one whose
@@ -390,15 +503,6 @@ impl PillState {
         self.visible().iter().any(|agent| agent.busy)
     }
 
-    /// The hero card's headline percentage: the selected agent's own reading.
-    pub fn hero_percent(&self) -> Option<f64> {
-        let agent = self.inspected()?;
-        match agent.state {
-            QuotaState::Ok | QuotaState::Stale => agent.used_percent(),
-            _ => None,
-        }
-    }
-
     /// The arcs the pill paints for `agent`, swept from the previous reading.
     pub fn swept_arcs(&self, agent: &QuotaAgent) -> QuotaArcs {
         let target = agent_arcs(agent);
@@ -412,62 +516,110 @@ impl PillState {
         lerp_arcs(from, target, t)
     }
 
-    /// The arcs the hero card paints: swept from the agent that was on screen a
-    /// moment ago, so switching agents glides the ring instead of replacing it.
-    pub fn hero_arcs(&self) -> QuotaArcs {
-        let Some(agent) = self.inspected() else {
-            return QuotaArcs::default();
-        };
-        lerp_arcs(
-            self.hero_prev_arcs,
-            agent_arcs(agent),
-            self.hero_arc_t.value(self.now_ms),
-        )
+    /// The selected mark's visible index, which `selected_bar_t` animates.
+    pub fn selected_mark_index(&self) -> f32 {
+        let visible = self.visible();
+        let index = self
+            .selected_id
+            .as_deref()
+            .and_then(|id| visible.iter().position(|agent| agent.id == id))
+            .unwrap_or(0);
+        index as f32
     }
 
-    /// One row's percentage as the hero paints it during a meter sweep.
-    pub fn hero_row_percent(&self, index: usize, target: f64) -> f64 {
-        let from = self.hero_prev_rows.get(index).copied().unwrap_or(target);
-        let t = self.hero_meter_t.value(self.now_ms);
-        from + (target - from) * f64::from(t)
+    /// Re-anchors the underline at the selection without travel. A refolded or
+    /// reordered mark set has no meaningful previous index to glide from.
+    fn snap_selected_bar(&mut self) {
+        let index = self.selected_mark_index();
+        self.selected_bar_t = Tween::settled(index);
     }
 
-    /// Where the shared row highlight sits, and how solid it is right now.
-    pub fn row_hover(&self) -> (f32, f32) {
-        (
-            self.row_hover_y.value(self.now_ms),
-            self.row_hover_alpha.value(self.now_ms).clamp(0.0, 1.0),
-        )
+    /// Glides the underline from the mark it is under now to the new one.
+    fn glide_selected_bar(&mut self) {
+        let target = self.selected_mark_index();
+        self.selected_bar_t.to_curve(
+            target,
+            self.now_ms,
+            feel().row_glide_ms,
+            Curve::EaseOut,
+            self.motion(),
+        );
     }
 
-    /// The watch stage's 0..1 slide and the direction it travels from.
-    pub fn watch_stage(&self) -> (f32, f32) {
-        (
-            self.watch_stage_t.value(self.now_ms).clamp(0.0, 1.0),
-            self.watch_stage_dir,
-        )
-    }
-
-    /// The stage stays mounted through its exit, so `Back` slides and fades out
-    /// instead of vanishing on frame one.
-    pub fn watch_stage_visible(&self) -> bool {
-        self.watch_stage_open
-            || (self.watch_stage_dir < 0.0 && self.watch_stage_t.value(self.now_ms) < 0.99)
-    }
-
-    /// The stage's paint offset and opacity for this frame. Entering rises into
-    /// place from `+stage_slide_px`; Back leaves toward `-stage_slide_px`.
-    pub fn watch_stage_paint(&self) -> (f32, f32) {
-        let (t, dir) = self.watch_stage();
-        if self.reduced_motion {
-            return (0.0, if self.watch_stage_open { t } else { 1.0 - t });
-        }
-        let travel = feel().stage_slide_px;
-        if self.watch_stage_open {
-            (dir * travel * (1.0 - t), t)
+    /// The card height the painter draws this frame: the animated height while
+    /// a glide runs, else the exact height of the current state.
+    pub fn displayed_popover_height(&self) -> f32 {
+        if self.card_h_t.active(self.now_ms) {
+            self.card_h_t.value(self.now_ms)
         } else {
-            (dir * travel * t, 1.0 - t)
+            popover_height(self)
         }
+    }
+
+    /// The card height the window region reserves. The region takes the taller
+    /// end of the glide, so `SetWindowRgn` changes at most twice per transition
+    /// (start and end) and can never clip a card that is still growing.
+    pub fn region_popover_height(&self) -> f32 {
+        if self.card_h_t.active(self.now_ms) {
+            self.card_h_t
+                .from
+                .max(self.card_h_t.to)
+                .max(popover_height(self))
+        } else {
+            popover_height(self)
+        }
+    }
+
+    /// Opening plays the rise and fade only: the card starts at its true height
+    /// instead of stretching out of nothing.
+    fn snap_card_height(&mut self) {
+        self.card_h_t = Tween::settled(popover_height(self));
+    }
+
+    /// Starts a height glide from the height painted before the action.
+    ///
+    /// Reversals start at the height currently painted.
+    fn glide_card_height(&mut self, previous_h: f32) {
+        self.glide_card_height_in(previous_h, feel().base_ms, Curve::EaseOut);
+    }
+
+    /// The list disclosure's own glide: the card travels on the fast token so
+    /// a hover expand and its collapse both land inside 200 ms, on the
+    /// ease-out family, retargeted from the painted height like every other
+    /// reversal. No stagger, no per-row motion: the rows swap together at the
+    /// glide's start and the card carries the travel.
+    fn glide_list_height(&mut self, previous_h: f32) {
+        self.glide_card_height_in(previous_h, feel().fast_ms, Curve::EaseOut);
+    }
+
+    fn glide_card_height_in(&mut self, previous_h: f32, duration_ms: i64, curve: Curve) {
+        if !self.expanded {
+            return;
+        }
+        let target = popover_height(self);
+        if self.card_h_t.active(self.now_ms) && self.card_h_t.to == target {
+            return;
+        }
+        self.card_h_t = Tween::settled(previous_h);
+        self.card_h_t
+            .to_curve(target, self.now_ms, duration_ms, curve, self.motion());
+    }
+
+    /// Watch and Back share one reversible position. The destination control is
+    /// live on the click frame, even when the previous transition is unfinished.
+    pub fn watch_stage_paint(&self) -> (f32, f32) {
+        let openness = self.watch_stage_t.value(self.now_ms);
+        let distance = if self.watch_stage_open {
+            1.0 - openness
+        } else {
+            -openness
+        };
+        let slide = if self.reduced_motion {
+            0.0
+        } else {
+            distance * feel().stage_slide_px
+        };
+        (slide, 1.0 - 0.25 * distance.abs())
     }
 
     pub fn watch_status(&self, id: &str) -> QuotaWatchStatus {
@@ -477,41 +629,11 @@ impl PillState {
             .unwrap_or(QuotaWatchStatus::Idle)
     }
 
-    fn sync_counter(&mut self) {
-        let next = self.hero_percent().map(crate::model::quota::whole_percent);
-        match next {
-            Some(next) => {
-                if next != self.counter_value {
-                    self.counter_from = self.counter_value;
-                    self.counter_value = next;
-                    let from = self.counter_from as f32;
-                    // The roll owns its own curve: every arrival in the hero is
-                    // an ease-out, and a reduced-motion switch is instant.
-                    self.counter_t = Tween::settled(from);
-                    self.counter_t.to_curve(
-                        next as f32,
-                        self.now_ms,
-                        feel().slow_ms,
-                        Curve::EaseOut,
-                        self.motion(),
-                    );
-                }
-            }
-            None => {
-                if self.counter_value != 0 || self.counter_from != 0 {
-                    self.counter_value = 0;
-                    self.counter_from = 0;
-                    self.counter_t = Tween::settled(0.0);
-                }
-            }
-        }
-    }
-
     fn snapshot_arcs(&mut self) {
         self.previous_arcs = self
             .agents
             .iter()
-            .map(|agent| (agent.id.clone(), agent_arcs(agent)))
+            .map(|agent| (agent.id.clone(), self.swept_arcs(agent)))
             .collect();
         // Start from 0 and arrive at 1: seeding `from` after a same-target
         // `to_curve` left the tween settled and the sweep never painted.
@@ -520,43 +642,6 @@ impl PillState {
             1.0,
             self.now_ms,
             feel().ring_ms,
-            Curve::EaseOut,
-            self.motion(),
-        );
-    }
-
-    /// Captures what the hero is showing now, so the next agent's number, ring
-    /// and LED meter sweep from it instead of snapping.
-    fn capture_hero(&mut self) {
-        self.hero_prev_arcs = self.hero_arcs();
-        self.hero_prev_rows = self
-            .inspected()
-            .map(|agent| {
-                detail_rows(agent, self.now, self.clock_mode)
-                    .iter()
-                    .map(|row| row.used.unwrap_or(0.0))
-                    .collect()
-            })
-            .unwrap_or_default();
-    }
-
-    fn sweep_hero(&mut self) {
-        let tokens = feel();
-        // Both sweeps start at zero and arrive at one. A same-target `to_curve`
-        // is an instant settle, so setting `from` afterwards painted no sweep.
-        self.hero_arc_t = Tween::settled(0.0);
-        self.hero_arc_t.to_curve(
-            1.0,
-            self.now_ms,
-            tokens.ring_ms,
-            Curve::EaseOut,
-            self.motion(),
-        );
-        self.hero_meter_t = Tween::settled(0.0);
-        self.hero_meter_t.to_curve(
-            1.0,
-            self.now_ms,
-            tokens.meter_ms,
             Curve::EaseOut,
             self.motion(),
         );
@@ -584,7 +669,9 @@ pub fn window_options(bounds: gpui::Bounds<gpui::Pixels>) -> WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: None,
         focus: false,
-        show: true,
+        // The Win32 placement GPUI uses can activate a visible window. The
+        // app shows it after adopting the no-activate style and hit region.
+        show: false,
         kind: WindowKind::PopUp,
         is_movable: false,
         is_resizable: false,
@@ -606,6 +693,12 @@ pub struct StripFit {
 /// the fullest agents and folds the rest into `+N`, then falls back to one dot.
 pub fn strip_fit(state: &PillState, room: f32) -> StripFit {
     let visible = state.visible();
+    if visible.is_empty() {
+        return StripFit {
+            dot: true,
+            ..Default::default()
+        };
+    }
     let ids: Vec<String> = visible.iter().map(|agent| agent.id.clone()).collect();
     let housing = |count: usize| PILL_PAD_X * 2.0 + SEGMENT_W * count as f32;
     if housing(ids.len()) <= room {
@@ -665,33 +758,114 @@ pub(crate) fn expand_for(state: &PillState) -> f32 {
     state.hover_t.value(state.now_ms).clamp(0.0, 1.0)
 }
 
-/// The pill capsule's logical width and the fit it implies for `slot_w`.
-///
-/// Resting, the capsule hugs its marks: the segment widths plus one 4 px pad.
-/// It takes the hover reserve only while a mark's readout is open, or while the
-/// capsule is still collapsing, so the resting pill never carries blank space
-/// on its right. The published window region is republished on the same state
-/// change, so a growing capsule is never clipped by a stale region.
-fn pill_width(state: &PillState, slot_w: f32) -> (f32, StripFit) {
-    // The fit still budgets the reserve, so hovering widens the capsule
-    // instead of refolding a mark into the `+N` counter.
-    let room = (slot_w - TASKBAR_EXPAND_RESERVE - 8.0).max(0.0);
-    let fit = strip_fit(state, room);
-    let rest = if fit.dot {
+/// Every readout's width share together: the opening one plus any still
+/// folding away. The capsule's painted width follows this, so a handoff from
+/// one mark to the next neither jumps nor double-counts the reserve.
+pub(crate) fn total_expand(state: &PillState) -> f32 {
+    if state.reduced_motion {
+        return expand_for(state);
+    }
+    let leaving: f32 = state
+        .leaving
+        .iter()
+        .map(|(_, t)| t.value(state.now_ms).clamp(0.0, 1.0))
+        .sum();
+    (expand_for(state) + leaving).clamp(0.0, 1.0)
+}
+
+/// The resting capsule width a fit needs: one 4 px pad each side plus the
+/// marks, or the dot's own housing.
+pub(crate) fn resting_width(fit: &StripFit) -> f32 {
+    if fit.dot {
         PILL_PAD_X * 2.0 + DOT_W + 8.0
     } else {
         PILL_PAD_X * 2.0
             + SEGMENT_W * fit.shown.len() as f32
             + if fit.hidden > 0 { MORE_W } else { 0.0 }
-    };
+    }
+}
+
+/// The readout's own width for one agent: divider, gap, pad, and the widest
+/// column. Two columns keep the full reserve, which already fits them; text
+/// readouts keep it too, since their glyph widths are not measured here.
+pub(crate) fn readout_reserve_for(agent: &QuotaAgent) -> f32 {
+    let summary = taskbar_inline_limits(agent);
+    if summary.items.len() == 1 {
+        READOUT_SINGLE_COLUMN_RESERVE
+    } else {
+        TASKBAR_EXPAND_RESERVE
+    }
+}
+
+/// The capsule's readout width right now: the widest of the open readout
+/// and any still folding away, so a handoff never clips. Falls back to the
+/// full reserve when no involved agent is still visible.
+pub(crate) fn readout_reserve(state: &PillState) -> f32 {
+    let visible = state.visible();
+    let mut ids: Vec<&str> = state.leaving.iter().map(|(id, _)| id.as_str()).collect();
+    if let Some(id) = state.capsule_id() {
+        ids.push(id);
+    }
+    let widest = ids
+        .iter()
+        .filter_map(|id| visible.iter().find(|agent| agent.id.as_str() == *id))
+        .map(|agent| readout_reserve_for(agent))
+        .fold(0.0, f32::max);
+    if widest > 0.0 {
+        widest
+    } else {
+        TASKBAR_EXPAND_RESERVE
+    }
+}
+
+/// The capsule's painted width this frame: the resting width plus the hover
+/// readout as it opens. The window region keeps the full reserve, so the cream
+/// surface breathes inside it without a 1-frame jump or Win32 region churn.
+pub(crate) fn visual_capsule_width(rest: f32, width: f32, expand: f32, reserve: f32) -> f32 {
+    (rest + reserve * expand.clamp(0.0, 1.0)).min(width)
+}
+
+fn vertical_fit(count: usize, height: f32) -> StackFit {
+    fit_taskbar_stack(count, (height - PILL_PAD_X * 2.0).max(0.0))
+}
+
+/// The stacked rows and the shell region use the same capsule height.
+fn vertical_capsule_height(fit: StackFit) -> f32 {
+    if fit.stage == StackStage::Dot {
+        return PILL_PAD_X * 2.0 + 8.0;
+    }
+    PILL_PAD_X * 2.0
+        + fit.shown as f32 * TASKBAR_ROW_HEIGHT
+        + if fit.hidden > 0 {
+            TASKBAR_MORE_HEIGHT
+        } else {
+            0.0
+        }
+}
+
+/// The pill capsule's logical width and the fit it implies for `slot_w`.
+///
+/// Fold the marks using the resting width. Add the hover readout only when
+/// the slot has room for the entire readout after those marks.
+fn pill_width(state: &PillState, slot_w: f32) -> (f32, StripFit) {
+    let fit = strip_fit(state, slot_w.max(0.0));
+    let rest = resting_width(&fit);
     // The reserve stays while the capsule is collapsing, not only while a mark
     // is hovered: a 126 ms close must not jump the pill's right edge.
-    let reserve = if state.hover_capsule_active() {
-        TASKBAR_EXPAND_RESERVE
+    let reserve = if state.readout_active() && readout_fits(state, &fit, slot_w) {
+        readout_reserve(state)
     } else {
         0.0
     };
-    ((rest + reserve).min(slot_w), fit)
+    ((rest + reserve).min(slot_w.max(0.0)), fit)
+}
+
+/// Whether the hover readout opens at all: the slot holds the resting marks
+/// plus the whole readout. Decided in logical units from the fit, never from
+/// the painted capsule width, which physical-pixel rounding at 125% or 150%
+/// can nudge a fraction past the resting width.
+pub(crate) fn readout_fits(state: &PillState, fit: &StripFit, slot_w: f32) -> bool {
+    !fit.dot && slot_w - resting_width(fit) >= readout_reserve(state)
 }
 
 /// How many wrapped lines `text` needs inside a hero note that fits
@@ -715,15 +889,15 @@ fn clears_hover(hovered: Option<&str>, id: &str) -> bool {
 
 /// The hero card's height for the selected agent.
 fn hero_height(state: &PillState) -> f32 {
-    let mut height = HERO_PAD_Y * 2.0 + HERO_HEAD_H;
+    if state.inspected().is_none() {
+        return 0.0;
+    }
+    let mut height = HERO_PAD_Y * 2.0 + HERO_HEAD_H + 2.0;
     if let Some(agent) = state.inspected() {
         let rows = detail_rows(agent, state.now, state.clock_mode);
         if !rows.is_empty() {
             height += HERO_ROWS_MT + HERO_DIVIDER + HERO_ROWS_PT + metric_block_height(&rows);
         }
-        // Non-meter rows (a credit balance, `Plan ends`) and ungrouped long
-        // labels each need one extra line the meter rows do not.
-        height += extra_metric_lines(&rows) * STACKED_ROW_EXTRA;
         if let Some(banked) = popover::banked_resets_label(agent) {
             // The banked line wraps, so a long reason is taller than one metric
             // row. `METRIC_H` is the floor: the line is never shorter than a
@@ -739,6 +913,14 @@ fn hero_height(state: &PillState) -> f32 {
                 let lines = wrapped_lines(reason, ERR_CHARS) as f32;
                 notes += 10.0 + 8.0 + 1.0 + (lines * TEXT_LINE_H).max(NOTE_H);
             }
+            if let Some(help) = agent.help.as_deref() {
+                // The fix-it line under the reason, painted only when it says
+                // something the reason does not. Same wrap math as the reason.
+                if Some(help) != agent.err.as_deref() {
+                    let lines = wrapped_lines(help, ERR_CHARS) as f32;
+                    notes += 4.0 + (lines * TEXT_LINE_H).max(NOTE_H);
+                }
+            }
             if agent.last_good_instant().is_some() {
                 notes += 4.0 + NOTE_H;
             }
@@ -746,7 +928,7 @@ fn hero_height(state: &PillState) -> f32 {
         }
         if state.watch_enabled {
             height += WATCH_MARGIN
-                + if state.watch_stage_visible() {
+                + if state.watch_stage_open {
                     watch_stage_height(agent)
                 } else {
                     WATCH_ROW_H
@@ -800,18 +982,6 @@ fn metric_block_height(rows: &[crate::model::quota::QuotaMetricRow]) -> f32 {
     }
 }
 
-/// How many stacked label lines the painter adds to a flat row list: an
-/// ungrouped meter label too long for the shared label column. Grouped
-/// children are short, and a key/value row is one line, so neither counts.
-fn extra_metric_lines(rows: &[crate::model::quota::QuotaMetricRow]) -> f32 {
-    if popover::group_metric_rows(rows).is_some() {
-        return 0.0;
-    }
-    rows.iter()
-        .filter(|row| popover::metric_row_stacks(row))
-        .count() as f32
-}
-
 /// The focus stage's height: the back row, the agent card, and the arm button.
 /// The card holds a 26 px head (mark + two text lines) above a 12 px window
 /// summary, inside 7 px of vertical padding.
@@ -826,12 +996,45 @@ pub const fn popover_width() -> f32 {
 
 /// The popover card's logical height for the current state.
 pub fn popover_height(state: &PillState) -> f32 {
-    let count = state.visible().len();
-    let body = count as f32 * (ROW_H + ROW_GAP) + LIST_PAD * 2.0 + HERO_MARGIN + hero_height(state);
+    let body = list_height(state) + HERO_MARGIN + hero_height(state);
     // The footer's own margin, divider, top pad, row, and bottom pad.
-    let footer = FOOTER_MARGIN + FOOTER_DIVIDER + FOOTER_PAD_TOP + FOOTER_H + FOOTER_PAD_BOTTOM;
-    let total = HEADER_H + body + footer;
+    let total = 2.0 + HEADER_H + body + footer_height();
     total.clamp(120.0, POPOVER_MAX_H)
+}
+
+/// Rows this popover hides while collapsed: every visible agent but the
+/// selected one. Zero means one row and no `+N more`, so a single-agent
+/// roster never collapses.
+pub fn hidden_list_count(state: &PillState) -> usize {
+    state.visible().len().saturating_sub(1)
+}
+
+/// The list block's height: the full flat roster expanded, or the selected
+/// row plus the `+N more` affordance collapsed. A stale selected row keeps
+/// its subline either way, so the collapsed row and the painter agree.
+fn list_height(state: &PillState) -> f32 {
+    let visible = state.visible();
+    let count = visible.len();
+    if count == 0 {
+        return 48.0;
+    }
+    if state.list_expanded || count == 1 {
+        // A stale row paints its state subline under the main
+        // line, so the list sums per-row heights instead of a fixed count.
+        let rows_h: f32 = visible
+            .iter()
+            .map(|agent| ROW_H + popover::row_extra_height(agent, state.now))
+            .sum();
+        return rows_h + count.saturating_sub(1) as f32 * ROW_GAP + LIST_PAD * 2.0;
+    }
+    let selected_h = state.selected().map_or(ROW_H, |agent| {
+        ROW_H + popover::row_extra_height(agent, state.now)
+    });
+    selected_h + ROW_GAP + MORE_H + LIST_PAD * 2.0
+}
+
+fn footer_height() -> f32 {
+    FOOTER_MARGIN + FOOTER_DIVIDER + FOOTER_PAD_TOP + FOOTER_H + FOOTER_PAD_BOTTOM
 }
 
 /// The pill and the popover share one layout solve, so the render and the
@@ -841,26 +1044,76 @@ struct Layout {
     popover: Option<Rect>,
     orientation: Orientation,
     popup: PopupSide,
+    strip_room: f32,
 }
 
-fn solve_layout(state: &PillState, scale: f32) -> Option<Layout> {
-    let slot = state.host.slot?;
-    let scale = if scale.is_finite() && scale > 0.0 {
+fn layout_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
         scale
     } else {
         1.0
-    };
+    }
+}
+
+struct PillSolve {
+    pill: Rect,
+    rest_px: f32,
+    orientation: Orientation,
+    popup: PopupSide,
+    strip_room: f32,
+}
+
+fn solve_pill_rect(state: &PillState, scale: f32, force_hover_reserve: bool) -> Option<PillSolve> {
+    let slot = state.host.slot?;
+    let scale = layout_scale(scale);
     let slot_w = slot.w as f32 / scale;
-    let (width, _) = pill_width(state, slot_w);
-    let laid = strip_layout(
-        state.host.edge,
-        slot,
-        (width * scale, slot.h as f32),
-        Alignment::Center,
-    );
-    let anchor = laid.anchor;
-    // `height: calc(100% - 8px)`: 4px of bar on each side of the capsule.
-    let inset = 4.0 * scale;
+    let slot_h = slot.h as f32 / scale;
+    let (width, fit) = if force_hover_reserve {
+        let fit = strip_fit(state, slot_w.max(0.0));
+        let rest = resting_width(&fit);
+        let reserve = if readout_fits(state, &fit, slot_w) {
+            readout_reserve(state)
+        } else {
+            0.0
+        };
+        ((rest + reserve).min(slot_w.max(0.0)), fit)
+    } else {
+        pill_width(state, slot_w)
+    };
+    // Vertical bars stack marks: the capsule is the stacked content, centred
+    // in the slot, never the whole free span. Horizontal bars fill the slot
+    // height and lay the capsule along it.
+    let laid = if state.host.edge.is_horizontal() {
+        strip_layout(
+            state.host.edge,
+            slot,
+            (width * scale, slot.h as f32),
+            Alignment::Center,
+        )
+    } else {
+        let stack = vertical_fit(state.visible().len(), slot_h);
+        let capsule_h = vertical_capsule_height(stack).min(slot_h.max(0.0));
+        strip_layout(
+            state.host.edge,
+            slot,
+            (slot.w as f32, capsule_h * scale),
+            Alignment::Center,
+        )
+    };
+    let mut anchor = laid.anchor;
+    // Centre the resting marks where possible, leaving room to their right
+    // for the hover readout without displacing a pointer resting on a mark.
+    // The fit no longer budgets the reserve, so the marks never refold while
+    // the capsule breathes around them.
+    let rest_px = (resting_width(&fit) * scale).min(slot.w as f32);
+    let need = readout_reserve(state);
+    if laid.orientation == Orientation::Horizontal && readout_fits(state, &fit, slot_w) {
+        let centered = slot.x + ((slot.w as f32 - rest_px) * 0.5).round() as i32;
+        let latest = slot.right() - (rest_px + need * scale).ceil() as i32;
+        anchor.x = centered.min(latest).max(slot.x);
+    }
+    // `height: calc(100% - 10px)`: 5px of bar on each side of the capsule.
+    let inset = (theme::PILL_VERTICAL_INSET * 0.5) * scale;
     let pill = match laid.orientation {
         Orientation::Horizontal => Rect::new(
             anchor.x as f32,
@@ -875,46 +1128,97 @@ fn solve_layout(state: &PillState, scale: f32) -> Option<Layout> {
             anchor.h as f32,
         ),
     };
-
-    let popover = state.popover_visible().then(|| {
-        let card_w = POPOVER_W * scale;
-        let mut card_h = popover_height(state) * scale;
-        let gap = POPOVER_GAP * scale;
-        // A tall card must fit the space between the pill and the monitor's
-        // far edge. The upward card gets the room above the pill and never
-        // shrinks below 240 px, so Antigravity's group header plus the watch
-        // stage is never cut off the top of the screen.
-        if laid.popup == PopupSide::Up {
-            let ceiling = (pill.y - 8.0 * scale).max(240.0 * scale);
-            card_h = card_h.min(ceiling);
-        }
-        let (mut left, mut top) = match laid.popup {
-            PopupSide::Up => (pill.x + pill.w * 0.5 - card_w * 0.5, pill.y - card_h - gap),
-            PopupSide::Down => (pill.x, pill.bottom() + gap),
-            PopupSide::Left => (pill.x - card_w - gap, pill.y),
-            PopupSide::Right => (pill.right() + gap, pill.y),
-        };
-        // Clamp inside the bar's own span so the card never hangs off the
-        // monitor on a short slot near an edge.
-        let bar = state.host.bar_rect;
-        let margin = 8.0 * scale;
-        if laid.orientation == Orientation::Horizontal {
-            let low = bar.x as f32 + margin;
-            let high = (bar.right() as f32 - margin - card_w).max(low);
-            left = left.clamp(low.min(high), high);
+    Some(PillSolve {
+        pill,
+        rest_px,
+        orientation: laid.orientation,
+        popup: laid.popup,
+        strip_room: if laid.orientation == Orientation::Horizontal {
+            slot_w
         } else {
-            let low = bar.y as f32 + margin;
-            let high = (bar.bottom() as f32 - margin - card_h).max(low);
-            top = top.clamp(low.min(high), high);
+            slot_h
+        },
+    })
+}
+
+fn solve_popover_rect(
+    state: &PillState,
+    scale: f32,
+    pill: Rect,
+    rest_px: f32,
+    orientation: Orientation,
+    popup: PopupSide,
+    logical_height: f32,
+) -> Rect {
+    let margin = 8.0 * scale;
+    let gap = POPOVER_GAP * scale;
+    let monitor = state.host.monitor;
+    let bar = state.host.bar_rect;
+    let mut card_w = POPOVER_W * scale;
+    let mut card_h = logical_height * scale;
+    let have_monitor = monitor.w > 0 && monitor.h > 0;
+    if have_monitor {
+        card_w = card_w.min((monitor.w as f32 - margin * 2.0).max(1.0));
+        card_h = card_h.min((monitor.h as f32 - margin * 2.0).max(1.0));
+        match popup {
+            PopupSide::Up => {
+                card_h = card_h.min((pill.y - monitor.y as f32 - margin - gap).max(1.0))
+            }
+            PopupSide::Down => {
+                card_h =
+                    card_h.min((monitor.bottom() as f32 - margin - pill.bottom() - gap).max(1.0))
+            }
+            PopupSide::Left => {
+                card_w = card_w.min((pill.x - monitor.x as f32 - margin - gap).max(1.0))
+            }
+            PopupSide::Right => {
+                card_w = card_w.min((monitor.right() as f32 - margin - pill.right() - gap).max(1.0))
+            }
         }
-        Rect::new(left, top, card_w, card_h)
+    }
+    let (mut left, mut top) = match popup {
+        PopupSide::Up => (pill.x + rest_px * 0.5 - card_w * 0.5, pill.y - card_h - gap),
+        PopupSide::Down => (pill.x, pill.bottom() + gap),
+        PopupSide::Left => (pill.x - card_w - gap, pill.y),
+        PopupSide::Right => (pill.right() + gap, pill.y),
+    };
+    // Without monitor data the bar can bound its long axis only. Its
+    // thickness says nothing about the available popup space.
+    let bounds = if have_monitor { monitor } else { bar };
+    if have_monitor || orientation == Orientation::Horizontal {
+        let low = bounds.x as f32 + margin;
+        left = left.clamp(low, (bounds.right() as f32 - margin - card_w).max(low));
+    }
+    if have_monitor || orientation == Orientation::Vertical {
+        let low = bounds.y as f32 + margin;
+        top = top.clamp(low, (bounds.bottom() as f32 - margin - card_h).max(low));
+    }
+    Rect::new(left, top, card_w, card_h)
+}
+
+fn solve_layout(state: &PillState, scale: f32) -> Option<Layout> {
+    let scale = layout_scale(scale);
+    let solved = solve_pill_rect(state, scale, false)?;
+    // The region reserves the taller end of a height glide, so the card's
+    // published rect stays put while the paint inside it grows or shrinks.
+    let popover = state.popover_visible().then(|| {
+        solve_popover_rect(
+            state,
+            scale,
+            solved.pill,
+            solved.rest_px,
+            solved.orientation,
+            solved.popup,
+            state.region_popover_height(),
+        )
     });
 
     Some(Layout {
-        pill,
+        pill: solved.pill,
         popover,
-        orientation: laid.orientation,
-        popup: laid.popup,
+        orientation: solved.orientation,
+        popup: solved.popup,
+        strip_room: solved.strip_room,
     })
 }
 
@@ -954,6 +1258,10 @@ impl TaskbarPill {
         if self.state.agents == snapshot.readings {
             return;
         }
+        // Capture the card the painter is showing before the readings land, so
+        // a new banked-reset line or failure reason glides instead of jumping.
+        self.state.now_ms = unix_now_ms();
+        let previous_h = self.state.displayed_popover_height();
         // Rings sweep from the values that were on screen a moment ago.
         self.state.snapshot_arcs();
         self.state.agents = snapshot.readings.clone();
@@ -973,13 +1281,19 @@ impl TaskbarPill {
         {
             self.state.hovered_id = None;
         }
+        self.state.selected_id = self.state.selected().map(|agent| agent.id.clone());
         if self.state.watch_enabled {
             let evaluation =
                 evaluate_quota_watches(&self.state.watches, &self.state.agents, self.state.now_ms);
             self.state.watches = evaluation.next;
         }
-        self.state.sync_counter();
         mark_data_complete(&self.state.agents);
+        // A new reading rolls from the number on screen to the new one.
+        self.state.sync_ticker(true);
+        // A refolded mark set has no meaningful previous underline index, and
+        // the card may have grown or shrunk under the new reading.
+        self.state.snap_selected_bar();
+        self.state.glide_card_height(previous_h);
         // A new reading can add or remove a banked-reset line or a failure
         // reason, so the hero's height is only known after it lands. The
         // rendered frame republishes the region from the new state.
@@ -1024,20 +1338,26 @@ impl TaskbarPill {
         }
     }
 
+    pub fn set_window_origin(&mut self, origin: (i32, i32), cx: &mut Context<Self>) {
+        if self.state.window_origin != origin {
+            self.state.window_origin = origin;
+            cx.notify();
+        }
+    }
+
     pub fn set_reduced_motion(&mut self, reduced: bool) {
         if self.state.reduced_motion != reduced {
             self.state.reduced_motion = reduced;
             // Every scalar lands on the value it was heading for: reduced
             // motion removes travel, not the arrival.
             self.state.hover_t = Tween::settled(self.state.hover_t.to);
+            self.state.leaving.clear();
             self.state.open_t = Tween::settled(self.state.open_t.to);
             self.state.fill_t = Tween::settled(1.0);
-            self.state.counter_t = Tween::settled(self.state.counter_value as f32);
-            self.state.hero_arc_t = Tween::settled(1.0);
-            self.state.hero_meter_t = Tween::settled(1.0);
-            self.state.row_hover_y = Tween::settled(self.state.row_hover_y.to);
-            self.state.row_hover_alpha = Tween::settled(self.state.row_hover_alpha.to);
-            self.state.watch_stage_t = Tween::settled(1.0);
+            self.state.watch_stage_t = Tween::settled(f32::from(self.state.watch_stage_open));
+            self.state.selected_bar_t = Tween::settled(self.state.selected_bar_t.to);
+            self.state.card_h_t = Tween::settled(self.state.card_h_t.to);
+            self.state.ticker_t = Tween::settled(self.state.ticker_t.to);
         }
     }
 
@@ -1052,15 +1372,37 @@ impl TaskbarPill {
             || self.state.pinned != pinned
             || self.state.watch_enabled != watch_enabled
         {
+            self.state.now_ms = unix_now_ms();
+            let previous_h = self.state.displayed_popover_height();
             let geometry = self.state.hidden != hidden || self.state.watch_enabled != watch_enabled;
             self.state.hidden = hidden;
+            self.state.selected_id = self.state.selected().map(|agent| agent.id.clone());
             self.state.pinned = pinned;
             self.state.watch_enabled = watch_enabled;
             if geometry {
+                // Hiding an agent refolds the marks, and enabling the watch
+                // adds a section: both move geometry without a select.
+                self.state.snap_selected_bar();
+                self.state.glide_card_height(previous_h);
                 self.changed();
             }
             cx.notify();
         }
+    }
+
+    /// The pointer left the pill's window. GPUI only flips its window-level
+    /// hover on `WM_MOUSELEAVE`; an element's `on_hover(false)` needs a mouse
+    /// move outside it, and the window region sends none once the pointer is
+    /// off the pill. Without this the hover readout stayed open forever, and
+    /// the next hover had nothing left to animate.
+    pub fn pointer_left(&mut self, cx: &mut Context<Self>) {
+        self.set_hovered(None, cx);
+        self.set_pressed(None, cx);
+        self.set_interaction(Interaction::None, cx);
+        // The pointer is off the window, so no element hover can fire after
+        // this: the list folds without waiting for a mouse move that never
+        // comes, the same reason the hover readout needs this path.
+        self.set_list_expanded(false, cx);
     }
 
     pub fn set_interaction(&mut self, interaction: Interaction, cx: &mut Context<Self>) {
@@ -1077,16 +1419,34 @@ impl TaskbarPill {
         if self.state.expanded == expanded {
             return;
         }
+        self.state.now_ms = unix_now_ms();
+        if expanded && !self.state.popover_visible() {
+            self.state.watch_stage_open = false;
+            self.state.watch_stage_t = Tween::settled(0.0);
+            // Every open starts collapsed: the hover target is the selected
+            // row plus `+N more`, and the snap below measures that card.
+            self.state.list_expanded = false;
+            // Roll the hero odometer in from zero whenever the popover first
+            // appears; reduced motion still lands straight on the reading.
+            self.state.ticker_t = Tween::settled(0.0);
+            self.state.sync_ticker(true);
+        }
         self.state.expanded = expanded;
         let tokens = feel();
-        // Reduced motion keeps the crossfade and drops the travel; the fade is
-        // still 180 ms in and 126 ms out, never a pop.
+        // Reduced motion uses only a short fade.
         let reduced = self.state.reduced_motion;
         if expanded {
+            // A fresh open starts at its true height: the rise and fade are the
+            // only motion, not a stretch out of nothing.
+            self.state.snap_card_height();
             self.state.open_t.to_curve(
                 1.0,
                 self.state.now_ms,
-                tokens.base_ms,
+                if reduced {
+                    tokens.fast_ms
+                } else {
+                    tokens.base_ms
+                },
                 if reduced {
                     Curve::EaseFade
                 } else {
@@ -1095,11 +1455,14 @@ impl TaskbarPill {
                 true,
             );
         } else {
-            self.state.watch_stage_open = false;
             self.state.open_t.to_curve(
                 0.0,
                 self.state.now_ms,
-                tokens.exit_base_ms,
+                if reduced {
+                    tokens.fast_ms
+                } else {
+                    tokens.exit_base_ms
+                },
                 if reduced {
                     Curve::EaseFade
                 } else {
@@ -1108,6 +1471,31 @@ impl TaskbarPill {
                 true,
             );
         }
+        if expanded {
+            // A guarded re-read of stale providers: the poller skips every
+            // reading fresher than its floor, so opening the popover can never
+            // force a read or trip a 429.
+            if let Some(hook) = self.hooks.on_popover_open.clone() {
+                hook();
+            }
+        }
+        self.changed();
+        cx.notify();
+    }
+
+    /// Folds or unfolds the agent list. The rows swap at once on the click
+    /// frame — no stagger — and the card glides to its new height, retargeted
+    /// from whatever height is painted when the pointer reverses mid-flight.
+    /// A single visible agent has nothing to disclose, so the flag lands
+    /// without a glide. Reduced motion snaps the card to the new height.
+    pub fn set_list_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        if self.state.list_expanded == expanded {
+            return;
+        }
+        self.state.now_ms = unix_now_ms();
+        let previous_h = self.state.displayed_popover_height();
+        self.state.list_expanded = expanded;
+        self.state.glide_list_height(previous_h);
         self.changed();
         cx.notify();
     }
@@ -1118,17 +1506,18 @@ impl TaskbarPill {
         if self.state.selected_id.as_deref() == Some(id) {
             return;
         }
-        // The hero is about to describe a different agent: keep what it paints
-        // now, so the number, the ring and the LED meter sweep into the new
-        // reading instead of replacing it.
-        self.state.capture_hero();
+        self.state.now_ms = unix_now_ms();
+        let previous_h = self.state.displayed_popover_height();
         self.state.selected_id = Some(id.to_string());
-        self.state.sync_counter();
-        self.state.sweep_hero();
+        self.state.glide_selected_bar();
+        // Another agent's reading rolls the hero's number from the one that
+        // was painted, so the card never swaps digits between frames.
+        self.state.sync_ticker(true);
         // A different agent can carry a different hero: another banked-reset
         // line, another failure reason, another number of metric rows. The
         // rendered frame republishes the region, so a taller card is never
         // sliced by the previous agent's region.
+        self.state.glide_card_height(previous_h);
         self.changed();
         cx.notify();
     }
@@ -1144,19 +1533,33 @@ impl TaskbarPill {
         self.set_hovered(None, cx);
     }
 
-    /// A mark click: opens on the clicked provider, switches while open, and
-    /// closes when the already-selected mark is clicked again.
-    fn mark_clicked(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.state.expanded {
-            if self.state.selected_id.as_deref() == Some(id) {
-                self.set_expanded(false, cx);
-            } else {
-                self.select(id, cx);
-            }
+    /// Clicking an agent mark (or its inline hover readout) on the taskbar pill:
+    /// - Popover closed: selects that agent and opens the popover showing it.
+    /// - Popover open on another agent: switches directly to that agent (rolling
+    ///   the hero number and gliding the underline and card height).
+    /// - Popover open on the same agent: closes the popover.
+    pub fn agent_clicked(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.state.expanded && self.state.selected_id.as_deref() == Some(id) {
+            self.set_expanded(false, cx);
             return;
         }
-        self.select(id, cx);
-        self.set_expanded(true, cx);
+        let was_visible = self.state.popover_visible();
+        if self.state.selected_id.as_deref() != Some(id) {
+            self.state.now_ms = unix_now_ms();
+            let previous_h = self.state.displayed_popover_height();
+            self.state.selected_id = Some(id.to_string());
+            self.state.glide_selected_bar();
+            self.state.sync_ticker(was_visible);
+            if was_visible {
+                self.state.glide_card_height(previous_h);
+            }
+        }
+        if !self.state.expanded {
+            self.set_expanded(true, cx);
+        } else {
+            self.changed();
+            cx.notify();
+        }
     }
 
     /// A mark's hover: opens on the entrance curve, closes on the exit curve.
@@ -1167,6 +1570,11 @@ impl TaskbarPill {
             return;
         }
         let tokens = feel();
+        self.state.now_ms = unix_now_ms();
+        if !self.state.reduced_motion {
+            self.state
+                .hand_over_readout(id.as_deref(), tokens.reveal_ms);
+        }
         if id.is_some() {
             // The readout stays mounted on this id while the capsule closes.
             self.state.capsule_id = id.clone();
@@ -1176,16 +1584,16 @@ impl TaskbarPill {
             self.state.hover_t.to_curve(
                 1.0,
                 self.state.now_ms,
-                tokens.base_ms,
-                Curve::EaseOut,
+                tokens.reveal_ms,
+                Curve::Spring,
                 !self.state.reduced_motion,
             );
         } else {
             self.state.hover_t.to_curve(
                 0.0,
                 self.state.now_ms,
-                tokens.exit_base_ms,
-                Curve::EaseInExit,
+                tokens.reveal_exit_ms,
+                Curve::Spring,
                 !self.state.reduced_motion,
             );
         }
@@ -1214,79 +1622,17 @@ impl TaskbarPill {
         self.state.pressed_id.as_deref() == Some(id)
     }
 
-    /// A row's hover: the one shared highlight glides to the new row, and fades
-    /// in when it arrives from outside the list.
-    pub fn set_row_hovered(
-        &mut self,
-        id: Option<String>,
-        index: Option<usize>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.state.hovered_row_id == id {
-            return;
-        }
-        let tokens = feel();
-        let motion = !self.state.reduced_motion;
-        let Some(_) = id else {
-            self.state.hovered_row_id = None;
-            self.state.row_hover_alpha.to_curve(
-                0.0,
-                self.state.now_ms,
-                tokens.fast_ms,
-                Curve::EaseFade,
-                motion,
-            );
-            cx.notify();
-            return;
-        };
-        let y = LIST_PAD + index.unwrap_or(0) as f32 * (ROW_H + ROW_GAP);
-        let entering = self.state.hovered_row_id.is_none()
-            || self.state.row_hover_alpha.value(self.state.now_ms) < 0.01;
-        self.state.hovered_row_id = id;
-        if entering {
-            // From outside the list there is nothing to glide from: the
-            // highlight appears on the new row and fades up in place.
-            self.state.row_hover_y = Tween::settled(y);
-            self.state.row_hover_alpha.to_curve(
-                1.0,
-                self.state.now_ms,
-                tokens.fast_ms,
-                Curve::EaseFade,
-                motion,
-            );
-        } else {
-            self.state.row_hover_y.to_curve(
-                y,
-                self.state.now_ms,
-                tokens.row_glide_ms,
-                Curve::EaseOut,
-                motion,
-            );
-        }
-        cx.notify();
-    }
-
-    /// Clears the shared row highlight only when `id` is still the hovered row,
-    /// so a stale exit from the row above cannot fade out the row the pointer
-    /// moved onto.
-    pub fn clear_row_hovered(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.state.hovered_row_id.as_deref() != Some(id) {
-            return;
-        }
-        self.set_row_hovered(None, None, cx);
-    }
-
     /// The watch stage's transition: sliding in from the row it replaces, or
     /// back out toward it. Reduced motion keeps the crossfade only.
     fn set_watch_stage(&mut self, open: bool, cx: &mut Context<Self>) {
         if self.state.watch_stage_open == open {
             return;
         }
+        self.state.now_ms = unix_now_ms();
+        let previous_h = self.state.displayed_popover_height();
         self.state.watch_stage_open = open;
-        self.state.watch_stage_dir = if open { 1.0 } else { -1.0 };
-        self.state.watch_stage_t = Tween::settled(0.0);
         self.state.watch_stage_t.to_curve(
-            1.0,
+            f32::from(open),
             self.state.now_ms,
             feel().base_ms,
             if self.state.reduced_motion {
@@ -1296,6 +1642,9 @@ impl TaskbarPill {
             },
             true,
         );
+        // The focus stage is taller than the collapsed row, so the card glides
+        // to its new height instead of stretching in one frame.
+        self.state.glide_card_height(previous_h);
         self.changed();
         cx.notify();
     }
@@ -1351,7 +1700,7 @@ impl TaskbarPill {
         let Some(_slot) = self.state.host.slot else {
             return div().size_full().into_any_element();
         };
-        let scale = self.state.host.scale.max(0.5);
+        let scale = layout_scale(self.state.host.scale);
         let Some(layout) = solve_layout(&self.state, scale) else {
             return div().size_full().into_any_element();
         };
@@ -1365,9 +1714,9 @@ impl TaskbarPill {
 
         let mut root = div().size_full().relative().font_family(INTER_FAMILY);
         let strip = if layout.orientation == Orientation::Vertical {
-            self.vertical_strip(pill_w, pill_h, cx)
+            self.vertical_strip(pill_w, pill_h, layout.strip_room, cx)
         } else {
-            self.horizontal_strip(pill_w, pill_h, cx)
+            self.horizontal_strip(pill_w, pill_h, layout.strip_room, cx)
         };
         root = root.child(
             div()
@@ -1406,16 +1755,29 @@ impl TaskbarPill {
                     PopupSide::Down => -travel,
                     _ => 0.0,
                 };
-            root = root.child(
-                div()
-                    .absolute()
-                    .left(px(to_local(card.x, origin_x)))
-                    .top(px(top))
-                    .w(px(card.w / scale))
-                    .h(px(card.h / scale))
-                    .opacity(fade)
-                    .child(self.popover(cx)),
-            );
+            // The region keeps the taller end of a height glide. The card is
+            // bottom-anchored inside it for an upward popover, so its bottom
+            // edge stays welded to the pill gap while its top edge travels.
+            let box_h = card.h / scale;
+            let displayed_h = self
+                .state
+                .displayed_popover_height()
+                .clamp(1.0, box_h.max(1.0));
+            let mut holder = div()
+                .absolute()
+                .left(px(to_local(card.x, origin_x)))
+                .top(px(top))
+                .w(px(card.w / scale))
+                .h(px(box_h))
+                .flex()
+                .flex_col()
+                .opacity(fade);
+            holder = match layout.popup {
+                PopupSide::Up => holder.justify_end(),
+                PopupSide::Down => holder.justify_start(),
+                _ => holder.justify_start(),
+            };
+            root = root.child(holder.child(self.popover(card.w / scale, displayed_h, cx)));
         }
 
         root.into_any_element()
@@ -1478,6 +1840,73 @@ pub fn painted_regions(state: &PillState, scale: f32) -> Vec<Rect> {
     regions
 }
 
+/// Fixed physical screen-pixel bounds covering every rect this pill and its
+/// popover can paint for the current slot, scale, and visible agent count:
+/// the worst-case pill (including the hover readout reserve) unioned with the
+/// worst-case popover (`POPOVER_W` x `POPOVER_MAX_H`, clamped to the monitor
+/// the same way [`solve_layout`] clamps it), plus a small rounding and shadow
+/// margin. Opening or closing the popover never resizes the window.
+pub fn window_envelope(state: &PillState, scale: f32) -> Option<Rect> {
+    let scale = layout_scale(scale);
+    // On a cold start before the first snapshot arrives, budget for the full
+    // non-hidden roster so the first snapshot does not force a resize.
+    let roster_budget = crate::model::quota::QUOTA_AGENT_IDS
+        .len()
+        .saturating_sub(state.hidden.len());
+    let mut budget_state;
+    let effective = if state.agents.is_empty() && roster_budget > 0 {
+        budget_state = state.clone();
+        budget_state.agents = crate::model::quota::QUOTA_AGENT_IDS
+            .iter()
+            .map(|id| QuotaAgent::waiting(id))
+            .collect();
+        &budget_state
+    } else {
+        state
+    };
+
+    let solved = solve_pill_rect(effective, scale, true)?;
+    let card = solve_popover_rect(
+        effective,
+        scale,
+        solved.pill,
+        solved.rest_px,
+        solved.orientation,
+        solved.popup,
+        POPOVER_MAX_H,
+    );
+
+    let pad = (4.0 * scale).ceil();
+    let mut min_x = solved.pill.x.min(card.x).floor() - pad;
+    let mut min_y = solved.pill.y.min(card.y).floor() - pad;
+    let mut max_x = solved.pill.right().max(card.right()).ceil() + pad;
+    let mut max_y = solved.pill.bottom().max(card.bottom()).ceil() + pad;
+
+    let monitor = state.host.monitor;
+    if monitor.w > 0 && monitor.h > 0 {
+        min_x = min_x.max(monitor.x as f32);
+        min_y = min_y.max(monitor.y as f32);
+        max_x = max_x.min(monitor.right() as f32);
+        max_y = max_y.min(monitor.bottom() as f32);
+    }
+
+    Some(Rect::new(
+        min_x,
+        min_y,
+        (max_x - min_x).max(1.0),
+        (max_y - min_y).max(1.0),
+    ))
+}
+
+/// True when `outer` contains `inner` within half a physical pixel on every edge.
+pub fn rect_contains(outer: Rect, inner: Rect) -> bool {
+    const EPS: f32 = 0.5;
+    inner.x >= outer.x - EPS
+        && inner.y >= outer.y - EPS
+        && inner.right() <= outer.right() + EPS
+        && inner.bottom() <= outer.bottom() + EPS
+}
+
 /// One monitor-sized bounds covering `taskbar` and every popover direction.
 pub fn monitor_bounds(display: gpui::Bounds<gpui::Pixels>) -> gpui::Bounds<gpui::Pixels> {
     gpui::Bounds {
@@ -1503,6 +1932,7 @@ mod tests {
     use super::*;
     use crate::model::quota::{QuotaWindow, QUOTA_AGENT_IDS};
     use crate::model::taskbar::{TaskbarBox, TaskbarEdge};
+    use gpui::{Entity, TestAppContext};
 
     fn host(edge: TaskbarEdge, slot: TaskbarBox, scale: f32) -> TaskbarHostSnapshot {
         TaskbarHostSnapshot {
@@ -1514,6 +1944,26 @@ mod tests {
                 TaskbarEdge::Right => TaskbarBox::new(1872, 0, 48, 1080),
             },
             slot: Some(slot),
+            // Generous bounds so legacy layout tests read the unclamped solve;
+            // dedicated matrix tests below pin tight and offset monitors.
+            monitor: TaskbarBox::new(-3840, -2160, 7680, 4320),
+            scale,
+            ..TaskbarHostSnapshot::default()
+        }
+    }
+
+    fn host_in(
+        edge: TaskbarEdge,
+        slot: TaskbarBox,
+        bar: TaskbarBox,
+        monitor: TaskbarBox,
+        scale: f32,
+    ) -> TaskbarHostSnapshot {
+        TaskbarHostSnapshot {
+            edge,
+            bar_rect: bar,
+            slot: Some(slot),
+            monitor,
             scale,
             ..TaskbarHostSnapshot::default()
         }
@@ -1580,22 +2030,14 @@ mod tests {
     }
 
     #[test]
-    fn clicking_a_mark_opens_then_switches_then_closes() {
+    fn cycling_marks_includes_failed_agents_and_stays_in_the_current_view() {
         let mut state = six_visible();
-        // Open on Codex.
-        state.selected_id = Some("codex".to_string());
-        state.expanded = true;
-        assert!(state.expanded);
-        assert_eq!(state.selected_id.as_deref(), Some("codex"));
-
-        // A different mark switches the selection and stays open.
-        state.selected_id = Some("claude".to_string());
-        assert_eq!(state.selected_id.as_deref(), Some("claude"));
-        assert!(state.expanded);
-
-        // The selected mark closes it.
-        state.expanded = false;
-        assert!(!state.expanded);
+        let ids: Vec<_> = state.visible().iter().map(|a| a.id.clone()).collect();
+        for id in ids.iter().skip(1).chain(ids.iter().take(1)) {
+            state.cycle();
+            assert_eq!(state.selected_id.as_ref(), Some(id));
+            assert!(!state.expanded);
+        }
     }
 
     #[test]
@@ -1654,17 +2096,104 @@ mod tests {
             (resting - (PILL_PAD_X * 2.0 + SEGMENT_W * 6.0)).abs() < 0.01,
             "the resting capsule hugs its six marks: {resting}"
         );
-        state.hovered_id = Some("codex".to_string());
+        // Opendesign has one short column ("Used"), so the capsule funds only it.
+        state.hovered_id = Some("opendesign".to_string());
         state.hover_t = Tween::settled(1.0);
         let hovered = pill_width(&state, 400.0).0;
         assert!(
-            (hovered - (resting + TASKBAR_EXPAND_RESERVE)).abs() < 0.01,
-            "hovering adds exactly the readout's width"
+            (hovered - (resting + READOUT_SINGLE_COLUMN_RESERVE)).abs() < 0.01,
+            "hovering a one-column readout adds only its own width"
         );
         // An expanded mark is still inside the published capsule.
         let regions = painted_regions(&state, 1.0);
         assert_eq!(regions.len(), 1);
         assert!((regions[0].w - hovered).abs() < 0.01);
+        // Codex has two columns, so it keeps the full reserve.
+        state.hovered_id = Some("codex".to_string());
+        let hovered = pill_width(&state, 400.0).0;
+        assert!(
+            (hovered - (resting + TASKBAR_EXPAND_RESERVE)).abs() < 0.01,
+            "hovering a two-column readout keeps the full reserve"
+        );
+    }
+
+    #[test]
+    fn one_column_readouts_reserve_only_their_own_width() {
+        let mut one = QuotaAgent::waiting("one");
+        one.state = QuotaState::Ok;
+        one.used = Some(6.0);
+        assert_eq!(readout_reserve_for(&one), READOUT_SINGLE_COLUMN_RESERVE);
+        let mut two = QuotaAgent::waiting("two");
+        two.state = QuotaState::Ok;
+        two.buckets = vec![
+            QuotaWindow {
+                label: "5h".into(),
+                used: 6.0,
+            },
+            QuotaWindow {
+                label: "week".into(),
+                used: 40.0,
+            },
+        ];
+        assert_eq!(readout_reserve_for(&two), TASKBAR_EXPAND_RESERVE);
+        // Text readouts keep the full reserve: glyph widths are not measured.
+        assert_eq!(
+            readout_reserve_for(&QuotaAgent::waiting("waiting")),
+            TASKBAR_EXPAND_RESERVE
+        );
+    }
+
+    #[test]
+    fn moving_between_marks_hands_the_readout_over_on_one_spring() {
+        let run = feel().reveal_ms;
+        let mut state = PillState {
+            hovered_id: Some("claude".into()),
+            capsule_id: Some("claude".into()),
+            hover_t: Tween::settled(1.0),
+            ..PillState::default()
+        };
+        // What `set_hovered` does around the handoff.
+        let hover = |state: &mut PillState, id: &str, now: i64| {
+            state.now_ms = now;
+            state.hand_over_readout(Some(id), run);
+            state.capsule_id = Some(id.into());
+            state.hovered_id = Some(id.into());
+            state.hover_t.to_curve(1.0, now, run, Curve::Spring, true);
+        };
+        hover(&mut state, "codex", 0);
+        // Claude folds while Codex unfolds; together they hold one reserve,
+        // so the capsule's width and the published region never jump.
+        let mut last_claude = 1.0;
+        for step in 0..=20 {
+            state.now_ms = run * step / 20;
+            let claude = state.expand_of("claude");
+            let codex = state.expand_of("codex");
+            assert!(claude <= last_claude + 1e-4, "claude reopened at {step}");
+            assert!(
+                (claude + codex - 1.0).abs() < 1e-3,
+                "shares {claude} + {codex}"
+            );
+            assert!((total_expand(&state) - 1.0).abs() < 1e-3);
+            assert!(state.readout_active());
+            last_claude = claude;
+        }
+        assert!(state.expand_of("claude") < 0.01);
+        assert!((state.expand_of("codex") - 1.0).abs() < 1e-3);
+
+        // Back to Claude halfway through a second handoff: it resumes from
+        // its own fold instead of starting shut, and the sum still holds.
+        hover(&mut state, "copilot", run);
+        let mid = run + run / 4;
+        state.now_ms = mid;
+        let copilot_mid = state.expand_of("copilot");
+        hover(&mut state, "copilot", mid);
+        hover(&mut state, "codex", mid);
+        assert!((state.expand_of("codex") - (1.0 - copilot_mid)).abs() < 0.02);
+        for step in 0..=10 {
+            state.now_ms = mid + run * step / 10;
+            let sum = state.expand_of("codex") + state.expand_of("copilot");
+            assert!(sum <= 1.0 + 1e-3, "sum {sum} at {step}");
+        }
     }
 
     #[test]
@@ -1680,6 +2209,17 @@ mod tests {
         let mut instant = Tween::settled(0.0);
         instant.to(1.0, 0, 240, false);
         assert_eq!(instant.value(0), 1.0);
+    }
+
+    #[test]
+    fn busy_readers_only_spin_in_a_visible_popover_when_motion_is_enabled() {
+        let mut state = six_visible();
+        state.agents[0].busy = true;
+        assert!(!state.animating());
+        state.expanded = true;
+        assert!(state.animating());
+        state.reduced_motion = true;
+        assert!(!state.animating());
     }
 
     #[test]
@@ -1772,11 +2312,12 @@ mod tests {
         // watch label and the footer under the hero card.
         let mut state = six_visible();
         state.expanded = true;
-        let rows = state.visible().len() as f32 * (ROW_H + ROW_GAP) + LIST_PAD * 2.0;
+        state.list_expanded = true;
+        let rows = state.visible().len() as f32 * (ROW_H + ROW_GAP) - ROW_GAP + LIST_PAD * 2.0;
         let footer = FOOTER_MARGIN + FOOTER_DIVIDER + FOOTER_PAD_TOP + FOOTER_H + FOOTER_PAD_BOTTOM;
         assert_eq!(
             popover_height(&state),
-            HEADER_H + rows + HERO_MARGIN + hero_height(&state) + footer
+            2.0 + HEADER_H + rows + HERO_MARGIN + hero_height(&state) + footer
         );
 
         // The watch row and the focus stage each replace the other, and the
@@ -1788,6 +2329,140 @@ mod tests {
         let hero = hero_height(&state);
         let expected = HERO_PAD_Y * 2.0 + HERO_HEAD_H + WATCH_MARGIN + WATCH_ROW_H;
         assert!(hero >= expected, "hero {hero} < {expected}");
+    }
+
+    #[test]
+    fn the_collapsed_list_is_the_selected_row_plus_more() {
+        let mut state = six_visible();
+        state.expanded = true;
+        assert!(!state.list_expanded, "a fresh popover starts collapsed");
+        assert_eq!(hidden_list_count(&state), 5);
+        let selected_extra =
+            popover::row_extra_height(state.selected().expect("selected"), state.now);
+        let list = ROW_H + selected_extra + ROW_GAP + MORE_H + LIST_PAD * 2.0;
+        let footer = FOOTER_MARGIN + FOOTER_DIVIDER + FOOTER_PAD_TOP + FOOTER_H + FOOTER_PAD_BOTTOM;
+        let expected = (2.0 + HEADER_H + list + HERO_MARGIN + hero_height(&state) + footer)
+            .clamp(120.0, POPOVER_MAX_H);
+        assert!((popover_height(&state) - expected).abs() < 0.01);
+
+        state.list_expanded = true;
+        let expanded = popover_height(&state);
+        assert!(
+            expanded > expected,
+            "the full roster is taller than the strip"
+        );
+        assert!(expanded <= POPOVER_MAX_H);
+    }
+
+    #[test]
+    fn a_single_agent_has_no_more_strip_and_never_collapses() {
+        let mut one = six_visible();
+        one.hidden = QUOTA_AGENT_IDS[1..]
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        one.expanded = true;
+        assert_eq!(hidden_list_count(&one), 0);
+        one.list_expanded = true;
+        let unfolded = popover_height(&one);
+        one.list_expanded = false;
+        assert!(
+            (popover_height(&one) - unfolded).abs() < 1e-3,
+            "one row is one row either way: no `+0 more`"
+        );
+    }
+
+    #[test]
+    fn a_failed_selected_agent_keeps_its_flat_row_collapsed() {
+        let mut state = six_visible();
+        state.expanded = true;
+        state.selected_id = Some("claude".to_string());
+        {
+            let claude = state
+                .agents
+                .iter_mut()
+                .find(|agent| agent.id == "claude")
+                .expect("claude");
+            claude.state = QuotaState::Failed;
+            claude.err = Some("kiro-cli isn't installed or isn't on PATH.".to_string());
+            claude.used = None;
+        }
+        // A failed row prints its reason on the main line and paints no
+        // subline, so the collapsed strip is one flat row plus `+N more`.
+        assert_eq!(
+            state.selected().expect("selected").state,
+            QuotaState::Failed
+        );
+        let list = ROW_H + ROW_GAP + MORE_H + LIST_PAD * 2.0;
+        let footer = FOOTER_MARGIN + FOOTER_DIVIDER + FOOTER_PAD_TOP + FOOTER_H + FOOTER_PAD_BOTTOM;
+        let expected = (2.0 + HEADER_H + list + HERO_MARGIN + hero_height(&state) + footer)
+            .clamp(120.0, POPOVER_MAX_H);
+        assert!((popover_height(&state) - expected).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_list_glide_retargets_from_the_painted_height() {
+        let mut state = six_visible();
+        state.expanded = true;
+        state.list_expanded = true;
+        state.now_ms = 0;
+        state.snap_card_height();
+        let expanded_h = popover_height(&state);
+
+        // Start folding, then reverse mid-flight: the return starts where the
+        // collapse had painted, never from a settled end.
+        let previous_h = state.displayed_popover_height();
+        state.list_expanded = false;
+        state.glide_list_height(previous_h);
+        let collapsed_h = popover_height(&state);
+        assert!(state.card_h_t.active(0));
+        assert_eq!(state.card_h_t.duration_ms, feel().fast_ms);
+        assert!(feel().fast_ms < 200, "the disclosure lands inside 200 ms");
+        state.now_ms = feel().fast_ms / 2;
+        let mid = state.displayed_popover_height();
+        assert!(
+            mid < expanded_h && mid > collapsed_h,
+            "mid-flight height {mid}"
+        );
+        let resume_from = state.displayed_popover_height();
+        state.list_expanded = true;
+        state.glide_list_height(resume_from);
+        assert!(
+            (state.card_h_t.from - mid).abs() < 1e-3,
+            "resumed from {mid}, not a settled end"
+        );
+        state.now_ms += feel().fast_ms;
+        assert!((state.displayed_popover_height() - expanded_h).abs() < 0.01);
+        assert!(!state.card_h_t.active(state.now_ms));
+
+        // Reduced motion snaps: the arrival lands, travel never starts.
+        state.reduced_motion = true;
+        state.now_ms += 1;
+        let settled = state.displayed_popover_height();
+        state.list_expanded = false;
+        state.glide_list_height(settled);
+        assert!(!state.card_h_t.active(state.now_ms));
+        assert!((state.displayed_popover_height() - popover_height(&state)).abs() < 0.01);
+    }
+
+    #[gpui::test]
+    async fn opening_starts_collapsed_and_leaving_the_panel_folds(cx: &mut TestAppContext) {
+        let pill = cx.new(|_| TaskbarPill::new(six_visible()));
+        pill.update(cx, |pill, cx| {
+            pill.set_list_expanded(true, cx);
+            pill.set_expanded(true, cx);
+        });
+        assert!(
+            !pill.read_with(cx, |pill, _| pill.state().list_expanded),
+            "every open starts on the selected row plus `+N more`"
+        );
+        pill.update(cx, |pill, cx| pill.set_list_expanded(true, cx));
+        assert!(pill.read_with(cx, |pill, _| pill.state().list_expanded));
+        pill.update(cx, |pill, cx| pill.pointer_left(cx));
+        assert!(
+            !pill.read_with(cx, |pill, _| pill.state().list_expanded),
+            "leaving the window folds the list without a mouse move"
+        );
     }
 
     #[test]
@@ -1880,7 +2555,8 @@ mod tests {
         // Two headers over two short rows each, one group gap between them.
         let block = GROUP_HEAD_H * 2.0 + GROUP_GAP + 4.0 * (METRIC_GAP + METRIC_H);
         assert!((metric_block_height(&rows) - block).abs() < 0.01);
-        let head = HERO_PAD_Y * 2.0 + HERO_HEAD_H + HERO_ROWS_MT + HERO_DIVIDER + HERO_ROWS_PT;
+        let head =
+            2.0 + HERO_PAD_Y * 2.0 + HERO_HEAD_H + HERO_ROWS_MT + HERO_DIVIDER + HERO_ROWS_PT;
         assert!((hero_height(&state) - (head + block)).abs() < 0.01);
     }
 
@@ -1916,7 +2592,6 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert!(rows[1].used.is_none());
         assert!(!popover::metric_row_stacks(&rows[1]));
-        assert!((extra_metric_lines(&rows) - 0.0).abs() < 0.01);
         assert!((metric_block_height(&rows) - (2.0 * METRIC_H + METRIC_GAP)).abs() < 0.01);
     }
 
@@ -1977,6 +2652,7 @@ mod tests {
         // `Quota-Ready Watch` row and the footer out of the card.
         let mut state = six_visible();
         state.expanded = true;
+        state.list_expanded = true;
         state.selected_id = Some("claude".to_string());
         let plain_hero = hero_height(&state);
         let short_card = popover_height(&state);
@@ -2089,10 +2765,10 @@ mod tests {
         // capsule funds it with zero overflow.
         let mut state = six_visible();
         let resting = pill_width(&state, 400.0).0;
-        state.hovered_id = Some("codex".to_string());
+        state.hovered_id = Some("opendesign".to_string());
         state.hover_t = Tween::settled(1.0);
         let hovered = pill_width(&state, 400.0).0;
-        assert_eq!(hovered - resting, TASKBAR_EXPAND_RESERVE);
+        assert_eq!(hovered - resting, READOUT_SINGLE_COLUMN_RESERVE);
         let region = painted_regions(&state, 1.0)[0];
         assert!(
             (region.w - hovered).abs() < 0.01,
@@ -2105,14 +2781,14 @@ mod tests {
         let mut state = six_visible();
         state.now_ms = 0;
         let resting = pill_width(&state, 400.0).0;
-        state.hovered_id = Some("codex".to_string());
-        state.capsule_id = Some("codex".to_string());
+        state.hovered_id = Some("opendesign".to_string());
+        state.capsule_id = Some("opendesign".to_string());
         state
             .hover_t
             .to_curve(1.0, 0, feel().base_ms, Curve::EaseOut, true);
         state.now_ms = feel().base_ms;
         let open = pill_width(&state, 400.0).0;
-        assert!((open - resting - TASKBAR_EXPAND_RESERVE).abs() < 0.01);
+        assert!((open - resting - READOUT_SINGLE_COLUMN_RESERVE).abs() < 0.01);
 
         // Leaving keeps the old id mounted on the readout and runs the exit.
         state.hovered_id = None;
@@ -2125,7 +2801,7 @@ mod tests {
             true,
         );
         assert!(state.hover_capsule_active());
-        assert_eq!(state.capsule_id(), Some("codex"));
+        assert_eq!(state.capsule_id(), Some("opendesign"));
         state.now_ms += feel().exit_base_ms / 2;
         assert!((pill_width(&state, 400.0).0 - open).abs() < 0.01);
 
@@ -2136,83 +2812,730 @@ mod tests {
     }
 
     #[test]
-    fn the_shared_row_highlight_glides_to_the_new_row() {
+    fn reversing_watch_preserves_the_current_position_and_restores_the_row() {
         let mut state = six_visible();
-        state.now_ms = 0;
-        let from = LIST_PAD;
-        let to = LIST_PAD + 3.0 * (ROW_H + ROW_GAP);
-        state.row_hover_y = Tween::settled(from);
-        state.row_hover_alpha = Tween::settled(1.0);
-        state
-            .row_hover_y
-            .to_curve(to, 0, feel().row_glide_ms, Curve::EaseOut, true);
-        assert!(state.row_hover_y.active(0));
-        let (start, alpha) = state.row_hover();
-        assert!((start - from).abs() < 0.01 && alpha == 1.0);
-        state.now_ms = feel().row_glide_ms;
-        let (end, _) = state.row_hover();
-        assert!((end - to).abs() < 0.01, "the highlight glided to {end}");
-        assert!(!state.row_hover_y.active(state.now_ms));
-
-        // Reduced motion lands at once.
-        state.row_hover_y.to_curve(
-            from,
-            state.now_ms,
-            feel().row_glide_ms,
-            Curve::EaseOut,
-            false,
-        );
-        assert!((state.row_hover_y.value(state.now_ms) - from).abs() < 0.01);
-    }
-
-    #[test]
-    fn selecting_an_agent_sweeps_the_hero_ring_from_the_previous_arcs() {
-        let mut state = six_visible();
-        state.now_ms = 0;
-        state.selected_id = Some("claude".to_string());
-        state.capture_hero();
-        let previous = state.hero_arcs();
-        state.selected_id = Some("codex".to_string());
-        state.sync_counter();
-        state.sweep_hero();
-        assert!(state.hero_arc_t.active(0), "the ring starts a 360 ms sweep");
-        assert!(state.hero_meter_t.active(0), "the LED meter sweeps too");
-        assert_eq!(
-            state.hero_arcs(),
-            previous,
-            "the sweep starts on the old arcs"
-        );
-        state.now_ms = feel().ring_ms;
-        let target = agent_arcs(state.inspected().expect("codex"));
-        assert_eq!(state.hero_arcs(), target, "the sweep lands on the new arcs");
-        assert!(!state.hero_arc_t.active(state.now_ms));
-    }
-
-    #[test]
-    fn the_watch_stage_slides_out_before_it_unmounts() {
-        let mut state = six_visible();
-        state.now_ms = 0;
         state.watch_stage_open = true;
-        state.watch_stage_dir = 1.0;
-        state.watch_stage_t = Tween::settled(1.0);
-        assert!(state.watch_stage_visible());
-        assert!((state.watch_stage_paint().0 - 0.0).abs() < 0.01);
-
-        // Back: the stage stays mounted while it travels -14 px and fades.
-        state.watch_stage_open = false;
-        state.watch_stage_dir = -1.0;
-        state.watch_stage_t = Tween::settled(0.0);
         state
             .watch_stage_t
             .to_curve(1.0, 0, feel().base_ms, Curve::EaseOut, true);
-        assert!(state.watch_stage_visible());
-        state.now_ms = feel().base_ms / 2;
-        let (offset, alpha) = state.watch_stage_paint();
+        state.now_ms = 80;
+        let before = state.watch_stage_t.value(80);
+        assert!(before > 0.0 && before < 1.0);
+        state.watch_stage_open = false;
+        state
+            .watch_stage_t
+            .to_curve(0.0, 80, feel().base_ms, Curve::EaseOut, true);
+        assert_eq!(before, state.watch_stage_t.value(80));
+        assert!(state.watch_stage_paint().0 < 0.0);
+        state.now_ms += feel().base_ms;
+        assert_eq!(state.watch_stage_paint(), (0.0, 1.0));
+    }
+
+    #[test]
+    fn the_visual_capsule_breathes_inside_a_region_that_never_thrashes() {
+        let mut state = six_visible();
+        state.now_ms = 0;
+        let resting = painted_regions(&state, 1.0);
+        assert_eq!(resting.len(), 1);
+        let fit = strip_fit(&state, resting[0].w);
+        let rest = resting_width(&fit);
         assert!(
-            offset < 0.0 && alpha > 0.0 && alpha < 1.0,
-            "{offset} {alpha}"
+            (rest - resting[0].w).abs() < 0.01,
+            "the resting capsule hugs its marks"
         );
+
+        state.hovered_id = Some("opendesign".to_string());
+        state.capsule_id = Some("opendesign".to_string());
+        state
+            .hover_t
+            .to_curve(1.0, 0, feel().base_ms, Curve::EaseOut, true);
+        // The window region takes the reserve on the first painted hover frame,
+        // then holds perfectly still while the cream surface grows inside it.
+        state.now_ms = 1;
+        let region = painted_regions(&state, 1.0);
+        let reserved = rest + READOUT_SINGLE_COLUMN_RESERVE;
+        assert!((region[0].w - reserved).abs() < 0.01);
+
+        let mut last = 0.0;
+        for step in 0..=10 {
+            state.now_ms = 1 + (feel().base_ms - 1) * step / 10;
+            let width = visual_capsule_width(
+                rest,
+                region[0].w,
+                expand_for(&state),
+                READOUT_SINGLE_COLUMN_RESERVE,
+            );
+            assert!(width + 1e-4 >= last, "capsule width went backwards");
+            last = width;
+            assert_eq!(
+                painted_regions(&state, 1.0),
+                region,
+                "the published region moved on a hover frame"
+            );
+        }
+        assert!((last - reserved).abs() < 0.01, "the capsule fully opens");
+    }
+
+    #[test]
+    fn expanding_the_pill_leaves_the_marks_and_open_panel_anchored() {
+        let mut state = six_visible();
+        state.expanded = true;
+        let rest = painted_regions(&state, 1.0);
+        state.hovered_id = Some("codex".into());
+        state.hover_t = Tween::settled(1.0);
+        let expanded = painted_regions(&state, 1.0);
+        assert_eq!(rest[0].x, expanded[0].x);
+        assert_eq!(rest[1].x, expanded[1].x);
+        assert!(expanded[0].w > rest[0].w);
+    }
+
+    #[test]
+    fn the_selection_underline_glides_between_marks_and_snaps_under_reduced_motion() {
+        let mut state = six_visible();
+        state.now_ms = 0;
+        state.selected_id = Some("claude".to_string());
+        state.snap_selected_bar();
+        assert!(state.selected_bar_t.value(0).abs() < 0.01);
+
+        state.selected_id = Some("antigravity".to_string());
+        state.glide_selected_bar();
+        assert!(state.selected_bar_t.active(0));
+        assert!(
+            state.selected_bar_t.value(0).abs() < 0.01,
+            "the glide starts on the old mark"
+        );
+        state.now_ms = feel().row_glide_ms / 2;
+        let mid = state.selected_bar_t.value(state.now_ms);
+        assert!(mid > 0.0 && mid < 3.0, "mid-flight index {mid}");
+        state.now_ms = feel().row_glide_ms;
+        assert!((state.selected_bar_t.value(state.now_ms) - 3.0).abs() < 0.01);
+        assert!(!state.selected_bar_t.active(state.now_ms));
+
+        // Reduced motion lands on the target at once - the underline still
+        // points at the new mark, it just gets there without travel.
+        state.reduced_motion = true;
+        state.selected_id = Some("opencode".to_string());
+        state.glide_selected_bar();
+        assert!((state.selected_bar_t.value(state.now_ms) - 5.0).abs() < 0.01);
+        assert!(!state.selected_bar_t.active(state.now_ms));
+    }
+
+    #[test]
+    fn the_card_height_glides_between_agents_and_never_outgrows_its_region() {
+        let mut state = six_visible();
+        state.expanded = true;
+        state.now_ms = 0;
+        state.selected_id = Some("grokbot".to_string());
+        state.snap_card_height();
+        let from_h = popover_height(&state);
+        assert!((state.displayed_popover_height() - from_h).abs() < 0.01);
+
+        state.selected_id = Some("antigravity".to_string());
+        state.glide_card_height(from_h);
+        let to_h = popover_height(&state);
+        assert!(
+            (from_h - to_h).abs() > 1.0,
+            "the two heroes differ in height"
+        );
+        assert!(state.card_h_t.active(0));
+        for step in 0..=10 {
+            state.now_ms = feel().base_ms * step / 10;
+            let displayed = state.displayed_popover_height();
+            let region = state.region_popover_height();
+            assert!(
+                region + 1e-3 >= displayed,
+                "region {region} clipped the card at {displayed}"
+            );
+            assert!(displayed >= from_h.min(to_h) - 1e-3);
+            assert!(displayed <= from_h.max(to_h) + 1e-3);
+        }
+        assert!((state.displayed_popover_height() - to_h).abs() < 0.01);
+        assert!(!state.card_h_t.active(feel().base_ms));
+
+        // A fresh open snaps: the card starts at its true height, so opening
+        // plays the rise and fade only, never a stretch.
+        state.card_h_t = Tween::settled(0.0);
+        state.now_ms = 0;
+        state.snap_card_height();
+        assert!((state.card_h_t.value(0) - popover_height(&state)).abs() < 0.01);
+        assert!(!state.card_h_t.active(0));
+    }
+
+    #[test]
+    fn the_card_height_glides_when_the_watch_stage_toggles() {
+        let mut state = six_visible();
+        state.expanded = true;
+        state.watch_enabled = true;
+        state.now_ms = 0;
+        state.selected_id = Some("codex".to_string());
+        state.snap_card_height();
+        let collapsed = popover_height(&state);
+
+        // The same state change `toggle_watch_stage` makes, then its glide.
+        state.watch_stage_open = true;
+        state.glide_card_height(collapsed);
+        let staged = popover_height(&state);
+        assert!(staged > collapsed, "the focus stage is taller than the row");
+        assert!(state.card_h_t.active(0));
         state.now_ms = feel().base_ms;
-        assert!(!state.watch_stage_visible(), "the stage unmounts when done");
+        assert!((state.displayed_popover_height() - staged).abs() < 0.01);
+        assert!(!state.card_h_t.active(state.now_ms));
+        assert!(state.region_popover_height() + 1e-3 >= state.displayed_popover_height());
+    }
+
+    /// A pill over `six_visible()` with the named readings and the odometer
+    /// already showing `settled`, which is what `from_snapshot` leaves behind.
+    fn ticker_pill(
+        cx: &mut TestAppContext,
+        used: &[(&str, f64)],
+        settled: f32,
+    ) -> Entity<TaskbarPill> {
+        let mut state = six_visible();
+        for (id, value) in used {
+            set_used(&mut state, id, *value);
+        }
+        state.ticker_t = Tween::settled(settled);
+        cx.new(|_| TaskbarPill::new(state))
+    }
+
+    /// `six_visible()` keeps all eleven readings even when five marks are
+    /// hidden, so a reading is set by id, never by its vector index.
+    fn set_used(state: &mut PillState, id: &str, used: f64) {
+        state
+            .agents
+            .iter_mut()
+            .find(|agent| agent.id == id)
+            .unwrap_or_else(|| panic!("{id} is a roster agent"))
+            .used = Some(used);
+    }
+
+    #[gpui::test]
+    async fn selecting_an_agent_rolls_the_hero_number_upward(cx: &mut TestAppContext) {
+        let pill = ticker_pill(cx, &[("claude", 32.0), ("codex", 100.0)], 32.0);
+        pill.update(cx, |pill, cx| pill.select("codex", cx));
+
+        let (from, to, started, duration) = pill.read_with(cx, |pill, _| {
+            let ticker = pill.state().ticker_t;
+            (
+                ticker.from,
+                ticker.to,
+                ticker.started_ms,
+                ticker.duration_ms,
+            )
+        });
+        assert!((from - 32.0).abs() < 0.01, "rolls from 32, not 0: {from}");
+        assert!((to - 100.0).abs() < 0.01);
+        assert_eq!(duration, feel().ticker_ms, "the ticker's own clock");
+        assert!(pill.read_with(cx, |pill, _| pill.animating()), "frames run");
+        let mid = pill.read_with(cx, |pill, _| {
+            pill.state().ticker_t.value(started + duration / 2)
+        });
+        assert!(mid > 32.0 && mid < 100.0, "mid-flight value {mid}");
+        assert!(pill.read_with(cx, |pill, _| pill
+            .state()
+            .ticker_t
+            .active(started + duration - 1)));
+        assert!(!pill.read_with(cx, |pill, _| pill
+            .state()
+            .ticker_t
+            .active(started + duration)));
+    }
+
+    #[gpui::test]
+    async fn selecting_an_agent_rolls_the_hero_number_downward(cx: &mut TestAppContext) {
+        let pill = ticker_pill(cx, &[("claude", 63.0), ("codex", 2.0)], 63.0);
+        pill.update(cx, |pill, cx| pill.select("codex", cx));
+
+        let (from, to, started, duration) = pill.read_with(cx, |pill, _| {
+            let ticker = pill.state().ticker_t;
+            (
+                ticker.from,
+                ticker.to,
+                ticker.started_ms,
+                ticker.duration_ms,
+            )
+        });
+        assert!((from - 63.0).abs() < 0.01);
+        assert!((to - 2.0).abs() < 0.01);
+        let mid = pill.read_with(cx, |pill, _| {
+            pill.state().ticker_t.value(started + duration / 2)
+        });
+        assert!(mid < 63.0 && mid > 2.0, "mid-flight value {mid}");
+    }
+
+    #[gpui::test]
+    async fn a_mid_flight_select_resumes_from_the_painted_value(cx: &mut TestAppContext) {
+        let pill = ticker_pill(
+            cx,
+            &[("claude", 32.0), ("codex", 100.0), ("opendesign", 63.0)],
+            32.0,
+        );
+        pill.update(cx, |pill, cx| pill.select("codex", cx));
+        let first = pill.read_with(cx, |pill, _| pill.state().ticker_t);
+        // Let the first roll paint a few frames before it is retargeted.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        pill.update(cx, |pill, cx| pill.select("opendesign", cx));
+        let second = pill.read_with(cx, |pill, _| pill.state().ticker_t);
+        let painted = first.value(second.started_ms);
+        assert!(
+            painted > 32.0 && painted < 100.0,
+            "the first roll is mid-flight at {painted}"
+        );
+        assert!(
+            (second.from - painted).abs() < 1e-3,
+            "resumed from {} instead of the painted {painted}",
+            second.from
+        );
+        assert!((second.to - 63.0).abs() < 0.01);
+    }
+
+    #[gpui::test]
+    async fn reduced_motion_settles_the_hero_number_without_a_roll(cx: &mut TestAppContext) {
+        let mut state = six_visible();
+        set_used(&mut state, "claude", 32.0);
+        set_used(&mut state, "codex", 100.0);
+        state.ticker_t = Tween::settled(32.0);
+        state.reduced_motion = true;
+        let pill = cx.new(|_| TaskbarPill::new(state));
+
+        // A select lands immediately at the new reading.
+        pill.update(cx, |pill, cx| pill.select("codex", cx));
+        let (value, active) = pill.read_with(cx, |pill, _| {
+            let ticker = pill.state().ticker_t;
+            (
+                ticker.value(pill.state().now_ms),
+                ticker.active(pill.state().now_ms),
+            )
+        });
+        assert!((value - 100.0).abs() < 0.01, "landed at {value}");
+        assert!(!active);
+
+        // Turning reduced motion on mid-roll also lands on the target.
+        let mut state = six_visible();
+        set_used(&mut state, "claude", 32.0);
+        set_used(&mut state, "codex", 100.0);
+        state.ticker_t = Tween::settled(32.0);
+        let pill = cx.new(|_| TaskbarPill::new(state));
+        pill.update(cx, |pill, cx| pill.select("codex", cx));
+        assert!(pill.read_with(cx, |pill, _| pill
+            .state()
+            .ticker_t
+            .active(pill.state().now_ms)));
+        pill.update(cx, |pill, _| pill.set_reduced_motion(true));
+        let (value, active) = pill.read_with(cx, |pill, _| {
+            let ticker = pill.state().ticker_t;
+            (
+                ticker.value(pill.state().now_ms),
+                ticker.active(pill.state().now_ms),
+            )
+        });
+        assert!((value - 100.0).abs() < 0.01, "settled at {value}");
+        assert!(!active);
+    }
+
+    #[gpui::test]
+    async fn a_fresh_open_rolls_in_from_zero_and_a_new_reading_rolls(cx: &mut TestAppContext) {
+        // Opening the popover rolls the hero odometer upward from 0 to the reading.
+        let mut state = six_visible();
+        set_used(&mut state, "claude", 47.0);
+        let pill = cx.new(|_| TaskbarPill::new(state));
+        pill.update(cx, |pill, cx| pill.set_expanded(true, cx));
+        let (from, to, active) = pill.read_with(cx, |pill, _| {
+            let ticker = pill.state().ticker_t;
+            (ticker.from, ticker.to, ticker.active(pill.state().now_ms))
+        });
+        assert!((from - 0.0).abs() < 0.01, "fresh open rolls from {from}");
+        assert!((to - 47.0).abs() < 0.01, "fresh open targets {to}");
+        assert!(active, "fresh open animates when motion is enabled");
+
+        // Once settled, a live reading rolls from that painted number.
+        pill.update(cx, |pill, _| {
+            pill.state.ticker_t = Tween::settled(100.0);
+        });
+        let snapshot = pill.read_with(cx, |pill, _| {
+            let mut state = pill.state().clone();
+            set_used(&mut state, "claude", 64.0);
+            QuotaSnapshot {
+                readings: state.agents,
+            }
+        });
+        pill.update(cx, |pill, cx| pill.set_snapshot(&snapshot, cx));
+        let (from, to) = pill.read_with(cx, |pill, _| {
+            let ticker = pill.state().ticker_t;
+            (ticker.from, ticker.to)
+        });
+        assert!((from - 100.0).abs() < 0.01, "rolled from {from}");
+        assert!((to - 64.0).abs() < 0.01);
+    }
+
+    #[gpui::test]
+    async fn clicking_an_agent_mark_opens_switches_and_toggles_its_usage(cx: &mut TestAppContext) {
+        let pill = ticker_pill(cx, &[("claude", 98.0), ("codex", 100.0)], 100.0);
+        // Start closed with Codex selected. Clicking Claude opens the popover
+        // directly on Claude's usage (never cycling to a neighbor).
+        pill.update(cx, |pill, cx| {
+            pill.state.selected_id = Some("codex".into());
+            pill.state.expanded = false;
+            pill.agent_clicked("claude", cx);
+        });
+        pill.read_with(cx, |pill, _| {
+            assert!(pill.state().expanded, "click opens popover");
+            assert_eq!(pill.state().selected_id.as_deref(), Some("claude"));
+            let ticker = pill.state().ticker_t;
+            assert!((ticker.from - 0.0).abs() < 0.01, "from={}", ticker.from);
+            assert!((ticker.to - 98.0).abs() < 0.01, "to={}", ticker.to);
+            assert!(
+                ticker.active(pill.state().now_ms),
+                "fresh open rolls from 0"
+            );
+        });
+
+        // Once settled on Claude (98%), clicking Codex (100%) keeps the popover
+        // open, switches to Codex, and rolls the hero ticker upward 98 -> 100.
+        pill.update(cx, |pill, cx| {
+            pill.state.ticker_t = Tween::settled(98.0);
+            pill.agent_clicked("codex", cx);
+        });
+        pill.read_with(cx, |pill, _| {
+            assert!(pill.state().expanded, "switching agent keeps popover open");
+            assert_eq!(pill.state().selected_id.as_deref(), Some("codex"));
+            let ticker = pill.state().ticker_t;
+            assert!((ticker.from - 98.0).abs() < 0.01, "from={}", ticker.from);
+            assert!((ticker.to - 100.0).abs() < 0.01, "to={}", ticker.to);
+            assert!(ticker.active(pill.state().now_ms), "ticker rolls on switch");
+        });
+
+        // Clicking the already-open agent (Codex) again closes the popover.
+        pill.update(cx, |pill, cx| pill.agent_clicked("codex", cx));
+        pill.read_with(cx, |pill, _| {
+            assert!(!pill.state().expanded, "re-clicking active agent closes");
+        });
+    }
+
+    #[test]
+    fn a_narrow_but_usable_slot_keeps_a_readable_mark_plus_n() {
+        // 100 DIP fits one 36 px mark plus the 30 px counter: readable, not a
+        // dot. The old solver subtracted the 128 DIP reserve first and folded
+        // this slot to the status dot.
+        let mut state = six_visible();
+        let (width, fit) = pill_width(&state, 100.0);
+        assert!(!fit.dot, "a usable slot never folds to a dot");
+        assert_eq!(fit.shown.len(), 1);
+        assert_eq!(fit.hidden, 5);
+        assert!((width - (PILL_PAD_X * 2.0 + SEGMENT_W + MORE_W)).abs() < 0.01);
+        // Keep the same marks at rest and on hover.
+        state.hovered_id = Some("codex".to_string());
+        state.hover_t = Tween::settled(1.0);
+        let (hovered_w, hovered_fit) = pill_width(&state, 100.0);
+        assert_eq!(hovered_fit.shown, fit.shown);
+        assert!(
+            (hovered_w - width).abs() < 0.01,
+            "a partial readout must not crowd the marks"
+        );
+    }
+
+    #[test]
+    fn vertical_capsule_is_the_stacked_content_not_the_free_slot() {
+        // A full 11-agent roster in a 400 px left slot stacks 8 rows plus
+        // `+N`: the capsule is 388 px centred in the slot, and paint reads
+        // the same bound.
+        let mut state = six_visible();
+        state.hidden = Vec::new();
+        state.host = host_in(
+            TaskbarEdge::Left,
+            TaskbarBox::new(0, 340, 48, 400),
+            TaskbarBox::new(0, 0, 48, 1080),
+            TaskbarBox::new(0, 0, 1920, 1080),
+            1.0,
+        );
+        let regions = painted_regions(&state, 1.0);
+        assert_eq!(regions.len(), 1);
+        let pill = regions[0];
+        assert!((pill.h - 388.0).abs() < 0.01, "stacked height {pill:?}");
+        assert!((pill.y - (340.0 + (400.0 - 388.0) / 2.0)).abs() < 1.01);
+        assert!(pill.h < 400.0, "never intercepts the whole free slot");
+        let fit = vertical_fit(state.visible().len(), 400.0);
+        assert_eq!(fit.shown, 8);
+        assert_eq!(fit.hidden, 3);
+        assert!((vertical_capsule_height(fit) - 388.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn missing_monitor_bounds_do_not_squeeze_the_popover_into_the_taskbar() {
+        let mut state = six_visible();
+        state.host.monitor = TaskbarBox::default();
+        state.expanded = true;
+        let regions = painted_regions(&state, 1.0);
+        assert!(regions[1].h > state.host.bar_rect.h as f32);
+        assert!(regions[1].bottom() <= regions[0].y);
+    }
+
+    #[test]
+    fn popover_matrix_stays_inside_the_monitor_on_every_edge_and_scale() {
+        // 100/125/150/200%, constrained spans, and nonzero origins share one
+        // assertion: the card stays inside the monitor with an 8 px margin.
+        let cases = [
+            (
+                1.0,
+                TaskbarEdge::Bottom,
+                TaskbarBox::new(0, 1032, 1920, 48),
+                TaskbarBox::new(0, 0, 1920, 1080),
+            ),
+            (
+                1.25,
+                TaskbarEdge::Bottom,
+                TaskbarBox::new(0, 1290, 1920, 60),
+                TaskbarBox::new(0, 0, 1920, 1350),
+            ),
+            (
+                1.5,
+                TaskbarEdge::Top,
+                TaskbarBox::new(100, 0, 600, 72),
+                TaskbarBox::new(100, 0, 800, 900),
+            ),
+            (
+                2.0,
+                TaskbarEdge::Bottom,
+                TaskbarBox::new(-1920, 1032, 900, 96),
+                TaskbarBox::new(-1920, 0, 1920, 1080),
+            ),
+            (
+                1.0,
+                TaskbarEdge::Left,
+                TaskbarBox::new(0, 200, 48, 400),
+                TaskbarBox::new(0, 0, 1920, 1080),
+            ),
+            (
+                1.5,
+                TaskbarEdge::Right,
+                TaskbarBox::new(1872, 100, 72, 600),
+                TaskbarBox::new(100, -200, 1920, 1200),
+            ),
+            // Shallow height: the card shrinks to the room above the pill.
+            (
+                1.0,
+                TaskbarEdge::Bottom,
+                TaskbarBox::new(0, 400, 900, 48),
+                TaskbarBox::new(0, 0, 1920, 448),
+            ),
+        ];
+        for (scale, edge, slot, monitor) in cases {
+            let bar = match edge {
+                TaskbarEdge::Bottom => TaskbarBox::new(
+                    monitor.x,
+                    monitor.bottom() - (48.0 * scale) as i32,
+                    monitor.w,
+                    (48.0 * scale) as i32,
+                ),
+                TaskbarEdge::Top => {
+                    TaskbarBox::new(monitor.x, monitor.y, monitor.w, (48.0 * scale) as i32)
+                }
+                TaskbarEdge::Left => {
+                    TaskbarBox::new(monitor.x, monitor.y, (48.0 * scale) as i32, monitor.h)
+                }
+                TaskbarEdge::Right => TaskbarBox::new(
+                    monitor.right() - (48.0 * scale) as i32,
+                    monitor.y,
+                    (48.0 * scale) as i32,
+                    monitor.h,
+                ),
+            };
+            let mut state = six_visible();
+            state.host = host_in(edge, slot, bar, monitor, scale);
+            state.expanded = true;
+            let regions = painted_regions(&state, scale);
+            assert_eq!(regions.len(), 2, "{edge:?} @{scale}");
+            let card = regions[1];
+            let margin = 8.0 * scale - 0.01;
+            assert!(
+                card.x >= monitor.x as f32 + margin,
+                "{edge:?} @{scale}: {card:?} in {monitor:?}"
+            );
+            assert!(
+                card.y >= monitor.y as f32 + margin,
+                "{edge:?} @{scale}: {card:?} in {monitor:?}"
+            );
+            assert!(
+                card.right() <= monitor.right() as f32 - margin,
+                "{edge:?} @{scale}: {card:?} in {monitor:?}"
+            );
+            assert!(
+                card.bottom() <= monitor.bottom() as f32 - margin,
+                "{edge:?} @{scale}: {card:?} in {monitor:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn window_envelope_contains_every_painted_rect_across_edges_scales_and_states() {
+        let edges = [
+            TaskbarEdge::Bottom,
+            TaskbarEdge::Top,
+            TaskbarEdge::Left,
+            TaskbarEdge::Right,
+        ];
+        let scales = [1.0f32, 1.25, 1.5, 2.0];
+        let monitor = TaskbarBox::new(0, 0, 1920, 1200);
+
+        for scale in scales {
+            let bar_thick = (48.0 * scale).round() as i32;
+            for edge in edges {
+                let (bar, slot) = match edge {
+                    TaskbarEdge::Bottom => (
+                        TaskbarBox::new(0, monitor.h - bar_thick, monitor.w, bar_thick),
+                        TaskbarBox::new(0, monitor.h - bar_thick, 520, bar_thick),
+                    ),
+                    TaskbarEdge::Top => (
+                        TaskbarBox::new(0, 0, monitor.w, bar_thick),
+                        TaskbarBox::new(1200, 0, 520, bar_thick),
+                    ),
+                    TaskbarEdge::Left => (
+                        TaskbarBox::new(0, 0, bar_thick, monitor.h),
+                        TaskbarBox::new(0, 620, bar_thick, 480),
+                    ),
+                    TaskbarEdge::Right => (
+                        TaskbarBox::new(monitor.w - bar_thick, 0, bar_thick, monitor.h),
+                        TaskbarBox::new(monitor.w - bar_thick, 160, bar_thick, 480),
+                    ),
+                };
+
+                let mut rest = six_visible();
+                rest.host = host_in(edge, slot, bar, monitor, scale);
+                let env = window_envelope(&rest, scale).expect("envelope for valid slot");
+
+                // Resting pill
+                for rect in painted_regions(&rest, scale) {
+                    assert!(
+                        rect_contains(env, rect),
+                        "rest {edge:?} @{scale}: {rect:?} outside {env:?}"
+                    );
+                }
+
+                // Hovered pill
+                let mut hovered = rest.clone();
+                hovered.hovered_id = Some("claude".into());
+                hovered.capsule_id = Some("claude".into());
+                hovered.hover_t = Tween::settled(1.0);
+                assert_eq!(
+                    window_envelope(&hovered, scale),
+                    Some(env),
+                    "hover must not resize envelope ({edge:?} @{scale})"
+                );
+                for rect in painted_regions(&hovered, scale) {
+                    assert!(
+                        rect_contains(env, rect),
+                        "hovered {edge:?} @{scale}: {rect:?} outside {env:?}"
+                    );
+                }
+
+                // Open popover with watch stage active
+                let mut open = hovered.clone();
+                open.expanded = true;
+                open.open_t = Tween::settled(1.0);
+                open.watch_enabled = true;
+                open.watch_stage_open = true;
+                open.watch_stage_t = Tween::settled(1.0);
+                assert_eq!(
+                    window_envelope(&open, scale),
+                    Some(env),
+                    "popover open must not resize envelope ({edge:?} @{scale})"
+                );
+                for rect in painted_regions(&open, scale) {
+                    assert!(
+                        rect_contains(env, rect),
+                        "open {edge:?} @{scale}: {rect:?} outside {env:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn window_envelope_stays_compact_on_sparse_wide_taskbar() {
+        let scale = 1.25f32;
+        let monitor = TaskbarBox::new(0, 0, 1920, 1200);
+        let bar = TaskbarBox::new(0, 1140, 1920, 60);
+        // Wide free slot on a sparse taskbar must not blow the window out to 1400 px.
+        let slot = TaskbarBox::new(0, 1140, 1400, 60);
+        let mut state = six_visible();
+        state.host = host_in(TaskbarEdge::Bottom, slot, bar, monitor, scale);
+        let env = window_envelope(&state, scale).expect("envelope");
+        let monitor_area = (monitor.w as f32) * (monitor.h as f32);
+        let env_area = env.w * env.h;
+        assert!(
+            env.w < 700.0,
+            "sparse taskbar envelope should stay tight around pill+popover, got w={}",
+            env.w
+        );
+        assert!(
+            env_area < monitor_area * 0.35,
+            "envelope area {env_area} should be well below monitor area {monitor_area}"
+        );
+    }
+
+    #[test]
+    fn window_envelope_budgets_roster_before_first_snapshot() {
+        let scale = 1.25f32;
+        let monitor = TaskbarBox::new(0, 0, 1920, 1200);
+        let bar = TaskbarBox::new(0, 1140, 1920, 60);
+        let slot = TaskbarBox::new(0, 1140, 800, 60);
+
+        let cold = PillState {
+            host: host_in(TaskbarEdge::Bottom, slot, bar, monitor, scale),
+            hidden: vec!["kiro".into(), "copilot".into()],
+            ..PillState::default()
+        };
+
+        let mut warm = cold.clone();
+        warm.agents = sample_agents();
+
+        assert_eq!(window_envelope(&cold, scale), window_envelope(&warm, scale));
+    }
+
+    #[test]
+    fn rounding_at_125_percent_never_opens_a_readout_the_slot_cannot_hold() {
+        // A narrow left slot at 125%: three marks plus `+N` rest at 146 px,
+        // which rounds to 183 physical px and reads back as 146.4 logical.
+        let mut state = PillState::from_snapshot(&QuotaSnapshot {
+            readings: QUOTA_AGENT_IDS[..7]
+                .iter()
+                .map(|id| {
+                    let mut agent = QuotaAgent::waiting(id);
+                    agent.state = QuotaState::Ok;
+                    agent.buckets = vec![
+                        QuotaWindow {
+                            label: "5h".into(),
+                            used: 0.0,
+                        },
+                        QuotaWindow {
+                            label: "week".into(),
+                            used: 77.0,
+                        },
+                    ];
+                    agent
+                })
+                .collect(),
+        });
+        state.host = TaskbarHostSnapshot {
+            edge: TaskbarEdge::Bottom,
+            bar_rect: TaskbarBox::new(0, 1152, 1920, 48),
+            slot: Some(TaskbarBox::new(0, 1152, 206, 48)),
+            monitor: TaskbarBox::new(0, 0, 1920, 1200),
+            scale: 1.25,
+            ..TaskbarHostSnapshot::default()
+        };
+        let id = state.visible()[1].id.clone();
+        state.hovered_id = Some(id.clone());
+        state.capsule_id = Some(id);
+        state.hover_t = Tween::settled(1.0);
+
+        let layout = solve_layout(&state, 1.25).expect("layout");
+        let fit = strip_fit(&state, layout.strip_room);
+        let painted = layout.pill.w / 1.25;
+        assert!(
+            painted > resting_width(&fit),
+            "the rounding this guards against"
+        );
+        assert!(!readout_fits(&state, &fit, layout.strip_room));
     }
 }

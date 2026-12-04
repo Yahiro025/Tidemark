@@ -218,6 +218,7 @@ impl ReplayAgent {
                 .as_ref()
                 .map(ReplayResetCredits::to_model),
             observed_at: self.observed_at,
+            sign_in_expired: false,
         }
     }
 }

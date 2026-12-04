@@ -7,13 +7,12 @@
 //! metadata.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
 use regex::Regex;
-use reqwest::blocking::Client;
 use serde::Serialize;
 
 use crate::backoff::{check_backoff, clear_backoff, record_backoff};
@@ -149,7 +148,7 @@ pub fn devin_with(
     let Ok(body) = body else {
         return Reading::fail("Couldn't reach Devin's server.");
     };
-    let Ok(client) = Client::builder().timeout(timeout).build() else {
+    let Some(client) = crate::http::client() else {
         return Reading::fail("Couldn't reach Devin's server.");
     };
     let Ok(response) = client
@@ -157,6 +156,7 @@ pub fn devin_with(
         .header("Content-Type", "application/json")
         .header("Connect-Protocol-Version", "1")
         .body(body)
+        .timeout(timeout)
         .send()
     else {
         return Reading::fail("Couldn't reach Devin's server.");
@@ -211,7 +211,7 @@ struct Metadata<'a> {
 
 /// `quota.ParseDevin`: plan, daily/weekly remaining percents and reset unix
 /// times. Ring = max(100 - daily, 100 - weekly).
-pub fn parse_devin(text: &str, _now: DateTime<Utc>) -> Reading {
+pub fn parse_devin(text: &str, now: DateTime<Utc>) -> Reading {
     let Ok(root) = core_io::parse_json(text) else {
         return Reading::fail("Devin's answer couldn't be read.");
     };
@@ -340,19 +340,39 @@ pub fn parse_devin(text: &str, _now: DateTime<Utc>) -> Reading {
             reset_text: String::new(),
         });
     }
+    if reading.ok() {
+        reading.observed_at = Some(now);
+    }
     reading
 }
 
 /// `quota.devinVersion`: latch only a good probe, so a cold-start timeout does
-/// not freeze the gate for the process lifetime.
+/// not freeze the gate for the process lifetime. The latch is per installed
+/// binary: an upgraded binary (a new mtime) is probed again.
 pub fn devin_version() -> String {
-    static VERSION: Mutex<Option<String>> = Mutex::new(None);
-    if let Some(version) = VERSION.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-        return version;
-    }
     let Some(exe) = find_exe("devin") else {
         return String::new();
     };
+    devin_version_for(&exe)
+}
+
+#[derive(Clone)]
+struct VersionLatch {
+    exe: PathBuf,
+    mtime: Option<SystemTime>,
+    version: String,
+}
+
+/// The version probe against one binary, for tests and the live path. Tests
+/// drive this with a fake `.cmd` instead of touching `PATH`.
+pub fn devin_version_for(exe: &Path) -> String {
+    static VERSION: Mutex<Option<VersionLatch>> = Mutex::new(None);
+    let mtime = std::fs::metadata(exe).and_then(|meta| meta.modified()).ok();
+    if let Some(latched) = VERSION.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        if latched.exe.as_path() == exe && latched.mtime == mtime {
+            return latched.version;
+        }
+    }
     let Ok(output) = ProcRunner::new(exe, &["version"])
         .timeout(VERSION_TIMEOUT)
         .run()
@@ -370,7 +390,11 @@ pub fn devin_version() -> String {
     let Some(version) = parse_devin_version(&text) else {
         return String::new();
     };
-    *VERSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(version.clone());
+    *VERSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(VersionLatch {
+        exe: exe.to_path_buf(),
+        mtime,
+        version: version.clone(),
+    });
     version
 }
 

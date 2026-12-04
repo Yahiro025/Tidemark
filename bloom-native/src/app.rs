@@ -4,7 +4,8 @@
 //! snapshots; services and platform are reached through their typed entry
 //! points, never from `ui/`.
 //!
-//! The pill is one monitor-sized, always-transparent popup window. The taskbar
+//! The pill is one tight, fixed-envelope, always-transparent popup window
+//! covering the union of the taskbar pill and its popover. The taskbar
 //! observer names the free slot, the pill paints inside it, and a published
 //! window region keeps every transparent pixel click-through to the desktop
 //! and to the taskbar itself.
@@ -17,10 +18,9 @@ use std::time::Duration;
 
 use gpui::{App, AppContext, Bounds, Entity, WindowHandle, WindowId};
 
-use crate::model::geometry::{HitMap, MAX_HOVER_SEAM_PX};
+use crate::model::geometry::{HitMap, Rect, MAX_HOVER_SEAM_PX};
 use crate::model::quota::{QuotaInstant, QuotaSnapshot};
 use crate::model::settings::Settings;
-use crate::model::taskbar::Interaction;
 use crate::platform::accessibility::{SettingsA11yHost, SettingsA11ySnapshot};
 use crate::platform::settings_file::{self, SettingsWatcher};
 use crate::platform::single_instance;
@@ -34,7 +34,8 @@ use crate::ui::settings::window::{
     window_options as settings_window_options, SettingsWindow, SettingsWindowHooks,
 };
 use crate::ui::taskbar::{
-    painted_regions, window_options as pill_window_options, PillHooks, PillState, TaskbarPill,
+    painted_regions, rect_contains, window_envelope, window_options as pill_window_options,
+    PillHooks, PillState, TaskbarPill, POPOVER_MAX_H, POPOVER_W,
 };
 use crate::ui::text_field::TextField;
 
@@ -43,11 +44,6 @@ static SHOT_FAILED: AtomicBool = AtomicBool::new(false);
 /// Window id of the open Settings window, so a second request focuses the
 /// existing one instead of stacking another.
 static SETTINGS_WINDOW: Mutex<Option<u64>> = Mutex::new(None);
-
-/// Label of the tab the Settings window is currently showing. The external
-/// settings reload rebuilds the AccessKit tree, and that tree has to keep
-/// describing the tab the user is on instead of snapping back to General.
-static SETTINGS_ACTIVE_TAB: Mutex<&'static str> = Mutex::new("General");
 
 /// The latest persisted settings. Every open window reads this, and every
 /// typed edit writes it back, so a close and reopen never resurrects the
@@ -59,6 +55,9 @@ type SharedSettings = Arc<Mutex<Settings>>;
 static POPOVER_OPEN: AtomicBool = AtomicBool::new(false);
 static QUOTA_CLOSE_REQUEST: AtomicBool = AtomicBool::new(false);
 static QUOTA_SETTINGS_REQUEST: AtomicBool = AtomicBool::new(false);
+/// Set when a settings edit changes the visible pill width enough to require
+/// moving or resizing the fixed window envelope outside `cx.update`.
+static REANCHOR_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// The mounted pill. Set once, so the settings and quota handlers never have to
 /// carry an `Entity` through a closure.
@@ -87,6 +86,14 @@ thread_local! {
     /// coordinate frame.
     static LAST_PUBLISHED_REGION: std::cell::RefCell<Option<PublishedRegion>> =
         const { std::cell::RefCell::new(None) };
+    /// The card rect last handed to the acrylic. A height glide moves the
+    /// frost every frame while the published region holds still, so the frost
+    /// is deduped separately from `SetWindowRgn`.
+    static LAST_GLASS: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
+    /// The physical screen-pixel envelope the pill HWND currently covers.
+    /// Opening or closing the popover never changes it; only display, DPI,
+    /// slot movement, or visible-agent changes outside this box re-place it.
+    static WINDOW_RECT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
 }
 
 /// The exact surface last handed to `SetWindowRgn` and the acrylic backdrop.
@@ -238,6 +245,12 @@ fn pill_hooks(path: Option<PathBuf>, shared: SharedSettings) -> PillHooks {
                 refresh_quota(None);
             },
         )),
+        // A popover open re-reads only stale providers: the poller skips
+        // every reading fresher than its floor. The Refresh button keeps the
+        // forced path above.
+        on_popover_open: Some(std::rc::Rc::new(|| {
+            refresh_stale();
+        })),
         on_toggle_pin: Some(std::rc::Rc::new(move |pinned, _window, _cx| {
             persist_flag(&pin_shared, &pin_path, |settings| {
                 settings.quota_pinned = pinned;
@@ -297,13 +310,21 @@ fn refresh_quota(id: Option<String>) {
     }
 }
 
+/// Asks the live poller to re-read stale providers. Floor-guarded inside the
+/// poller, so this never forces a read past a cooldown floor.
+fn refresh_stale() {
+    if let Some(commands) = QUOTA_COMMANDS.get() {
+        let _ = commands.send(quota::QuotaCommand::RefreshStale);
+    }
+}
+
 /// Stops every long-lived service. Safe to call when nothing was started, and
 /// the only place that may run after GPUI has returned.
 pub fn shutdown() {
     RUNTIME.with(|slot| {
         let runtime = slot.borrow_mut().take();
         if let Some(mut runtime) = runtime {
-            // Dropping the worker stops the poller and both Claude watchers.
+            // Dropping the worker stops the poller and the local watch.
             if let Some(mut quota) = runtime.quota.take() {
                 quota.shutdown();
             }
@@ -334,6 +355,7 @@ pub fn run(cx: &mut App, options: RunOptions, boot: Boot) -> anyhow::Result<()> 
 
     // Key bindings are app-global and registered once, before any field exists.
     TextField::bind_keys(cx);
+    SettingsWindow::bind_keys(cx);
     crate::ui::assets::register_inter_fonts(cx);
 
     let settings_path = options
@@ -371,14 +393,50 @@ pub fn run(cx: &mut App, options: RunOptions, boot: Boot) -> anyhow::Result<()> 
     pill_state.watch_enabled = settings.quota_watch_enabled;
     pill_state.utc_offset_secs = utc_offset;
     pill_state.now = snapshot_now(&pill_state.agents);
-    pill_state.window_origin = (
-        f32::from(display_bounds.origin.x) as i32,
-        f32::from(display_bounds.origin.y) as i32,
-    );
     pill_state.reduced_motion = window::reduced_motion();
     pill_state.now_ms = unix_millis();
     pill_state.host =
         crate::platform::taskbar::latest().unwrap_or_else(crate::platform::taskbar::observe);
+    // Size the window to its fixed pill+popover envelope at creation time so
+    // GPUI never allocates full-monitor swap-chain or MSAA surfaces.
+    let initial_scale = if pill_state.host.scale.is_finite() && pill_state.host.scale > 0.0 {
+        pill_state.host.scale
+    } else {
+        1.0
+    };
+    let initial_envelope = window_envelope(&pill_state, initial_scale);
+    let initial_bounds = match initial_envelope {
+        Some(env) => {
+            pill_state.window_origin = (env.x.round() as i32, env.y.round() as i32);
+            Bounds {
+                origin: gpui::point(
+                    gpui::px(env.x / initial_scale),
+                    gpui::px(env.y / initial_scale),
+                ),
+                size: gpui::size(
+                    gpui::px(env.w / initial_scale),
+                    gpui::px(env.h / initial_scale),
+                ),
+            }
+        }
+        None => {
+            pill_state.window_origin = (
+                f32::from(display_bounds.origin.x) as i32,
+                f32::from(display_bounds.origin.y) as i32,
+            );
+            Bounds {
+                origin: display_bounds.origin,
+                size: gpui::size(
+                    display_bounds.size.width.min(gpui::px(POPOVER_W + 16.0)),
+                    display_bounds
+                        .size
+                        .height
+                        .min(gpui::px(POPOVER_MAX_H + 80.0)),
+                ),
+            }
+        }
+    };
+    WINDOW_RECT.with(|slot| slot.set(initial_envelope));
     // Frame one starts settled: the first paint is a static pill, and only a
     // later snapshot or interaction starts a tween.
     pill_state.hover_t = crate::ui::taskbar::Tween::settled(0.0);
@@ -389,22 +447,38 @@ pub fn run(cx: &mut App, options: RunOptions, boot: Boot) -> anyhow::Result<()> 
     let hooks = pill_hooks(settings_path.clone(), shared.clone());
     let pill = cx.new(|_cx| TaskbarPill::with_hooks(pill_state.clone(), hooks));
     let _ = PILL.set(pill.clone());
-    let handle = cx.open_window(
-        pill_window_options(Bounds {
-            origin: display_bounds.origin,
-            size: display_bounds.size,
-        }),
-        |_window, _cx| pill.clone(),
-    )?;
+    let handle = cx.open_window(pill_window_options(initial_bounds), |_window, _cx| {
+        pill.clone()
+    })?;
     crate::mark("window_open_ms");
 
     let adopted = handle.update(cx, |_pill, window, _cx| {
         window::adopt(window, AdoptOptions::default())
     })??;
     let pill_hwnd = adopted.hwnd;
+    pill_state.host.scale = window::window_scale(pill_hwnd);
     PILL_HANDLE.with(|cell| cell.set(Some(pill_hwnd)));
     shot::set_target(pill_hwnd);
+    // The region goes on while the window is still hidden, so the first
+    // visible frame never covers the monitor with a click-eating surface.
     paint_region(pill_hwnd, &pill_state, false);
+    // Sizing waits for the first turn of the event loop: boot runs inside an
+    // app update, where GPUI drops the resize (see `reanchor_pill`). The
+    // window stays hidden until it is on the monitor, so nothing ever shows
+    // at GPUI's cascade position.
+    {
+        let target = PillTarget {
+            hwnd: pill_hwnd,
+            pill: pill.clone(),
+        };
+        cx.spawn(async move |cx| {
+            reanchor_pill(pill_hwnd, &target, cx);
+            if let Err(err) = window::reveal(pill_hwnd) {
+                eprintln!("reveal failed: {err}");
+            }
+        })
+        .detach();
+    }
 
     let (settings_tx, settings_events) = flume::unbounded();
     let settings_watch = settings_path.as_ref().map(|path| {
@@ -437,7 +511,7 @@ pub fn run(cx: &mut App, options: RunOptions, boot: Boot) -> anyhow::Result<()> 
     });
 
     hooks::install();
-    if let Err(err) = tray::install() {
+    if let Err(err) = tray::install(pill.read(cx).state().host.dark_taskbar) {
         eprintln!("tray icon unavailable: {err}");
     }
 
@@ -694,7 +768,10 @@ fn open_settings(
     if let Some(id) = SETTINGS_WINDOW.lock().ok().and_then(|slot| *slot) {
         let handle = WindowHandle::<SettingsWindow>::new(WindowId::from(id));
         if handle
-            .update(cx, |_view, window, _cx| window.activate_window())
+            .update(cx, |view, window, _cx| {
+                window.activate_window();
+                view.focus_window(window);
+            })
             .is_ok()
         {
             return Ok(());
@@ -709,12 +786,8 @@ fn open_settings(
         .lock()
         .map(|settings| settings.clone())
         .unwrap_or_default();
-    // A freshly opened window starts on General, so the tracked label must not
-    // carry over from the last session.
-    set_active_tab(SettingsTab::General.label());
     let hooks = settings_hooks(target, shared, path);
     let options = settings_window_options(cx);
-    let a11y_settings = latest.clone();
     let handle = cx.open_window(options, move |_window, cx| {
         cx.new(|cx| SettingsWindow::with_settings(latest, hooks, cx))
     })?;
@@ -723,25 +796,40 @@ fn open_settings(
         *slot = Some(handle.window_id().as_u64());
     }
 
+    // GPUI centers on the full monitor, taskbar included: recenter on the
+    // work area before the first frame so first launch opens centered.
+    handle.update(cx, |_view, window, _cx| {
+        if let Some(hwnd) = window::window_hwnd(window) {
+            window::center_on_work_area(hwnd);
+        }
+    })?;
+
     // The adapter goes on the already-visible HWND, which is the path
     // `accesskit_windows` supports for a window GPUI created with `show: true`.
-    let snapshot = SettingsA11ySnapshot::from_settings(&a11y_settings, active_tab());
-    let installed =
-        handle.update(
-            cx,
-            move |_view, window, _cx| match SettingsA11yHost::install_for_window(window, &snapshot)
-            {
-                Ok(host) => {
-                    SETTINGS_A11Y.with(|slot| *slot.borrow_mut() = Some(host));
-                    true
-                }
-                Err(err) => {
-                    eprintln!("settings accessibility unavailable: {err}");
-                    false
-                }
-            },
-        );
-    let _ = installed;
+    handle.update(cx, |view, window, cx| {
+        if let Err(err) = window::set_app_icon(window) {
+            eprintln!("settings icon unavailable: {err}");
+        }
+        view.focus_window(window);
+        // Native chrome (red light, Alt+F4, taskbar close) destroys the
+        // window without touching the slot: this runs outside any listener
+        // dispatch, so it clears the slot and drops the a11y host directly
+        // instead of re-resolving the window through `WindowHandle::update`.
+        window.on_window_should_close(cx, |_window, _cx| {
+            if let Ok(mut slot) = SETTINGS_WINDOW.lock() {
+                *slot = None;
+            }
+            drop_settings_a11y();
+            true
+        });
+        let mut snapshot =
+            SettingsA11ySnapshot::from_settings(view.settings(), view.active_tab().label());
+        snapshot.focused_index = view.focused_index();
+        match SettingsA11yHost::install_for_window(window, &snapshot) {
+            Ok(host) => SETTINGS_A11Y.with(|slot| *slot.borrow_mut() = Some(host)),
+            Err(err) => eprintln!("settings accessibility unavailable: {err}"),
+        }
+    })?;
     Ok(())
 }
 
@@ -751,29 +839,40 @@ fn drop_settings_a11y() {
     });
 }
 
-/// Records the tab a user landed on, so a later external reload can keep the
-/// AccessKit tree on that tab.
-fn set_active_tab(label: &'static str) {
-    if let Ok(mut slot) = SETTINGS_ACTIVE_TAB.lock() {
-        *slot = label;
-    }
-}
-
-/// The tab label the Settings window last reported.
-fn active_tab() -> &'static str {
-    SETTINGS_ACTIVE_TAB
-        .lock()
-        .map(|slot| *slot)
-        .unwrap_or(SettingsTab::General.label())
-}
-
-fn update_settings_a11y(settings: &Settings, active_tab: &'static str) {
-    let snapshot = SettingsA11ySnapshot::from_settings(settings, active_tab);
+fn update_settings_a11y(settings: &Settings, active_tab: SettingsTab, focused_index: usize) {
+    let mut snapshot = SettingsA11ySnapshot::from_settings(settings, active_tab.label());
+    snapshot.focused_index = focused_index;
     SETTINGS_A11Y.with(|slot| {
         if let Some(host) = slot.borrow_mut().as_mut() {
             host.update(&snapshot);
         }
     });
+}
+
+fn pump_settings_accessibility(cx: &mut App) {
+    let Some(id) = SETTINGS_WINDOW.lock().ok().and_then(|slot| *slot) else {
+        return;
+    };
+    let handle = WindowHandle::<SettingsWindow>::new(WindowId::from(id));
+    loop {
+        let queued = SETTINGS_A11Y.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .and_then(SettingsA11yHost::take_action)
+        });
+        let Some((index, activate)) = queued else {
+            break;
+        };
+        if handle
+            .update(cx, |view, window, cx| {
+                view.accessibility_action(index, activate, window, cx)
+            })
+            .is_err()
+        {
+            drop_settings_a11y();
+            break;
+        }
+    }
 }
 
 fn close_settings(cx: &mut App) {
@@ -785,8 +884,6 @@ fn close_settings(cx: &mut App) {
     if let Ok(mut slot) = SETTINGS_WINDOW.lock() {
         *slot = None;
     }
-    // The next open starts on General again.
-    set_active_tab(SettingsTab::General.label());
     drop_settings_a11y();
 }
 
@@ -813,35 +910,33 @@ fn settings_hooks(
     let save_shared = shared;
 
     SettingsWindowHooks {
-        actions: Default::default(),
+        actions: crate::ui::settings::SettingsActionHooks {
+            on_quit: Some(Box::new(|cx| cx.quit())),
+            on_restart: Some(Box::new(|cx| {
+                RESTART_REQUESTED.store(true, Ordering::SeqCst);
+                cx.quit();
+            })),
+        },
         on_apply_settings: Some(Box::new(move |settings, _window, cx| {
             if let Ok(mut slot) = apply_shared.lock() {
                 *slot = settings.clone();
             }
             apply_settings(&apply_target, settings, cx);
+            Ok(())
         })),
         on_save_settings: Some(Box::new(move |settings, _window, cx| {
+            let path = path
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("settings folder unavailable"))?;
+            settings_file::save_atomic(path, settings)?;
             if let Ok(mut slot) = save_shared.lock() {
                 *slot = settings.clone();
             }
             apply_settings(&save_target, settings, cx);
-            match path.as_deref() {
-                Some(path) => {
-                    if let Err(err) = settings_file::save_atomic(path, settings) {
-                        eprintln!("settings save failed: {err}");
-                    }
-                }
-                // A machine with no APPDATA has nothing to save to; the pill
-                // still took the change, which is the part the user sees.
-                None => eprintln!("settings save skipped: no settings path"),
-            }
+            Ok(())
         })),
-        on_change: Some(Box::new(|settings, tab, _window, _cx| {
-            update_settings_a11y(settings, tab.label());
-        })),
-        on_tab_change: Some(Box::new(|settings, tab, _window, _cx| {
-            set_active_tab(tab.label());
-            update_settings_a11y(settings, tab.label());
+        on_change: Some(Box::new(|settings, tab, focused_index, _cx| {
+            update_settings_a11y(settings, tab, focused_index);
         })),
     }
 }
@@ -853,6 +948,11 @@ fn apply_settings(target: &PillTarget, settings: &Settings, cx: &mut App) {
     target.pill.update(cx, |pill, cx| {
         pill.set_preferences(hidden, pinned, watch, cx);
     });
+    let state = target.pill.read(cx).state().clone();
+    if needs_reanchor(&state, window::window_scale(target.hwnd)) {
+        REANCHOR_REQUESTED.store(true, Ordering::SeqCst);
+        crate::platform::wake::wake();
+    }
     apply_region(target, cx);
 }
 
@@ -875,6 +975,10 @@ fn sync_region_if_changed(hwnd: window::PillHandle, state: &PillState) {
     let next = PublishedRegion::of(&regions, state.expanded, scale);
     let unchanged = LAST_PUBLISHED_REGION.with(|slot| slot.borrow().as_ref() == Some(&next));
     if unchanged {
+        // The published region deliberately holds still through a card-height
+        // glide. The frost still has to follow the card's painted edge, so it
+        // is synced separately and deduped against its own last rect.
+        sync_glass(hwnd, state, state.expanded, &regions, scale);
         return;
     }
     paint_region(hwnd, state, state.expanded);
@@ -897,6 +1001,10 @@ pub fn settings_roundtrip(path: &Path) -> anyhow::Result<()> {
     fn edit_for(control: &Control) -> Option<EditValue> {
         match control {
             Control::Toggle { value, .. } => Some(EditValue::Toggle(!value)),
+            Control::AgentToggle { agent, visible } => Some(EditValue::Agent {
+                agent,
+                visible: !*visible,
+            }),
             Control::Choice { options, value, .. } => options
                 .iter()
                 .copied()
@@ -909,7 +1017,7 @@ pub fn settings_roundtrip(path: &Path) -> anyhow::Result<()> {
                 max,
                 ..
             } => Some(EditValue::Number((value + step).clamp(*min, *max))),
-            Control::Action { .. } | Control::Readout { .. } => None,
+            Control::Action { .. } => None,
         }
     }
 
@@ -1035,6 +1143,7 @@ async fn run_action_pass(
     });
 
     let mut quit = false;
+    let _ = cx.update(pump_settings_accessibility);
     while let Some(command) = tray::take_command() {
         match command {
             tray::TrayCommand::OpenSettings => {
@@ -1056,7 +1165,8 @@ async fn run_action_pass(
     let events = hooks::take_events();
     let dpi_changed = window::take_dpi_changed();
     let reveal = single_instance::take_reveal();
-    let mut reanchor = dpi_changed;
+    let raise_zorder = window::take_raise_requested();
+    let mut reanchor = dpi_changed || REANCHOR_REQUESTED.swap(false, Ordering::SeqCst);
     for event in events {
         match event {
             hooks::HostEvent::TaskbarCreated => {
@@ -1074,25 +1184,45 @@ async fn run_action_pass(
         }
     }
     if reanchor {
-        let _ = cx.update(|cx| reanchor_pill(hwnd, target, cx));
+        reanchor_pill(hwnd, target, cx);
     }
     if reveal {
         if let Err(err) = window::reveal(hwnd) {
             eprintln!("reveal failed: {err}");
         }
+    } else if raise_zorder {
+        let should_raise = cx
+            .update(|cx| !target.pill.read(cx).state().idle_hidden())
+            .unwrap_or(false);
+        if should_raise {
+            if let Err(err) = window::raise_above_taskbar(hwnd) {
+                eprintln!("raise above taskbar failed: {err}");
+            }
+            // Re-seat the acrylic backdrop directly under the raised pill.
+            LAST_GLASS.with(|slot| slot.set(None));
+        }
     }
 
     // Every service producer parked this loop; this is where its work becomes
     // a paint. A service change can alter the painted extent (a new reading
-    // takes the banked-reset line away, a settings reload switches compact), so
-    // publish from the same state the next frame will paint. The dedup inside
-    // `sync_region_if_changed` makes an unchanged pass free.
+    // takes the banked-reset line away, a settings reload changes visible
+    // agents, or the taskbar slot shifts), so publish from the same state the
+    // next frame will paint. If the slot or visible agents moved outside our
+    // fixed envelope, reanchor right after leaving `cx.update`.
+    let mut post_pump_reanchor = false;
     if let Err(err) = cx.update(|cx| {
         pump_live(cx);
         let state = target.pill.read(cx).state().clone();
-        sync_region_if_changed(hwnd, &state);
+        if needs_reanchor(&state, window::window_scale(hwnd)) {
+            post_pump_reanchor = true;
+        } else {
+            sync_region_if_changed(hwnd, &state);
+        }
     }) {
         eprintln!("action pump stopped: {err}");
+    }
+    if post_pump_reanchor {
+        reanchor_pill(hwnd, target, cx);
     }
 
     let expanded = cx
@@ -1105,27 +1235,75 @@ async fn run_action_pass(
     }
 }
 
-/// Re-solves the pill window against the monitor it is on, moves the HWND, and
-/// republishes the hit map. The pill does not read layout state, so this is the
-/// whole response to a display, Explorer, or DPI change.
-fn reanchor_pill(hwnd: window::PillHandle, target: &PillTarget, cx: &mut App) {
-    let Some(monitor) = window::monitor_rect(hwnd) else {
+/// True when the current pill window envelope cannot hold `state`'s worst-case
+/// pill + popover rect, or holds significantly more slack than needed.
+fn needs_reanchor(state: &PillState, scale: f32) -> bool {
+    let Some(needed) = window_envelope(state, scale) else {
+        return false;
+    };
+    let Some(current) = WINDOW_RECT.with(|slot| slot.get()) else {
+        return true;
+    };
+    if !rect_contains(current, needed) {
+        return true;
+    }
+    const SHRINK_HYSTERESIS_PX: f32 = 120.0;
+    (current.w - needed.w) > SHRINK_HYSTERESIS_PX || (current.h - needed.h) > SHRINK_HYSTERESIS_PX
+}
+
+/// Re-solves the pill window's fixed tight envelope against the taskbar slot,
+/// moves/sizes the HWND, and republishes the hit map.
+///
+/// `place` runs outside any `cx.update`. Its `SetWindowPos` delivers `WM_SIZE`
+/// synchronously, and GPUI 0.2.2 can only apply the new viewport when the app
+/// is not already borrowed; inside an update the resize is dropped and the
+/// pill presents nothing until some later resize.
+fn reanchor_pill(hwnd: window::PillHandle, target: &PillTarget, cx: &mut gpui::AsyncApp) {
+    let mut host = crate::platform::taskbar::observe();
+    host.scale = window::window_scale(hwnd);
+    let state_for_envelope = cx
+        .update(|cx| {
+            let mut state = target.pill.read(cx).state().clone();
+            state.host = host;
+            state
+        })
+        .ok();
+    let Some(rect) = state_for_envelope
+        .as_ref()
+        .and_then(|state| window_envelope(state, host.scale))
+    else {
+        // No taskbar slot right now (auto-hide or fullscreen): nothing paints,
+        // so keep the current small window instead of expanding to the monitor.
+        let _ = cx.update(|cx| {
+            target.pill.update(cx, |pill, cx| pill.set_host(host, cx));
+            LAST_PUBLISHED_REGION.with(|slot| *slot.borrow_mut() = None);
+            LAST_GLASS.with(|slot| slot.set(None));
+            apply_region(target, cx);
+        });
         return;
     };
-    if let Err(err) = window::place(hwnd, monitor) {
+    if let Err(err) = window::place(hwnd, rect) {
         eprintln!("re-place failed: {err}");
     }
-    // A new monitor means a new taskbar slot; refresh the observation before
-    // the next region so the pill never lands on the old bar's coordinates.
-    let host = crate::platform::taskbar::observe();
-    target.pill.update(cx, |pill, cx| pill.set_host(host, cx));
-    // The window was just moved and may now be on a monitor with another DPI
-    // scale, so the same logical rects are a different window coordinate frame.
-    // Forgetting the published region forces the next publish to re-issue
-    // `SetWindowRgn` and reposition the acrylic instead of trusting a rect set
-    // that belonged to the old frame.
-    LAST_PUBLISHED_REGION.with(|slot| *slot.borrow_mut() = None);
-    apply_region(target, cx);
+    WINDOW_RECT.with(|slot| slot.set(Some(rect)));
+    host.scale = window::window_scale(hwnd);
+    let origin = window::client_origin(hwnd);
+    let _ = cx.update(|cx| {
+        target.pill.update(cx, |pill, cx| {
+            if let Some(origin) = origin {
+                pill.set_window_origin(origin, cx);
+            }
+            pill.set_host(host, cx);
+        });
+        // The window was just moved and may now be on a monitor with another
+        // DPI scale, so the same logical rects are a different window
+        // coordinate frame. Forgetting the published region forces the next
+        // publish to re-issue `SetWindowRgn` and reposition the acrylic
+        // instead of trusting a rect set that belonged to the old frame.
+        LAST_PUBLISHED_REGION.with(|slot| *slot.borrow_mut() = None);
+        LAST_GLASS.with(|slot| slot.set(None));
+        apply_region(target, cx);
+    });
 }
 
 /// Publishes the clickable surface: the pill while collapsed, the pill plus the
@@ -1133,45 +1311,67 @@ fn reanchor_pill(hwnd: window::PillHandle, target: &PillTarget, cx: &mut App) {
 /// costs one `SetWindowRgn`.
 fn paint_region(hwnd: window::PillHandle, state: &PillState, expanded: bool) {
     let scale = window::window_scale(hwnd);
-    let mut regions = painted_regions(state, scale);
-    if expanded && regions.is_empty() {
-        // An open popover must stay clickable even when no slot resolved: the
-        // card is the only surface the user is looking at.
-        regions = painted_regions(&state_with_slot(state), scale);
-    }
+    let regions = painted_regions(state, scale);
     // Windows 11's acrylic blurs its whole window rectangle and ignores the
     // region, so the frost lives on its own HWND whose rect *is* the card.
     // `regions[1]` is that card while the popover is open, already in screen
     // pixels, which is the space `SetWindowPos` wants. The radius is physical:
     // a logical 12 px on a 150% monitor is 18 px, and passing the logical value
     // left the frost's corners square against the card's rounded ones.
-    match (expanded, regions.get(1)) {
-        (true, Some(card)) => {
-            crate::platform::glass::show_under(
-                hwnd,
-                *card,
-                crate::model::theme::RADIUS_CARD * scale,
-            );
-        }
-        _ => crate::platform::glass::hide(),
-    }
+    sync_glass(hwnd, state, expanded, &regions, scale);
     window::publish_hit(HitMap::new(regions.clone(), MAX_HOVER_SEAM_PX));
     // Record what was just handed to Win32 so the next frame can skip it.
     let published = PublishedRegion::of(&regions, expanded, scale);
     LAST_PUBLISHED_REGION.with(|slot| *slot.borrow_mut() = Some(published));
 }
 
-fn state_with_slot(state: &PillState) -> PillState {
-    let mut copy = state.clone();
-    if copy.host.slot.is_none() {
-        copy.host.slot = Some(crate::model::taskbar::TaskbarBox::new(
-            copy.host.bar_rect.x,
-            copy.host.bar_rect.y,
-            copy.host.bar_rect.w,
-            copy.host.bar_rect.h,
-        ));
-    }
-    copy
+/// The rect the acrylic frost covers: the card's painted height, not the
+/// taller region a height glide reserves. Bottom-anchored when the card opens
+/// upward, so the frost can never peek above a shrinking or growing card.
+fn glass_popover_rect(state: &PillState, regions: &[Rect], scale: f32) -> Option<Rect> {
+    let card = *regions.get(1)?;
+    let logical = state.displayed_popover_height();
+    let height = (logical * scale).clamp(1.0, card.h);
+    let opens_up = regions
+        .first()
+        .is_none_or(|pill| card.bottom() <= pill.y + 0.5);
+    let y = if opens_up {
+        card.bottom() - height
+    } else {
+        card.y
+    };
+    Some(Rect::new(card.x, y, card.w, height))
+}
+
+/// Places or hides the frost, skipping the Win32 call when the rect did not
+/// move. The region and the frost move on different clocks: `SetWindowRgn`
+/// changes twice per height glide, the frost follows every painted frame.
+fn sync_glass(
+    hwnd: window::PillHandle,
+    state: &PillState,
+    expanded: bool,
+    regions: &[Rect],
+    scale: f32,
+) {
+    let next = if expanded {
+        glass_popover_rect(state, regions, scale)
+    } else {
+        None
+    };
+    LAST_GLASS.with(|slot| {
+        if slot.get() == next {
+            return;
+        }
+        match next {
+            Some(card) => crate::platform::glass::show_under(
+                hwnd,
+                card,
+                crate::model::theme::RADIUS_CARD * scale,
+            ),
+            None => crate::platform::glass::hide(),
+        }
+        slot.set(next);
+    });
 }
 
 /// Drains every service channel and repaints what changed. Runs on the UI thread
@@ -1182,7 +1382,7 @@ fn pump_live(cx: &mut App) {
     pump_taskbar(cx);
     if window::take_pointer_left() {
         if let Some(pill) = PILL.get() {
-            pill.update(cx, |pill, cx| pill.set_interaction(Interaction::None, cx));
+            pill.update(cx, |pill, cx| pill.pointer_left(cx));
         }
     }
     if POPOVER_OPEN.load(Ordering::SeqCst) {
@@ -1238,24 +1438,28 @@ fn pump_settings(cx: &mut App) {
                 view.set_settings(settings.clone(), cx)
             });
         }
-        // Keep the active tab: an external reload must not yank a reader back
-        // to General in the accessibility tree.
-        update_settings_a11y(&settings, active_tab());
     }
 }
 
 fn pump_taskbar(cx: &mut App) {
-    let Some(host) = crate::platform::taskbar::latest() else {
+    let Some(mut host) = crate::platform::taskbar::latest() else {
         return;
     };
+    if let Err(err) = tray::set_taskbar_theme(host.dark_taskbar) {
+        eprintln!("{err}");
+    }
     let Some(pill) = PILL.get().cloned() else {
         return;
     };
+    let hwnd = PILL_HANDLE.with(|cell| cell.get());
+    if let Some(hwnd) = hwnd {
+        host.scale = window::window_scale(hwnd);
+    }
     if pill.read(cx).state().host == host {
         return;
     }
     pill.update(cx, |pill, cx| pill.set_host(host, cx));
-    if let Some(hwnd) = PILL_HANDLE.with(|cell| cell.get()) {
+    if let Some(hwnd) = hwnd {
         let target = PillTarget { hwnd, pill };
         apply_region(&target, cx);
     }
@@ -1324,6 +1528,45 @@ async fn run_shot_all(
     settle(cx, 420).await;
     capture_proof(cx, &target, &dir, "03-popover-codex.png", Some(8.0)).await;
 
+    // 3b. The list disclosure on the same Codex card. 03 is the collapsed
+    //     strip (selected row plus `+N more`); unfold, catch a mid-glide
+    //     frame, then the settled full roster. The mid frame skips
+    //     `capture_proof`'s own 220 ms settle, or the 150 ms glide would be
+    //     over before the pixels land.
+    {
+        let _ = cx.update(|cx| {
+            target
+                .pill
+                .update(cx, |pill, cx| pill.set_list_expanded(true, cx));
+            apply_region(&target, cx);
+        });
+        cx.background_executor()
+            .timer(Duration::from_millis(70))
+            .await;
+        let path = dir.join("08-popover-list-mid.png");
+        let regions = cx
+            .update(|cx| {
+                let state = target.pill.read(cx).state().clone();
+                crate::ui::taskbar::painted_regions(
+                    &state,
+                    crate::platform::window::window_scale(target.hwnd),
+                )
+            })
+            .unwrap_or_default();
+        report_capture(
+            "--shot-all",
+            Some(shot::capture_painted(target.hwnd, &regions, 8.0, &path)),
+        );
+        settle(cx, 300).await;
+        capture_proof(cx, &target, &dir, "09-popover-list-expanded.png", Some(8.0)).await;
+        let _ = cx.update(|cx| {
+            target
+                .pill
+                .update(cx, |pill, cx| pill.set_list_expanded(false, cx));
+        });
+        settle(cx, 300).await;
+    }
+
     // 4. Antigravity: two grouped model headers over their `Week`/`5h` rows,
     //    with the clock on exact times so the reset column is longest.
     if select_for_proof(cx, &target, "antigravity") {
@@ -1360,6 +1603,36 @@ async fn run_shot_all(
     settle(cx, 420).await;
     capture_proof(cx, &target, &dir, "06-popover-claude-watch.png", Some(8.0)).await;
 
+    // Back, re-open mid-close, then Back again. A recording of this path
+    // exercises the same state transitions without moving the user's pointer.
+    for delay in [70, 90, 280] {
+        let _ = cx.update(|cx| {
+            target
+                .pill
+                .update(cx, |pill, cx| pill.toggle_watch_stage_for_proof(cx))
+        });
+        settle(cx, delay).await;
+    }
+
+    let degraded = cx
+        .update(|cx| {
+            target
+                .pill
+                .read(cx)
+                .state()
+                .visible()
+                .into_iter()
+                .find(|agent| agent.state.is_degraded())
+                .map(|agent| agent.id.clone())
+        })
+        .ok()
+        .flatten();
+    if let Some(id) = degraded {
+        select_for_proof(cx, &target, &id);
+        settle(cx, 300).await;
+        capture_proof(cx, &target, &dir, "07-popover-degraded.png", Some(8.0)).await;
+    }
+
     let _ = cx.update(|cx| {
         target
             .pill
@@ -1373,11 +1646,28 @@ async fn run_shot_all(
             cx.background_executor()
                 .timer(Duration::from_millis(500))
                 .await;
-            let settings_path = dir.join("settings-general.png");
-            let captured = cx.update(|cx| {
-                settings_target(cx).map(|target| shot::capture_target(target, &settings_path))
-            });
-            report_capture("--shot-all", captured.ok().flatten());
+            for (tab, file) in [
+                (SettingsTab::General, "settings-general.png"),
+                (SettingsTab::Agents, "settings-agents.png"),
+                (SettingsTab::About, "settings-about.png"),
+            ] {
+                let switched = cx.update(|cx| {
+                    let id = SETTINGS_WINDOW.lock().ok().and_then(|slot| *slot)?;
+                    WindowHandle::<SettingsWindow>::new(WindowId::from(id))
+                        .update(cx, |view, window, cx| view.switch_tab(tab, window, cx))
+                        .ok()
+                });
+                if switched.ok().flatten().is_none() {
+                    SHOT_FAILED.store(true, Ordering::SeqCst);
+                    break;
+                }
+                settle(cx, 220).await;
+                let path = dir.join(file);
+                let captured = cx.update(|cx| {
+                    settings_target(cx).map(|target| shot::capture_target(target, &path))
+                });
+                report_capture("--shot-all", captured.ok().flatten());
+            }
             let _ = cx.update(close_settings);
         }
         Ok(Err(err)) | Err(err) => {

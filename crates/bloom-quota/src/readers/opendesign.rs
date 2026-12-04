@@ -3,16 +3,18 @@
 //! Open Design ships its own Vela CLI with the desktop app. `vela billing
 //! preflight` reports the workspace's Coding Plan windows in credits; the reader
 //! uses the same command and the app's signed-in profile, read-only. The CLI is
-//! not on PATH, so the bundled executable and the workspace id from Open
-//! Design's diagnostics are used.
+//! not on PATH, so the bundled executable is used, and the CLI also names the
+//! workspace it is signed in to.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
 use glob::glob;
 
-use crate::core_io::{app_data, parse_json, share_read_file, text_of, JsonValue};
+use crate::core_io::{app_data, parse_json, JsonValue};
 use crate::model::{Detail, QuotaReader, Reading};
 use crate::num::{capital, custom, format_float_f};
 use crate::proc_win::{self, ProcRunner};
@@ -20,8 +22,32 @@ use crate::time_parse::{format_local, parse_time};
 
 const VELA_PATTERN: &str =
     "launcher/channels/*/namespaces/*/versions/*/payload/resources/open-design/bin/vela.exe";
-const EVIDENCE_PATTERN: &str = "namespaces/*/data/diagnostics/environment-evidence.json";
 const OPENDESIGN_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The `workspaceId` per Vela binary, so a read costs one spawn instead of two
+/// (`team-projects list` only runs when the binary is unseen or the last
+/// preflight failed). A workspace is an account fact, not a credential.
+static WORKSPACES: LazyLock<Mutex<HashMap<String, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn exe_key(exe: &Path) -> String {
+    exe.to_string_lossy().into_owned()
+}
+
+fn cached_workspace(exe: &Path) -> Option<String> {
+    WORKSPACES
+        .lock()
+        .unwrap_or_else(|cached| cached.into_inner())
+        .get(&exe_key(exe))
+        .cloned()
+}
+
+fn forget_workspace(exe: &Path) {
+    WORKSPACES
+        .lock()
+        .unwrap_or_else(|cached| cached.into_inner())
+        .remove(&exe_key(exe));
+}
 
 fn open_design_base() -> Option<PathBuf> {
     let app_data = app_data();
@@ -57,54 +83,6 @@ pub fn vela_path() -> Option<PathBuf> {
         }
     }
     newest.map(|(_, path)| path)
-}
-
-fn modified(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).ok()?.modified().ok()
-}
-
-/// The workspace the app last reported to its diagnostics.
-pub fn workspace_id() -> Option<String> {
-    let base = open_design_base()?;
-    let mut matches = glob_matches(&base.join(EVIDENCE_PATTERN));
-    matches.sort_by(|a, b| match (modified(a), modified(b)) {
-        (Some(left), Some(right)) => right.cmp(&left),
-        _ => b.cmp(a),
-    });
-    for path in matches {
-        let Ok(bytes) = share_read_file(&path) else {
-            continue;
-        };
-        let Ok(root) = parse_json(&text_of(&bytes)) else {
-            continue;
-        };
-        if let Some(id) = root
-            .get("context")
-            .and_then(|context| context.get("workspaceId"))
-            .and_then(JsonValue::as_str)
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-        {
-            return Some(id.to_string());
-        }
-        if let Some(items) = root
-            .get("directory")
-            .and_then(|directory| directory.get("items"))
-            .and_then(JsonValue::items)
-        {
-            for item in items {
-                if let Some(id) = item
-                    .get("workspaceId")
-                    .and_then(JsonValue::as_str)
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                {
-                    return Some(id.to_string());
-                }
-            }
-        }
-    }
-    None
 }
 
 fn num_text(value: Option<&JsonValue>) -> Option<f64> {
@@ -281,6 +259,53 @@ fn joined_stderr(out: &proc_win::ProcOutput) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
+/// Vela's answer when its saved sign-in is missing or rejected.
+fn signed_out(out: &proc_win::ProcOutput) -> bool {
+    let lower = joined_stderr(out).to_lowercase();
+    [
+        "401",
+        "403",
+        "unauthor",
+        "not authenticated",
+        "login",
+        "sign in",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Runs one Vela command; the error is the user-facing failure reason.
+fn run_vela(exe: &Path, args: &[&str]) -> Result<proc_win::ProcOutput, &'static str> {
+    let out = ProcRunner::new(exe, args)
+        .timeout(OPENDESIGN_TIMEOUT)
+        .run()
+        .map_err(|_| "Open Design’s billing check couldn’t start.")?;
+    if out.timed_out {
+        return Err("Open Design’s billing check didn’t answer in time.");
+    }
+    Ok(out)
+}
+
+/// The workspace the signed-in CLI is scoped to, as `vela team-projects list`
+/// reports it. This used to come from the app's diagnostics file, but that
+/// lives in Open Design's data folder and disappears whenever the app resets
+/// it, while the CLI owns both the sign-in and the current workspace.
+pub fn workspace_id(exe: &Path) -> Result<String, &'static str> {
+    let out = run_vela(exe, &["team-projects", "list"])?;
+    let id = parse_json(&joined_stdout(&out)).ok().and_then(|root| {
+        root.get("workspaceId")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+    });
+    match id {
+        Some(id) => Ok(id),
+        None if signed_out(&out) => Err("Sign in to Open Design first."),
+        None => Err("Open Design has no workspace yet — open it once."),
+    }
+}
+
 /// The reader against a given Vela binary and workspace, for tests and the
 /// live path.
 pub fn read_with(exe: &Path, workspace: &str, now: DateTime<Utc>) -> Reading {
@@ -292,37 +317,47 @@ pub fn read_with(exe: &Path, workspace: &str, now: DateTime<Utc>) -> Reading {
         "--format",
         "json",
     ];
-    let out = match ProcRunner::new(exe, &args)
-        .timeout(OPENDESIGN_TIMEOUT)
-        .run()
-    {
+    let out = match run_vela(exe, &args) {
         Ok(out) => out,
-        Err(_) => return Reading::fail("Open Design’s billing check couldn’t start."),
+        Err(reason) => return Reading::fail(reason),
     };
-    if out.timed_out {
-        return Reading::fail("Open Design’s billing check didn’t answer in time.");
-    }
     if let Some(reading) = parse_billing(&joined_stdout(&out), now) {
         return reading;
     }
-    let lower = joined_stderr(&out).to_lowercase();
-    if [
-        "401",
-        "403",
-        "unauthor",
-        "not authenticated",
-        "login",
-        "sign in",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-    {
+    if signed_out(&out) {
         return Reading::fail("Sign in to Open Design first.");
     }
     if out.code != 0 {
         return Reading::fail("Open Design’s billing command failed.");
     }
     Reading::fail("Open Design didn’t return a coding plan.")
+}
+
+/// The whole read against one Vela binary: resolve the workspace, then bill it.
+/// A remembered workspace skips the list call; any preflight failure forgets
+/// it, so the next read asks the CLI again.
+pub fn read_cli(exe: &Path, now: DateTime<Utc>) -> Reading {
+    if let Some(workspace) = cached_workspace(exe) {
+        let reading = read_with(exe, &workspace, now);
+        if reading.ok() {
+            return reading;
+        }
+        forget_workspace(exe);
+        return reading;
+    }
+    let workspace = match workspace_id(exe) {
+        Ok(workspace) => workspace,
+        Err(reason) => return Reading::fail(reason),
+    };
+    WORKSPACES
+        .lock()
+        .unwrap_or_else(|cached| cached.into_inner())
+        .insert(exe_key(exe), workspace.clone());
+    let reading = read_with(exe, &workspace, now);
+    if !reading.ok() {
+        forget_workspace(exe);
+    }
+    reading
 }
 
 pub struct OpenDesignReader;
@@ -340,10 +375,7 @@ impl QuotaReader for OpenDesignReader {
         let Some(exe) = vela_path() else {
             return Reading::fail("Open Design isn’t installed.");
         };
-        let Some(workspace) = workspace_id() else {
-            return Reading::fail("Open Design has no workspace yet — open it once.");
-        };
-        read_with(&exe, &workspace, now)
+        read_cli(&exe, now)
     }
 }
 

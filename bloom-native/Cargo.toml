@@ -74,6 +74,10 @@ arboard = { version = "3", default-features = false }
 accesskit = "0.25"
 accesskit_windows = "0.35"
 
+[build-dependencies]
+# Reuse GPUI's resource compiler to embed the Windows executable icon.
+embed-resource = "3"
+
 [dev-dependencies]
 # `#[gpui::test]` expands to `gpui::run_test`, which GPUI only compiles with its
 # `test-support` feature when GPUI is a dependency. Dev-only so release builds
