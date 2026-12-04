@@ -1,5 +1,5 @@
 # Built binary and ad-hoc debug/launch scratch
-agentquota.exe
+tidemark-quota.exe
 .debug-launch/
 .scratch/
 .codex/
@@ -19,10 +19,10 @@ agentquota.exe
 reports/
 research_notes/
 test-results/
-# Stale build output; the helper builds to agentquota.exe
+# Stale build output from the oldest helper name
 agent-quota.exe
 # Rust workspace build output
-bloom-native/target/
-crates/bloom-quota/target/
-# Release staging folder written by bloom-native/scripts/package-release.ps1
+tidemark-native/target/
+crates/tidemark-quota/target/
+# Release staging folder written by tidemark-native/scripts/package-release.ps1
 dist/

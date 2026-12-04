@@ -1,6 +1,6 @@
 # quota-parity.ps1 - Rust quota binary against the saved golden fixtures.
 #
-# The fixtures under `crates/bloom-quota/tests/fixtures/parity/` were captured
+# The fixtures under `crates/tidemark-quota/tests/fixtures/parity/` were captured
 # from the last Go helper before P14 deleted it. They are the parity contract
 # now: the Rust binary must reproduce those bytes, with no Go toolchain present.
 # P9 keeps the archived installer of that Go-helper release for rollback.
@@ -24,17 +24,17 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $FixtureDir) {
-    $FixtureDir = Join-Path $root 'crates/bloom-quota/tests/fixtures/parity'
+    $FixtureDir = Join-Path $root 'crates/tidemark-quota/tests/fixtures/parity'
 }
 if (-not $ReplayFixture) {
     $ReplayFixture = Join-Path $FixtureDir 'replay.json'
 }
 if (-not $RustBin) {
-    if ($env:BLOOM_QUOTA_BIN) {
-        $RustBin = $env:BLOOM_QUOTA_BIN
+    if ($env:TIDEMARK_QUOTA_BIN) {
+        $RustBin = $env:TIDEMARK_QUOTA_BIN
     } else {
-        $release = Join-Path $root 'crates/bloom-quota/target/release/agentquota.exe'
-        $debug = Join-Path $root 'crates/bloom-quota/target/debug/agentquota.exe'
+        $release = Join-Path $root 'crates/tidemark-quota/target/release/tidemark-quota.exe'
+        $debug = Join-Path $root 'crates/tidemark-quota/target/debug/tidemark-quota.exe'
         if (Test-Path $release) { $RustBin = $release } else { $RustBin = $debug }
     }
 }
@@ -135,7 +135,7 @@ function Compare-PrintRows([string]$leftPath, [string]$rightPath, [string]$label
 }
 
 if (-not (Test-Path $RustBin)) {
-    Fail "Rust binary not found: $RustBin (run cargo build in crates/bloom-quota)"
+    Fail "Rust binary not found: $RustBin (run cargo build in crates/tidemark-quota)"
     exit 1
 }
 

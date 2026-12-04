@@ -23,7 +23,7 @@ jobs:
 
     defaults:
       run:
-        working-directory: bloom
+        working-directory: tidemark
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,7 +42,7 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          workspaces: bloom/src-tauri
+          workspaces: tidemark/src-tauri
 
       - name: Verify version matches tag
         shell: bash
@@ -101,7 +101,7 @@ jobs:
             APP=0
             for FILE in $FILES; do
               case "$FILE" in
-                bloom/website/*|.github/*|bloom/.github/*|*.md) ;;
+                tidemark/website/*|.github/*|tidemark/.github/*|*.md) ;;
                 *) APP=1 ;;
               esac
             done
@@ -125,7 +125,7 @@ jobs:
           done <<< "$(git log "$RANGE" --no-merges --pretty=format:'COMMIT|%s' --name-only)"
           emit
 
-          NOTES=$(printf "## Bloom %s\n" "$VERSION")
+          NOTES=$(printf "## Tidemark %s\n" "$VERSION")
           if [ -n "$FEATURES" ]; then
             NOTES+=$(printf "\n### What's New\n%s\n" "$FEATURES")
           fi
@@ -146,9 +146,9 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PASSWORD: ${{ secrets.TAURI_SIGNING_PASSWORD }}
         with:
-          projectPath: bloom
+          projectPath: tidemark
           tagName: ${{ github.ref_name }}
-          releaseName: "Bloom ${{ github.ref_name }}"
+          releaseName: "Tidemark ${{ github.ref_name }}"
           releaseBody: ${{ steps.notes.outputs.body }}
           releaseDraft: false
           prerelease: false

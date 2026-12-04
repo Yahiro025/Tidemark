@@ -1,0 +1,90 @@
+[package]
+name = "tidemark-native"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.99"
+description = "Tidemark: the native Windows taskbar quota pill, Rust + GPUI."
+publish = false
+
+[lib]
+name = "tidemark_native"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tidemark"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "=0.2.2"
+# Shape 1: the quota poller, readers and v1 protocol run in this process. The
+# path dependency keeps one roster and one wire model for both crates.
+tidemark-quota = { path = "../crates/tidemark-quota" }
+# Win32_Security carries the SECURITY_ATTRIBUTES parameter type of
+# CreateMutexW/CreateEventW; Win32_Storage_Xps is where windows 0.62 declares
+# PrintWindow (it moved out of Win32::Graphics::Gdi).
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Shell",
+  "Win32_UI_HiDpi",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Dwm",
+  "Win32_System_Threading",
+  # Foundation.GetProcAddress resolves user32's undocumented acrylic accent,
+  # the same call GPUI's Blurred appearance makes.
+  "Win32_System_LibraryLoader",
+  "Win32_Security",
+  "Win32_Storage_Xps",
+  # The taskbar observer's theme keys and the autostart migration's HKCU Run value.
+  "Win32_System_Registry",
+  # The reset clock's local UTC offset reads GetLocalTime/GetSystemTime.
+  "Win32_System_SystemInformation",
+  # UI Automation measures the real taskbar buttons, because Windows 11 draws
+  # them in a XAML island and its legacy rebar reports a stale span.
+  "Win32_System_Com",
+  "Win32_UI_Accessibility",
+] }
+tray-icon = "0.21"
+raw-window-handle = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flume = "0.11"
+arc-swap = "1"
+anyhow = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+# TextField caret movement and backspace step over grapheme clusters, so a CJK
+# ideograph or an emoji with a ZWJ sequence moves as one character. Stepping by
+# char would split a combining sequence in half.
+unicode-segmentation = "1"
+# Fallback OS clipboard for TextField copy/paste. GPUI's clipboard is tried
+# first (TestAppContext mocks it deterministically); arboard only covers the
+# case where GPUI's read returns nothing. Text only: the default image-data
+# feature would build a second `image` stack that no view uses.
+arboard = { version = "3", default-features = false }
+# The Settings HWND answers WM_GETOBJECT with a live UI Automation tree, so
+# Inspect.exe, Accessibility Insights, and UIAutomationClient can read the tab
+# strip and every control.
+#
+# Why 0.25 / 0.35: accesskit_windows 0.35 is the newest release that builds on
+# windows and windows-core 0.62, the exact Win32 stack this crate already pins.
+# accesskit_windows 0.25 (the older pairing with accesskit 0.18) depends on
+# windows 0.58, which would compile a second full Win32 stack beside ours for no
+# gain. 0.35 also re-exports the same `windows::Win32::Foundation::HWND`, so no
+# handle conversion is needed at the boundary.
+accesskit = "0.25"
+accesskit_windows = "0.35"
+
+[build-dependencies]
+# Reuse GPUI's resource compiler to embed the Windows executable icon.
+embed-resource = "3"
+
+[dev-dependencies]
+# `#[gpui::test]` expands to `gpui::run_test`, which GPUI only compiles with its
+# `test-support` feature when GPUI is a dependency. Dev-only so release builds
+# keep the lean default feature set.
+gpui = { version = "=0.2.2", features = ["test-support"] }
+
+[profile.release]
+# The render path catches a panicking view, so a panic must not abort the
+# process.
+panic = "unwind"

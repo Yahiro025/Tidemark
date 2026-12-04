@@ -1,9 +1,0 @@
-{
-  "manifest_version": 3,
-  "name": "Bloom YouTube Connector Check",
-  "description": "Temporary queue and playback verification for Bloom. No accounts, credentials, or external server.",
-  "version": "0.1.0",
-  "permissions": ["activeTab", "scripting"],
-  "host_permissions": ["https://www.youtube.com/*"],
-  "action": {"default_title": "Bloom connector check", "default_popup": "popup.html"}
-}

@@ -1,2 +1,2 @@
 # Parity fixtures are compared byte for byte: no EOL conversion on checkout.
-crates/bloom-quota/tests/fixtures/** -text
+crates/tidemark-quota/tests/fixtures/** -text
