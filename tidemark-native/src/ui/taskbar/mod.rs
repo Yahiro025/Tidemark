@@ -213,6 +213,11 @@ pub struct PillState {
     /// full flat roster after. The card height glides between the two; rows
     /// swap instantly, never staggered.
     pub list_expanded: bool,
+    /// The `+N` pin: set when the counter unfolds the list, so the rows stay
+    /// unfolded while the pointer crosses the 8 px `POPOVER_GAP` hole (whose
+    /// `WM_MOUSELEAVE` would otherwise refold them mid-crossing). Cleared
+    /// only on a fresh open, never on close, so the exit keeps its height.
+    pub list_pinned: bool,
     pub interaction: Interaction,
     pub pinned: bool,
     pub clock_mode: ResetClockMode,
@@ -273,6 +278,7 @@ impl Default for PillState {
             host: TaskbarHostSnapshot::default(),
             expanded: false,
             list_expanded: false,
+            list_pinned: false,
             interaction: Interaction::None,
             pinned: false,
             clock_mode: ResetClockMode::Countdown,
@@ -1437,6 +1443,13 @@ impl TaskbarPill {
     /// durations here is what makes a dismissal feel immediate instead of
     /// merely reversing the entrance.
     pub fn set_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        self.set_expanded_with(expanded, false, cx);
+    }
+
+    /// The `+N` counter opens through here with `unfold` set: the list lands
+    /// unfolded and pinned before the height snap, so the card opens at its
+    /// final unfolded height with only the rise and fade playing.
+    fn set_expanded_with(&mut self, expanded: bool, unfold: bool, cx: &mut Context<Self>) {
         if self.state.expanded == expanded {
             return;
         }
@@ -1446,11 +1459,19 @@ impl TaskbarPill {
             self.state.watch_stage_t = Tween::settled(0.0);
             // Every open starts collapsed: the hover target is the selected
             // row plus `+N more`, and the snap below measures that card.
-            self.state.list_expanded = false;
+            // A `+N` open instead lands unfolded and pinned, so the snap
+            // below already measures the full roster.
+            self.state.list_expanded = unfold;
+            self.state.list_pinned = unfold;
             // Roll the hero odometer in from zero whenever the popover first
             // appears; reduced motion still lands straight on the reading.
             self.state.ticker_t = Tween::settled(0.0);
             self.state.sync_ticker(true);
+        } else if expanded && unfold {
+            // Reopening mid-close: the fresh branch above did not run, so pin
+            // the unfolded list here, still ahead of the snap below.
+            self.state.list_expanded = true;
+            self.state.list_pinned = true;
         }
         self.state.expanded = expanded;
         let tokens = feel();
@@ -1510,6 +1531,12 @@ impl TaskbarPill {
     /// A single visible agent has nothing to disclose, so the flag lands
     /// without a glide. Reduced motion snaps the card to the new height.
     pub fn set_list_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        // A `+N`-pinned list never folds: the pointer crosses the 8 px gap
+        // hole on its way to the folded rows, and that `WM_MOUSELEAVE` fold
+        // would collapse the list under the pointer mid-crossing.
+        if !expanded && self.state.list_pinned {
+            return;
+        }
         if self.state.list_expanded == expanded {
             return;
         }
@@ -1581,6 +1608,31 @@ impl TaskbarPill {
             self.changed();
             cx.notify();
         }
+    }
+
+    /// Clicking the folded `+N` counter: `+N` means "show me the rest".
+    /// - Popover open and pinned: the list already shows the rest, so close.
+    /// - Popover open, not pinned: unfold the list and pin it; stays open.
+    /// - Popover closed or still closing: open with the list already unfolded
+    ///   and pinned, so the card opens at its final height.
+    pub fn more_clicked(&mut self, cx: &mut Context<Self>) {
+        if self.state.expanded && self.state.list_pinned {
+            self.set_expanded(false, cx);
+            return;
+        }
+        if self.state.expanded {
+            // Open but folded or hover-unfolded: pin first, then unfold. The
+            // pin only blocks folds, so unfolding through it always glides.
+            self.state.list_pinned = true;
+            if !self.state.list_expanded {
+                self.set_list_expanded(true, cx);
+            } else {
+                self.changed();
+                cx.notify();
+            }
+            return;
+        }
+        self.set_expanded_with(true, true, cx);
     }
 
     /// A mark's hover: opens on the entrance curve, closes on the exit curve.
@@ -3343,6 +3395,140 @@ mod tests {
         pill.update(cx, |pill, cx| pill.agent_clicked("codex", cx));
         pill.read_with(cx, |pill, _| {
             assert!(!pill.state().expanded, "re-clicking active agent closes");
+        });
+    }
+
+    #[gpui::test]
+    async fn more_opens_the_popover_with_every_agent_already_listed(cx: &mut TestAppContext) {
+        let pill = cx.new(|_| TaskbarPill::new(six_visible()));
+        pill.update(cx, |pill, cx| pill.more_clicked(cx));
+        pill.read_with(cx, |pill, _| {
+            let state = pill.state();
+            assert!(state.expanded, "the counter opens the popover");
+            assert!(state.list_expanded, "the folded agents are listed");
+            assert!(state.list_pinned, "the list stays unfolded");
+            // The card opens at its final unfolded height: the rise and fade
+            // are the only motion, never a collapsed-then-grow.
+            assert!(
+                (state.displayed_popover_height() - popover_height(state)).abs() < 0.01,
+                "the card is already at the unfolded height"
+            );
+            assert!(
+                !state.card_h_t.active(state.now_ms),
+                "no height glide is still running"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn more_unfolds_and_pins_an_open_folded_list(cx: &mut TestAppContext) {
+        let pill = cx.new(|_| TaskbarPill::new(six_visible()));
+        pill.update(cx, |pill, cx| pill.set_expanded(true, cx));
+        assert!(
+            !pill.read_with(cx, |pill, _| pill.state().list_expanded),
+            "a plain open starts folded"
+        );
+        pill.update(cx, |pill, cx| pill.more_clicked(cx));
+        pill.read_with(cx, |pill, _| {
+            assert!(pill.state().expanded, "the popover stays open");
+            assert!(pill.state().list_expanded, "the rest is now listed");
+            assert!(pill.state().list_pinned, "the list stays unfolded");
+        });
+    }
+
+    #[gpui::test]
+    async fn more_closes_an_open_pinned_popover(cx: &mut TestAppContext) {
+        let pill = cx.new(|_| TaskbarPill::new(six_visible()));
+        pill.update(cx, |pill, cx| pill.more_clicked(cx));
+        assert!(pill.read_with(cx, |pill, _| pill.state().list_pinned));
+        pill.update(cx, |pill, cx| pill.more_clicked(cx));
+        pill.read_with(cx, |pill, _| {
+            assert!(!pill.state().expanded, "the counter closes its own list");
+            assert!(
+                pill.state().list_expanded,
+                "the exit keeps its height instead of gliding shut"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn a_pinned_list_survives_leaves_that_fold_a_hovered_one(cx: &mut TestAppContext) {
+        // Pinned through `+N`: neither the pill leave (across the 8 px gap
+        // hole) nor the card's own hover-leave folds the list.
+        let pill = cx.new(|_| TaskbarPill::new(six_visible()));
+        pill.update(cx, |pill, cx| pill.more_clicked(cx));
+        pill.update(cx, |pill, cx| pill.pointer_left(cx));
+        assert!(
+            pill.read_with(cx, |pill, _| pill.state().list_expanded),
+            "the pinned list survives the gap crossing"
+        );
+        pill.update(cx, |pill, cx| pill.set_list_expanded(false, cx));
+        assert!(
+            pill.read_with(cx, |pill, _| pill.state().list_expanded),
+            "the card hover-leave is a no-op while pinned"
+        );
+
+        // Hover-unfolded without the pin still folds on leave.
+        let hovered = cx.new(|_| TaskbarPill::new(six_visible()));
+        hovered.update(cx, |pill, cx| pill.set_expanded(true, cx));
+        hovered.update(cx, |pill, cx| pill.set_list_expanded(true, cx));
+        hovered.update(cx, |pill, cx| pill.pointer_left(cx));
+        assert!(
+            !hovered.read_with(cx, |pill, _| pill.state().list_expanded),
+            "an unpinned list still folds on leave"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_fresh_mark_open_after_a_pinned_session_starts_folded(cx: &mut TestAppContext) {
+        let pill = cx.new(|_| TaskbarPill::new(six_visible()));
+        pill.update(cx, |pill, cx| pill.more_clicked(cx));
+        pill.update(cx, |pill, cx| pill.set_expanded(false, cx));
+        // Let the close settle so the next open is fresh, not a reopen.
+        pill.update(cx, |pill, _| {
+            pill.state.open_t = Tween::settled(0.0);
+        });
+        pill.update(cx, |pill, cx| pill.agent_clicked("claude", cx));
+        pill.read_with(cx, |pill, _| {
+            assert!(pill.state().expanded, "the mark reopens the popover");
+            assert!(
+                !pill.state().list_expanded,
+                "a fresh open starts on the selected row plus `+N more`"
+            );
+            assert!(!pill.state().list_pinned, "the old pin does not carry over");
+        });
+    }
+
+    #[gpui::test]
+    async fn more_while_closing_reopens_unfolded_and_pinned(cx: &mut TestAppContext) {
+        let pill = cx.new(|_| TaskbarPill::new(six_visible()));
+        pill.update(cx, |pill, cx| pill.set_expanded(true, cx));
+        pill.update(cx, |pill, cx| pill.set_expanded(false, cx));
+        // Hold the exit mid-fade: released but still painted.
+        pill.update(cx, |pill, _| {
+            pill.state.now_ms = 0;
+            pill.state.open_t = Tween::settled(1.0);
+            pill.state
+                .open_t
+                .to_curve(0.0, 0, feel().exit_base_ms, Curve::EaseInExit, true);
+            pill.state.now_ms = feel().exit_base_ms / 2;
+        });
+        assert!(
+            pill.read_with(cx, |pill, _| pill.state().popover_visible()),
+            "the card is still fading"
+        );
+        pill.update(cx, |pill, cx| pill.more_clicked(cx));
+        pill.read_with(cx, |pill, _| {
+            let state = pill.state();
+            assert!(state.expanded, "the counter reopens the popover");
+            assert!(
+                state.list_expanded && state.list_pinned,
+                "unfolded and pinned"
+            );
+            assert!(
+                (state.displayed_popover_height() - popover_height(state)).abs() < 0.01,
+                "the card is already at the unfolded height"
+            );
         });
     }
 

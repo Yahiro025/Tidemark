@@ -120,7 +120,7 @@ The pill and the popover card use 12px corners; rows and badges use 8px; header 
 
 One 36px segment per visible agent holds a 26px ring with the agent mark inset 4px. The selected mark carries the slate underline. A folded `+N` segment is 30 wide; when even one mark does not fit, the pill shows a single 22px status dot. Waiting marks paint at half opacity. A failed agent keeps the stone track and adds one 5px red dot. The strip fits marks into the slot minus the 128 px hover reserve (`TASKBAR_EXPAND_RESERVE`): the fullest agents stay, the rest fold into `+N`, so every painted mark can open its hover capsule.
 
-Clicking a mark selects that agent and opens the popover; clicking the selected mark again closes it. The pill dot toggles the popover. The header gives Settings, pin and dismiss one target each.
+Clicking a mark selects that agent and opens the popover; clicking the selected mark again closes it. The pill dot toggles the popover. `+N` opens the popover with every agent listed, folded ones included, and keeps the list unfolded until the popover closes; clicking `+N` again closes the popover. The header gives Settings, pin and dismiss one target each.
 
 ### Ring and meter
 

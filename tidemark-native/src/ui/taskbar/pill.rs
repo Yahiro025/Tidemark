@@ -6,7 +6,10 @@
 //! `42 x 40` target holding a 32 px ring; hover grows the segment inline with a
 //! two-line readout and never moves the outer window.
 
-use gpui::{div, prelude::*, px, rgb, AnyElement, Context, IntoElement, MouseButton, MouseUpEvent};
+use gpui::{
+    div, prelude::*, px, rgb, AnyElement, Context, Div, IntoElement, MouseButton, MouseUpEvent,
+    Stateful,
+};
 
 use crate::model::quota::{band_for, QuotaAgent, QuotaBand, QuotaState};
 use crate::model::theme;
@@ -50,6 +53,43 @@ impl TaskbarPill {
             }])
             .child(child)
             .into_any_element()
+    }
+
+    /// The folded `+N` counter's shared press feedback and click behaviour:
+    /// a press tint with a 1 px shift, and `+N` means "show me the rest".
+    /// Takes the chip with its layout already applied and adds the rest.
+    fn more_chip(&self, chip: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let pressed = self.state.pressed_id.as_deref() == Some("pill-more");
+        chip.relative()
+            .top(px(if pressed && !self.state.reduced_motion {
+                1.0
+            } else {
+                0.0
+            }))
+            .cursor_pointer()
+            .when(pressed, |element| {
+                element.bg(alpha(theme::TEXT_PRIMARY, 0.14))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|pill, _: &gpui::MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    pill.set_pressed(Some("pill-more".to_string()), cx);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|pill, _: &MouseUpEvent, _window, cx| {
+                    cx.stop_propagation();
+                    pill.set_pressed(None, cx);
+                    pill.more_clicked(cx);
+                }),
+            )
+            .on_hover(cx.listener(|pill, hovered: &bool, _window, cx| {
+                if !*hovered && pill.is_pressed("pill-more") {
+                    pill.set_pressed(None, cx);
+                }
+            }))
     }
 
     /// Every mark, or the folded counter, or the single status dot.
@@ -142,50 +182,22 @@ impl TaskbarPill {
             }
         }
         if fit.hidden > 0 {
-            let pressed = state.pressed_id.as_deref() == Some("pill-more");
             row = row.child(
-                div()
-                    .id("pill-more")
-                    .relative()
-                    .top(px(if pressed && !state.reduced_motion {
-                        1.0
-                    } else {
-                        0.0
-                    }))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(MORE_W))
-                    .h_full()
-                    .rounded(px(theme::RADIUS_BADGE))
-                    .text_size(px(11.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .cursor_pointer()
-                    .when(pressed, |element| {
-                        element.bg(alpha(theme::TEXT_PRIMARY, 0.14))
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|pill, _: &gpui::MouseDownEvent, _window, cx| {
-                            cx.stop_propagation();
-                            pill.set_pressed(Some("pill-more".to_string()), cx);
-                        }),
-                    )
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|pill, _: &MouseUpEvent, _window, cx| {
-                            cx.stop_propagation();
-                            pill.set_pressed(None, cx);
-                            pill.set_expanded(true, cx);
-                        }),
-                    )
-                    .on_hover(cx.listener(|pill, hovered: &bool, _window, cx| {
-                        if !*hovered && pill.is_pressed("pill-more") {
-                            pill.set_pressed(None, cx);
-                        }
-                    }))
-                    .child(format!("+{}", fit.hidden)),
+                self.more_chip(
+                    div()
+                        .id("pill-more")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(MORE_W))
+                        .h_full()
+                        .rounded(px(theme::RADIUS_BADGE))
+                        .text_size(px(11.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::TEXT_MUTED)),
+                    cx,
+                )
+                .child(format!("+{}", fit.hidden)),
             );
         }
         // One shared slate underline for the whole strip: it glides
@@ -342,17 +354,21 @@ impl TaskbarPill {
                 }
                 if stack.hidden > 0 {
                     column = column.child(
-                        div()
-                            .id("pill-more")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .h(px(crate::model::taskbar::TASKBAR_MORE_HEIGHT))
-                            .flex_shrink_0()
-                            .text_size(px(11.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child(format!("+{}", stack.hidden)),
+                        self.more_chip(
+                            div()
+                                .id("pill-more")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(crate::model::taskbar::TASKBAR_MORE_HEIGHT))
+                                .flex_shrink_0()
+                                .rounded(px(theme::RADIUS_BADGE))
+                                .text_size(px(11.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::TEXT_MUTED)),
+                            cx,
+                        )
+                        .child(format!("+{}", stack.hidden)),
                     );
                 }
             }
