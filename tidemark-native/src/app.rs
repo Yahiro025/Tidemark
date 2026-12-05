@@ -1744,17 +1744,28 @@ async fn capture_proof(
     );
 }
 
-/// The provider the hover proof expands: Codex when it is visible, else the
-/// first visible reading.
 fn proof_hover_id(cx: &mut gpui::AsyncApp, target: &PillTarget) -> Option<String> {
     cx.update(|cx| {
         let state = target.pill.read(cx).state();
-        let visible = state.visible();
-        visible
+        let slot_w = state.host.slot.map(|slot| {
+            let scale = if state.host.scale.is_finite() && state.host.scale > 0.0 {
+                state.host.scale
+            } else {
+                1.0
+            };
+            slot.w as f32 / scale
+        });
+        let shown: Vec<String> = slot_w
+            .map(|room| crate::ui::taskbar::strip_fit(state, room).shown)
+            .unwrap_or_default();
+        if shown.is_empty() {
+            return None;
+        }
+        shown
             .iter()
-            .find(|agent| agent.id == "codex")
-            .or_else(|| visible.first())
-            .map(|agent| agent.id.clone())
+            .find(|id| id.as_str() == "codex")
+            .or_else(|| shown.first())
+            .cloned()
     })
     .ok()
     .flatten()

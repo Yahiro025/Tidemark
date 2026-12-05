@@ -17,9 +17,9 @@ use crate::ui::marks::{agent_mark, INK};
 
 use super::ring::ring_overlay;
 use super::{
-    alpha, marks_budget, readout_fits, readout_reserve, readout_reserve_for, resting_width,
-    strip_fit, total_expand, visual_capsule_width, PillState, RingPalette, StripFit, TaskbarPill,
-    MORE_W, PILL_PAD_X, SEGMENT_W, TASKBAR_EXPAND_RESERVE,
+    alpha, callout_outer_width, readout_reserve, readout_reserve_for, resting_width, total_expand,
+    visual_capsule_width, PillState, RingPalette, StripFit, TaskbarPill, CALLOUT_H, MORE_W,
+    PILL_PAD_X, SEGMENT_W, TASKBAR_EXPAND_RESERVE,
 };
 
 /// The ring's own box inside a segment.
@@ -92,37 +92,24 @@ impl TaskbarPill {
             }))
     }
 
-    /// Every mark, or the folded counter, or the single status dot.
     pub(crate) fn horizontal_strip(
         &self,
         width: f32,
         height: f32,
-        slot_w: f32,
+        fit: &StripFit,
+        can_expand: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = &self.state;
-        // The fold budgets the hover reserve up front: marks fit into the
-        // slot minus the widest readout, so the fitted set stays put while
-        // the capsule breathes around it.
-        let fit = strip_fit(state, marks_budget(slot_w));
-        // The reserved region contains the entire trailing readout throughout its transition.
-        let rest = resting_width(&fit);
-        // Every readout's share together, so a handoff between marks keeps
-        // the capsule's width continuous. The reserve is the widest involved
-        // readout, so one short column no longer funds a 128 px capsule.
+        let rest = resting_width(fit);
         let expand = total_expand(state);
         let visual_w = visual_capsule_width(rest, width, expand, readout_reserve(state));
         let mut row = div().relative().flex().flex_row().items_center().h_full();
 
         if fit.dot {
-            let band = worst_band(state);
-            let color = match band {
-                Some(QuotaBand::Green) => theme::ACCENT,
-                Some(QuotaBand::Amber) => theme::WARN,
-                Some(QuotaBand::Red) => theme::DANGER,
-                None => theme::CARD_DARK_MUTED,
-            };
+            let color = theme::CARD_DARK_MUTED;
             let pressed = state.pressed_id.as_deref() == Some("pill-dot");
+            let folded = fit.hidden;
             row = row.child(
                 div()
                     .id("pill-dot")
@@ -151,10 +138,14 @@ impl TaskbarPill {
                     )
                     .on_mouse_up(
                         MouseButton::Left,
-                        cx.listener(|pill, _: &MouseUpEvent, _window, cx| {
+                        cx.listener(move |pill, _: &MouseUpEvent, _window, cx| {
                             cx.stop_propagation();
                             pill.set_pressed(None, cx);
-                            pill.set_expanded(!pill.state.expanded, cx);
+                            if folded > 0 {
+                                pill.more_clicked(cx);
+                            } else {
+                                pill.set_expanded(!pill.state.expanded, cx);
+                            }
                         }),
                     )
                     .on_hover(cx.listener(|pill, hovered: &bool, _window, cx| {
@@ -172,10 +163,6 @@ impl TaskbarPill {
         }
 
         let visible = state.visible();
-        // The budgeted fit leaves readout room by construction. Recheck in
-        // logical units all the same: the rounded painted width once let a
-        // fraction of a pixel open a readout with no room for it.
-        let can_expand = readout_fits(state, &fit, slot_w);
         for id in &fit.shown {
             if let Some(agent) = visible.iter().find(|agent| &agent.id == id) {
                 row = row.child(self.segment(agent, cx, false, can_expand));
@@ -203,7 +190,7 @@ impl TaskbarPill {
         // One shared slate underline for the whole strip: it glides
         // between the marks' ring centres instead of teleporting on a select,
         // and follows marks shifted right by an inline hover readout.
-        if let Some(bar) = self.selection_bar(&fit, can_expand) {
+        if let Some(bar) = self.selection_bar(fit, can_expand) {
             row = row.child(bar);
         }
         // No trailing filler: the capsule's own width is the segments plus the
@@ -325,12 +312,7 @@ impl TaskbarPill {
             .border_color(alpha(theme::TEXT_PRIMARY, 0.1));
         match stack.stage {
             StackStage::Dot => {
-                let color = match worst_band(state) {
-                    Some(QuotaBand::Green) => theme::ACCENT,
-                    Some(QuotaBand::Amber) => theme::WARN,
-                    Some(QuotaBand::Red) => theme::DANGER,
-                    None => theme::CARD_DARK_MUTED,
-                };
+                let color = theme::CARD_DARK_MUTED;
                 column = column.child(
                     div()
                         .flex()
@@ -458,7 +440,7 @@ impl TaskbarPill {
 
         body = body.child(ring_block);
         if can_expand && expand > 0.01 {
-            body = body.child(self.readout(agent, expand));
+            body = body.child(self.readout(agent, expand, false));
         }
 
         body.id(gpui::SharedString::from(format!("pill-hover-{}", agent.id)))
@@ -506,11 +488,7 @@ impl TaskbarPill {
             .into_any_element()
     }
 
-    /// The readout revealed by the hover capsule: a hairline divider, then
-    /// one column per limit, a large remaining percentage over its window name.
-    /// The mark beside it already names the agent, so the readout carries
-    /// only the numbers.
-    fn readout(&self, agent: &QuotaAgent, expand: f32) -> AnyElement {
+    fn readout(&self, agent: &QuotaAgent, expand: f32, centered: bool) -> AnyElement {
         let summary = crate::model::quota::taskbar_inline_limits(agent);
 
         // The capsule opens first; the divider, then each column in turn,
@@ -523,8 +501,9 @@ impl TaskbarPill {
             .flex_row()
             .items_center()
             .h_full()
-            .gap(px(READOUT_COLUMN_GAP))
-            .child(
+            .gap(px(READOUT_COLUMN_GAP));
+        if !centered {
+            row = row.child(
                 div()
                     .w(px(1.0))
                     .h(px(READOUT_DIVIDER_H))
@@ -532,6 +511,7 @@ impl TaskbarPill {
                     .mr(px(READOUT_DIVIDER_GAP - READOUT_COLUMN_GAP))
                     .bg(alpha(theme::TEXT_PRIMARY, 0.12 * divider_t)),
             );
+        }
 
         if summary.items.is_empty() {
             let color = if summary.state == QuotaState::Failed {
@@ -540,17 +520,19 @@ impl TaskbarPill {
                 theme::TEXT_MUTED
             };
             let t = readout_stage(expand, readout_column_start(0));
-            row = row.child(
-                div()
-                    .relative()
-                    .left(px(-READOUT_DRIFT_PX * (1.0 - t)))
-                    .opacity(t)
-                    .text_size(px(11.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgb(color))
-                    .whitespace_nowrap()
-                    .child(summary.text.unwrap_or_default()),
-            );
+            let mut text = div()
+                .relative()
+                .left(px(-READOUT_DRIFT_PX * (1.0 - t)))
+                .opacity(t)
+                .text_size(px(11.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(rgb(color))
+                .whitespace_nowrap()
+                .child(summary.text.unwrap_or_default());
+            if centered {
+                text = text.text_center();
+            }
+            row = row.child(text);
         } else {
             for (index, limit) in summary.items.iter().enumerate() {
                 let t = readout_stage(expand, readout_column_start(index));
@@ -585,7 +567,7 @@ impl TaskbarPill {
             }
         }
 
-        div()
+        let mut outer = div()
             .flex()
             .flex_row()
             .items_center()
@@ -598,8 +580,25 @@ impl TaskbarPill {
             .overflow_hidden()
             // Left padding only kicks in once the box has opened, so the
             // collapsing capsule closes straight onto its ring.
-            .when(expand > 0.01, |element| element.pl(px(8.0 * expand)))
-            .child(row)
+            .when(expand > 0.01, |element| element.pl(px(8.0 * expand)));
+        if centered {
+            outer = outer.justify_center().when(expand > 0.01, |element| {
+                element.pl(px(0.0)).pr(px(8.0 * expand))
+            });
+        }
+        outer.child(row).into_any_element()
+    }
+
+    pub(crate) fn callout(&self, agent: &QuotaAgent) -> AnyElement {
+        let expand = self.state.expand_of(&agent.id);
+        let fade = total_expand(&self.state).clamp(0.0, 1.0);
+        div()
+            .opacity(fade)
+            .child(self.capsule(
+                callout_outer_width(&self.state),
+                CALLOUT_H,
+                self.readout(agent, expand, true),
+            ))
             .into_any_element()
     }
 }
@@ -655,21 +654,6 @@ fn band_text(used: f64) -> u32 {
     }
 }
 
-/// The band of the fullest visible reading, for the single status dot.
-fn worst_band(state: &PillState) -> Option<QuotaBand> {
-    let worst = state
-        .visible()
-        .iter()
-        .filter_map(|agent| match agent.state {
-            QuotaState::Ok | QuotaState::Stale => agent.used_percent(),
-            _ => None,
-        })
-        .fold(None::<f64>, |best, used| {
-            Some(best.map_or(used, |best| best.max(used)))
-        });
-    worst.map(band_for)
-}
-
 /// Center X of `mark`'s ring inside the horizontal strip row. `extras[i]` is
 /// the open readout width beside painted mark `i`; every readout strictly
 /// before `mark` shifts it right.
@@ -680,7 +664,7 @@ fn mark_ring_center(mark: usize, extras: &[f32]) -> f32 {
 
 /// The width the capsule wants for `state` inside `slot_w`, exposed for tests.
 pub fn desired_width(state: &PillState, slot_w: f32) -> f32 {
-    super::pill_width(state, slot_w).0
+    super::pill_width(state, slot_w, 1.0, false).0
 }
 
 #[cfg(test)]

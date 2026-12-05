@@ -100,7 +100,7 @@ The hero percent uses fixed 15.5px digit slots, so a rolling number does not shi
 
 ## Layout
 
-All sizes are logical pixels before DPI scaling. The capsule is inset 10px vertically in the taskbar slot and padded 4px horizontally. One resting agent segment is 36 by 36, and the capsule is only as wide as its marks plus padding.
+All sizes are logical pixels before DPI scaling. The capsule is inset 10px vertically in the taskbar slot and padded 4px horizontally. One resting agent segment is 36 by 36. The horizontal capsule hugs its contents and sits beside the taskbar icon group, right next to Start on a centered bar: it hugs whichever slot end faces the icons with a 5px side gap matching its vertical margin, so it follows the icons as they change.
 
 The popover is 428 wide and at most 760 high, opening 8 above the pill. Its bands are a 46 header, the body and a 28 footer. A list row is 36 high with a 2 gap.
 
@@ -112,15 +112,15 @@ Flat surfaces, with no glass or blur. The pill is a 96% cream capsule with a 1px
 
 ## Shapes
 
-The pill and the popover card use 12px corners; rows and badges use 8px; header icon buttons use 5px. The selection underline is a fully round 12 by 2.5 slate bar. Rings are a 28-unit circle with a 12 radius and a 2.2 stroke, drawn as two round-capped arcs: upper from -141 degrees sweeping 94, lower from -27 sweeping 220. A failed mark's dot is 5px.
+The pill and the popover card use 12px corners; rows and badges use 8px; header icon buttons use 5px. The selection underline is a fully round 12 by 2.5 slate bar. Rings are a 28-unit circle with a 12 radius and a 2.2 stroke, drawn as two round-capped arcs: upper from -141 degrees sweeping 94, lower from -27 sweeping 220. A failed mark's dot is 5px; the too-narrow or empty dot is neutral, never severity.
 
 ## Components
 
 ### Pill and marks
 
-One 36px segment per visible agent holds a 26px ring with the agent mark inset 4px. The selected mark carries the slate underline. A folded `+N` segment is 30 wide; when even one mark does not fit, the pill shows a single 22px status dot. Waiting marks paint at half opacity. A failed agent keeps the stone track and adds one 5px red dot. The strip fits marks into the slot minus the 128 px hover reserve (`TASKBAR_EXPAND_RESERVE`): the fullest agents stay, the rest fold into `+N`, so every painted mark can open its hover capsule.
+One 36px segment per visible agent holds a 26px ring with the agent mark inset 4px. The selected mark carries the slate underline. A folded `+N` segment is 30 wide and can stand alone. Waiting marks paint at half opacity. A failed agent keeps the stone track and adds one 5px red dot. The horizontal strip fits marks into the full slot with a stable icon-hugging fit: the readout opens inline only when the room past the capsule away from the icons holds it, otherwise the matching hover readout floats off the bar (above a bottom bar, below a top bar) while the main popover stays closed. Only a truly too-narrow slot or an empty roster falls back to one neutral dot.
 
-Clicking a mark selects that agent and opens the popover; clicking the selected mark again closes it. The pill dot toggles the popover. `+N` opens the popover with every agent listed, folded ones included, and keeps the list unfolded until the popover closes; clicking `+N` again closes the popover. The header gives Settings, pin and dismiss one target each.
+Clicking a mark selects that agent and opens the popover; clicking the selected mark again closes it. Click the compact overflow dot to open the full roster; an empty dot toggles the popover. The side-bar dot keeps toggling the popover. `+N` opens the popover with every agent listed, folded ones included, and keeps the list unfolded until the popover closes; clicking `+N` again closes the popover. The header gives Settings, pin and dismiss one target each.
 
 ### Ring and meter
 
@@ -152,7 +152,7 @@ Waiting and failed marks stay distinct from a measured reading. A stale reading 
 ### Don't:
 
 - **Don't** add glass, blur or a translucent reading surface.
-- **Don't** give a failed agent a full ring or show a global failure count.
+- **Don't** give a failed agent a full ring or show a global failure count; crowding uses the neutral dot, never severity.
 - **Don't** replace marks with initials or truncate text by byte count.
 - **Don't** invent missing windows, resets or zeros.
 - **Don't** add an embedded browser or a web runtime to this native utility.

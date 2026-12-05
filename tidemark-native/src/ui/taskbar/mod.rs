@@ -117,6 +117,9 @@ pub const PILL_PAD_X: f32 = 4.0;
 pub const MORE_W: f32 = 30.0;
 /// The single status dot shown when even one mark does not fit.
 pub const DOT_W: f32 = 22.0;
+pub const CALLOUT_PAD_X: f32 = 10.0;
+pub const CALLOUT_H: f32 = 40.0;
+pub const CALLOUT_GAP: f32 = 6.0;
 
 /// The colours a ring paints its track and bands in, so the pill's cream rings
 /// and the dark hero card's rings share one painter.
@@ -663,17 +666,6 @@ pub struct StripFit {
     pub dot: bool,
 }
 
-/// The room marks may spend inside `slot_w`: the slot minus the widest
-/// readout, so every mark that paints can open its hover capsule. The budget
-/// is a constant, so the fit depends on the slot alone and hovering never
-/// refolds the marks; the reference app fitted the same way.
-pub(crate) fn marks_budget(slot_w: f32) -> f32 {
-    (slot_w - TASKBAR_EXPAND_RESERVE).max(0.0)
-}
-
-/// The reference's `fitTaskbarMarks`: bare ring marks at rest; overflow keeps
-/// the fullest agents and folds the rest into `+N`, then falls back to one dot.
-/// Callers pass [`marks_budget`], so the room already excludes the hover reserve.
 pub fn strip_fit(state: &PillState, room: f32) -> StripFit {
     let visible = state.visible();
     if visible.is_empty() {
@@ -722,13 +714,19 @@ pub fn strip_fit(state: &PillState, room: f32) -> StripFit {
             };
         }
     }
+    if PILL_PAD_X * 2.0 + MORE_W <= room {
+        return StripFit {
+            shown: Vec::new(),
+            hidden: ids.len(),
+            dot: false,
+        };
+    }
     StripFit {
         shown: Vec::new(),
         hidden: ids.len(),
         dot: true,
     }
 }
-
 /// The hover expansion's 0..1 progress, shared by the readout that appears and
 /// the capsule width that funds it, so the two can never disagree about width.
 ///
@@ -756,8 +754,6 @@ pub(crate) fn total_expand(state: &PillState) -> f32 {
     (expand_for(state) + leaving).clamp(0.0, 1.0)
 }
 
-/// The resting capsule width a fit needs: one 4 px pad each side plus the
-/// marks, or the dot's own housing.
 pub(crate) fn resting_width(fit: &StripFit) -> f32 {
     if fit.dot {
         PILL_PAD_X * 2.0 + DOT_W + 8.0
@@ -801,9 +797,14 @@ pub(crate) fn readout_reserve(state: &PillState) -> f32 {
     }
 }
 
-/// The capsule's painted width this frame: the resting width plus the hover
-/// readout as it opens. The window region keeps the full reserve, so the cream
-/// surface breathes inside it without a 1-frame jump or Win32 region churn.
+pub(crate) fn widest_visible_reserve(state: &PillState) -> f32 {
+    state
+        .visible()
+        .iter()
+        .map(|agent| readout_reserve_for(agent))
+        .fold(0.0, f32::max)
+}
+
 pub(crate) fn visual_capsule_width(rest: f32, width: f32, expand: f32, reserve: f32) -> f32 {
     (rest + reserve * expand.clamp(0.0, 1.0)).min(width)
 }
@@ -826,32 +827,68 @@ fn vertical_capsule_height(fit: StackFit) -> f32 {
         }
 }
 
-/// The pill capsule's logical width and the fit it implies for `slot_w`.
-///
-/// The marks fit into the budgeted room ([`marks_budget`]): the slot minus the
-/// widest readout, so every painted mark can open its capsule. The hover
-/// readout then adds its own width on top without refolding the marks.
-fn pill_width(state: &PillState, slot_w: f32) -> (f32, StripFit) {
-    let fit = strip_fit(state, marks_budget(slot_w));
+fn pill_hugs_right(state: &PillState) -> bool {
+    let Some(slot) = state.host.slot else {
+        return false;
+    };
+    let bar = state.host.bar_rect;
+    if bar.w <= 0 {
+        return false;
+    }
+    let slot_center = slot.x as f32 + slot.w as f32 * 0.5;
+    let bar_center = bar.x as f32 + bar.w as f32 * 0.5;
+    slot_center < bar_center
+}
+
+fn pill_width(state: &PillState, slot_w: f32, scale: f32, force: bool) -> (f32, StripFit, bool) {
+    let fit = strip_fit(state, slot_w.max(0.0));
     let rest = resting_width(&fit);
-    // The reserve stays while the capsule is collapsing, not only while a mark
-    // is hovered: a 126 ms close must not jump the pill's right edge.
-    let reserve = if state.readout_active() && readout_fits(state, &fit, slot_w) {
-        readout_reserve(state)
+    let inline = readout_fits(state, &fit, slot_w, scale);
+    let reserve = if inline {
+        if force {
+            widest_visible_reserve(state)
+        } else if state.readout_active() {
+            readout_reserve(state)
+        } else {
+            0.0
+        }
     } else {
         0.0
     };
-    ((rest + reserve).min(slot_w.max(0.0)), fit)
+    ((rest + reserve).min(slot_w.max(0.0)), fit, inline)
 }
 
-/// Whether the hover readout opens at all: the slot holds the resting marks
-/// plus the whole readout. The budgeted fit leaves that room by construction
-/// for any non-dot fit; this stays as the layout-level guard (and the dot's
-/// veto), decided in logical units from the fit, never from the painted
-/// capsule width, which physical-pixel rounding at 125% or 150% can nudge a
-/// fraction past the resting width.
-pub(crate) fn readout_fits(state: &PillState, fit: &StripFit, slot_w: f32) -> bool {
-    !fit.dot && slot_w - resting_width(fit) >= readout_reserve(state)
+pub(crate) fn readout_fits(state: &PillState, fit: &StripFit, slot_w: f32, scale: f32) -> bool {
+    if fit.dot || fit.shown.is_empty() {
+        return false;
+    }
+    let widest = widest_visible_reserve(state);
+    if widest <= 0.0 {
+        return false;
+    }
+    if pill_hugs_right(state) {
+        return false;
+    }
+    let px = layout_scale(scale);
+    let gap = (theme::PILL_VERTICAL_INSET * 0.5 * px).round();
+    let trailing = (slot_w * px).round() - gap - (resting_width(fit) * px).round();
+    trailing.floor() >= (widest * px).ceil()
+}
+
+pub(crate) fn callout_wants(state: &PillState, fit: &StripFit, inline: bool) -> bool {
+    if state.popover_visible() || fit.dot || fit.shown.is_empty() {
+        return false;
+    }
+    if !state.readout_active() || inline {
+        return false;
+    }
+    state
+        .capsule_id()
+        .is_some_and(|id| fit.shown.iter().any(|shown| shown == id))
+}
+
+pub(crate) fn callout_outer_width(state: &PillState) -> f32 {
+    readout_reserve(state) + CALLOUT_PAD_X * 2.0
 }
 
 /// How many wrapped lines `text` needs inside a hero note that fits
@@ -1013,16 +1050,16 @@ fn footer_height() -> f32 {
     FOOTER_MARGIN + FOOTER_DIVIDER + FOOTER_PAD_TOP + FOOTER_H + FOOTER_PAD_BOTTOM
 }
 
-/// The pill and the popover share one layout solve, so the render and the
-/// window region are the same rectangle by construction.
 struct Layout {
     pill: Rect,
     popover: Option<Rect>,
+    callout: Option<Rect>,
+    fit: StripFit,
+    inline: bool,
     orientation: Orientation,
     popup: PopupSide,
     strip_room: f32,
 }
-
 fn layout_scale(scale: f32) -> f32 {
     if scale.is_finite() && scale > 0.0 {
         scale
@@ -1034,6 +1071,8 @@ fn layout_scale(scale: f32) -> f32 {
 struct PillSolve {
     pill: Rect,
     rest_px: f32,
+    fit: StripFit,
+    inline: bool,
     orientation: Orientation,
     popup: PopupSide,
     strip_room: f32,
@@ -1044,26 +1083,16 @@ fn solve_pill_rect(state: &PillState, scale: f32, force_hover_reserve: bool) -> 
     let scale = layout_scale(scale);
     let slot_w = slot.w as f32 / scale;
     let slot_h = slot.h as f32 / scale;
-    let (width, fit) = if force_hover_reserve {
-        let fit = strip_fit(state, marks_budget(slot_w));
-        let rest = resting_width(&fit);
-        let reserve = if readout_fits(state, &fit, slot_w) {
-            readout_reserve(state)
-        } else {
-            0.0
-        };
-        ((rest + reserve).min(slot_w.max(0.0)), fit)
-    } else {
-        pill_width(state, slot_w)
-    };
+    let (width, fit, inline) = pill_width(state, slot_w, scale, force_hover_reserve);
     // Vertical bars stack marks: the capsule is the stacked content, centred
     // in the slot, never the whole free span. Horizontal bars fill the slot
     // height and lay the capsule along it.
+    let pill_w_px = (width * scale).round().min(slot.w as f32);
     let laid = if state.host.edge.is_horizontal() {
         strip_layout(
             state.host.edge,
             slot,
-            (width * scale, slot.h as f32),
+            (pill_w_px, slot.h as f32),
             Alignment::Center,
         )
     } else {
@@ -1077,16 +1106,18 @@ fn solve_pill_rect(state: &PillState, scale: f32, force_hover_reserve: bool) -> 
         )
     };
     let mut anchor = laid.anchor;
-    // Centre the resting marks where possible, leaving room to their right
-    // for the hover readout without displacing a pointer resting on a mark.
-    // The fit already budgets the reserve, so the marks never refold while
-    // the capsule breathes around them.
-    let rest_px = (resting_width(&fit) * scale).min(slot.w as f32);
-    let need = readout_reserve(state);
-    if laid.orientation == Orientation::Horizontal && readout_fits(state, &fit, slot_w) {
-        let centered = slot.x + ((slot.w as f32 - rest_px) * 0.5).round() as i32;
-        let latest = slot.right() - (rest_px + need * scale).ceil() as i32;
-        anchor.x = centered.min(latest).max(slot.x);
+    let rest = resting_width(&fit);
+    let rest_px = (rest * scale).round().min(slot.w as f32);
+    if laid.orientation == Orientation::Horizontal {
+        let gap = (theme::PILL_VERTICAL_INSET * 0.5 * scale).round() as i32;
+        let pill_w = pill_w_px.round() as i32;
+        let max_left = slot.right() - pill_w;
+        let target = if pill_hugs_right(state) {
+            slot.right() - gap - pill_w
+        } else {
+            slot.x + gap
+        };
+        anchor.x = target.clamp(slot.x, max_left.max(slot.x));
     }
     // `height: calc(100% - 10px)`: 5px of bar on each side of the capsule.
     let inset = (theme::PILL_VERTICAL_INSET * 0.5) * scale;
@@ -1107,6 +1138,8 @@ fn solve_pill_rect(state: &PillState, scale: f32, force_hover_reserve: bool) -> 
     Some(PillSolve {
         pill,
         rest_px,
+        fit,
+        inline,
         orientation: laid.orientation,
         popup: laid.popup,
         strip_room: if laid.orientation == Orientation::Horizontal {
@@ -1172,6 +1205,49 @@ fn solve_popover_rect(
     Rect::new(left, top, card_w, card_h)
 }
 
+fn solve_callout_rect(
+    state: &PillState,
+    scale: f32,
+    pill: Rect,
+    fit: &StripFit,
+    orientation: Orientation,
+    popup: PopupSide,
+) -> Option<Rect> {
+    if orientation != Orientation::Horizontal {
+        return None;
+    }
+    if popup != PopupSide::Up && popup != PopupSide::Down {
+        return None;
+    }
+    let id = state.capsule_id()?;
+    let pos = fit.shown.iter().position(|shown| shown == id)?;
+    let offset = (PILL_PAD_X - 1.0) + pos as f32 * SEGMENT_W + 5.0 + theme::RING_SIZE * 0.5;
+    let center = pill.x + offset * scale;
+    let w = (callout_outer_width(state) * scale).ceil().max(1.0);
+    let h = (CALLOUT_H * scale).ceil().max(1.0);
+    let x = (center - w * 0.5).round();
+    let gap = CALLOUT_GAP * scale;
+    let y = match popup {
+        PopupSide::Up => pill.y - gap - h,
+        PopupSide::Down => pill.bottom() + gap,
+        _ => return None,
+    };
+    let mut rect = Rect::new(x, y, w, h);
+    let monitor = state.host.monitor;
+    if monitor.w > 0 && monitor.h > 0 {
+        let margin = 8.0 * scale;
+        rect.x = rect.x.clamp(
+            monitor.x as f32 + margin,
+            (monitor.right() as f32 - margin - w).max(monitor.x as f32 + margin),
+        );
+        rect.y = rect.y.clamp(
+            monitor.y as f32 + margin,
+            (monitor.bottom() as f32 - margin - h).max(monitor.y as f32 + margin),
+        );
+    }
+    Some(rect)
+}
+
 fn solve_layout(state: &PillState, scale: f32) -> Option<Layout> {
     let scale = layout_scale(scale);
     let solved = solve_pill_rect(state, scale, false)?;
@@ -1188,10 +1264,27 @@ fn solve_layout(state: &PillState, scale: f32) -> Option<Layout> {
             state.region_popover_height(),
         )
     });
+    let callout = if popover.is_some() {
+        None
+    } else if callout_wants(state, &solved.fit, solved.inline) {
+        solve_callout_rect(
+            state,
+            scale,
+            solved.pill,
+            &solved.fit,
+            solved.orientation,
+            solved.popup,
+        )
+    } else {
+        None
+    };
 
     Some(Layout {
         pill: solved.pill,
         popover,
+        callout,
+        fit: solved.fit,
+        inline: solved.inline,
         orientation: solved.orientation,
         popup: solved.popup,
         strip_room: solved.strip_room,
@@ -1666,7 +1759,7 @@ impl TaskbarPill {
         let strip = if layout.orientation == Orientation::Vertical {
             self.vertical_strip(pill_w, pill_h, layout.strip_room, cx)
         } else {
-            self.horizontal_strip(pill_w, pill_h, layout.strip_room, cx)
+            self.horizontal_strip(pill_w, pill_h, &layout.fit, layout.inline, cx)
         };
         root = root.child(
             div()
@@ -1728,6 +1821,18 @@ impl TaskbarPill {
                 _ => holder.justify_start(),
             };
             root = root.child(holder.child(self.popover(card.w / scale, displayed_h, cx)));
+        } else if let Some(callout) = layout.callout {
+            if let Some(id) = self.state.capsule_id().map(str::to_string) {
+                if let Some(agent) = self.state.visible().iter().find(|agent| agent.id == id) {
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .left(px(to_local(callout.x, origin_x)))
+                            .top(px(to_local(callout.y, origin_y)))
+                            .child(self.callout(agent)),
+                    );
+                }
+            }
         }
 
         root.into_any_element()
@@ -1767,11 +1872,6 @@ fn unix_now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// The painted rects in physical screen pixels: the pill capsule, plus the
-/// popover card while it is open. `app.rs` publishes exactly these as the
-/// window region, so every other pixel stays a click to the desktop or the
-/// taskbar.
-///
 /// The observer reports the slot in physical pixels already, and
 /// [`solve_layout`] is the same solve the render uses, so the region and the
 /// paint cannot drift apart - including the hover reserve, which the capsule
@@ -1786,16 +1886,12 @@ pub fn painted_regions(state: &PillState, scale: f32) -> Vec<Rect> {
     let mut regions = vec![layout.pill];
     if let Some(card) = layout.popover {
         regions.push(card);
+    } else if let Some(callout) = layout.callout {
+        regions.push(callout);
     }
     regions
 }
 
-/// Fixed physical screen-pixel bounds covering every rect this pill and its
-/// popover can paint for the current slot, scale, and visible agent count:
-/// the worst-case pill (including the hover readout reserve) unioned with the
-/// worst-case popover (`POPOVER_W` x `POPOVER_MAX_H`, clamped to the monitor
-/// the same way [`solve_layout`] clamps it), plus a small rounding and shadow
-/// margin. Opening or closing the popover never resizes the window.
 pub fn window_envelope(state: &PillState, scale: f32) -> Option<Rect> {
     let scale = layout_scale(scale);
     // On a cold start before the first snapshot arrives, budget for the full
@@ -1831,6 +1927,35 @@ pub fn window_envelope(state: &PillState, scale: f32) -> Option<Rect> {
     let mut min_y = solved.pill.y.min(card.y).floor() - pad;
     let mut max_x = solved.pill.right().max(card.right()).ceil() + pad;
     let mut max_y = solved.pill.bottom().max(card.bottom()).ceil() + pad;
+    if solved.orientation == Orientation::Horizontal
+        && (solved.popup == PopupSide::Up || solved.popup == PopupSide::Down)
+    {
+        let slot_w = match effective.host.slot {
+            Some(slot) => slot.w as f32 / scale,
+            None => 0.0,
+        };
+        let fit = strip_fit(effective, slot_w);
+        if !fit.dot && !fit.shown.is_empty() && !readout_fits(effective, &fit, slot_w, scale) {
+            let outer = widest_visible_reserve(effective) + CALLOUT_PAD_X * 2.0;
+            let w = (outer * scale).ceil();
+            let h = (CALLOUT_H * scale).ceil();
+            let gap = CALLOUT_GAP * scale;
+            for pos in [0, fit.shown.len().saturating_sub(1)] {
+                let offset =
+                    (PILL_PAD_X - 1.0) + pos as f32 * SEGMENT_W + 5.0 + theme::RING_SIZE * 0.5;
+                let center = solved.pill.x + offset * scale;
+                let x = center - w * 0.5;
+                let y = match solved.popup {
+                    PopupSide::Up => solved.pill.y - gap - h,
+                    _ => solved.pill.bottom() + gap,
+                };
+                min_x = min_x.min(x.floor() - pad);
+                min_y = min_y.min(y.floor() - pad);
+                max_x = max_x.max((x + w).ceil() + pad);
+                max_y = max_y.max((y + h).ceil() + pad);
+            }
+        }
+    }
 
     let monitor = state.host.monitor;
     if monitor.w > 0 && monitor.h > 0 {
@@ -2021,7 +2146,12 @@ mod tests {
     #[test]
     fn the_capsule_takes_the_hover_reserve_only_while_a_readout_is_open() {
         let mut state = six_visible();
-        let resting = pill_width(&state, 400.0).0;
+        state.host = host(
+            TaskbarEdge::Bottom,
+            TaskbarBox::new(1020, 1032, 900, 48),
+            1.0,
+        );
+        let resting = pill_width(&state, 900.0, 1.0, false).0;
         assert!(
             (resting - (PILL_PAD_X * 2.0 + SEGMENT_W * 6.0)).abs() < 0.01,
             "the resting capsule hugs its six marks: {resting}"
@@ -2029,7 +2159,7 @@ mod tests {
         // Opendesign has one short column ("Left"), so the capsule funds only it.
         state.hovered_id = Some("opendesign".to_string());
         state.hover_t = Tween::settled(1.0);
-        let hovered = pill_width(&state, 400.0).0;
+        let hovered = pill_width(&state, 900.0, 1.0, false).0;
         assert!(
             (hovered - (resting + READOUT_SINGLE_COLUMN_RESERVE)).abs() < 0.01,
             "hovering a one-column readout adds only its own width"
@@ -2040,7 +2170,7 @@ mod tests {
         assert!((regions[0].w - hovered).abs() < 0.01);
         // Codex has two columns, so it keeps the full reserve.
         state.hovered_id = Some("codex".to_string());
-        let hovered = pill_width(&state, 400.0).0;
+        let hovered = pill_width(&state, 900.0, 1.0, false).0;
         assert!(
             (hovered - (resting + TASKBAR_EXPAND_RESERVE)).abs() < 0.01,
             "hovering a two-column readout keeps the full reserve"
@@ -2397,10 +2527,15 @@ mod tests {
     #[test]
     fn the_hover_reserve_is_exactly_the_readout_it_funds() {
         let mut state = six_visible();
-        let resting = pill_width(&state, 400.0).0;
+        state.host = host(
+            TaskbarEdge::Bottom,
+            TaskbarBox::new(1020, 1032, 900, 48),
+            1.0,
+        );
+        let resting = pill_width(&state, 900.0, 1.0, false).0;
         state.hovered_id = Some("codex".to_string());
         state.hover_t = Tween::settled(1.0);
-        let hovered = pill_width(&state, 400.0).0;
+        let hovered = pill_width(&state, 900.0, 1.0, false).0;
         assert_eq!(hovered - resting, TASKBAR_EXPAND_RESERVE);
         assert!((resting - (PILL_PAD_X * 2.0 + SEGMENT_W * 6.0)).abs() < 0.01);
     }
@@ -2809,10 +2944,15 @@ mod tests {
         // so a hovered segment grows by exactly the reserve and the published
         // capsule funds it with zero overflow.
         let mut state = six_visible();
-        let resting = pill_width(&state, 400.0).0;
+        state.host = host(
+            TaskbarEdge::Bottom,
+            TaskbarBox::new(1020, 1032, 900, 48),
+            1.0,
+        );
+        let resting = pill_width(&state, 900.0, 1.0, false).0;
         state.hovered_id = Some("opendesign".to_string());
         state.hover_t = Tween::settled(1.0);
-        let hovered = pill_width(&state, 400.0).0;
+        let hovered = pill_width(&state, 900.0, 1.0, false).0;
         assert_eq!(hovered - resting, READOUT_SINGLE_COLUMN_RESERVE);
         let region = painted_regions(&state, 1.0)[0];
         assert!(
@@ -2824,15 +2964,20 @@ mod tests {
     #[test]
     fn a_hover_close_keeps_its_reserve_until_the_exit_settles() {
         let mut state = six_visible();
+        state.host = host(
+            TaskbarEdge::Bottom,
+            TaskbarBox::new(1020, 1032, 900, 48),
+            1.0,
+        );
         state.now_ms = 0;
-        let resting = pill_width(&state, 400.0).0;
+        let resting = pill_width(&state, 900.0, 1.0, false).0;
         state.hovered_id = Some("opendesign".to_string());
         state.capsule_id = Some("opendesign".to_string());
         state
             .hover_t
             .to_curve(1.0, 0, feel().base_ms, Curve::EaseOut, true);
         state.now_ms = feel().base_ms;
-        let open = pill_width(&state, 400.0).0;
+        let open = pill_width(&state, 900.0, 1.0, false).0;
         assert!((open - resting - READOUT_SINGLE_COLUMN_RESERVE).abs() < 0.01);
 
         // Leaving keeps the old id mounted on the readout and runs the exit.
@@ -2848,17 +2993,22 @@ mod tests {
         assert!(state.hover_capsule_active());
         assert_eq!(state.capsule_id(), Some("opendesign"));
         state.now_ms += feel().exit_base_ms / 2;
-        assert!((pill_width(&state, 400.0).0 - open).abs() < 0.01);
+        assert!((pill_width(&state, 900.0, 1.0, false).0 - open).abs() < 0.01);
 
         // Settled: the reserve drops, and the resting capsule comes back.
         state.now_ms += feel().exit_base_ms;
         assert!(!state.hover_capsule_active());
-        assert!((pill_width(&state, 400.0).0 - resting).abs() < 0.01);
+        assert!((pill_width(&state, 900.0, 1.0, false).0 - resting).abs() < 0.01);
     }
 
     #[test]
     fn the_visual_capsule_breathes_inside_a_region_that_never_thrashes() {
         let mut state = six_visible();
+        state.host = host(
+            TaskbarEdge::Bottom,
+            TaskbarBox::new(1020, 1032, 900, 48),
+            1.0,
+        );
         state.now_ms = 0;
         let resting = painted_regions(&state, 1.0);
         assert_eq!(resting.len(), 1);
@@ -2904,6 +3054,11 @@ mod tests {
     #[test]
     fn expanding_the_pill_leaves_the_marks_and_open_panel_anchored() {
         let mut state = six_visible();
+        state.host = host(
+            TaskbarEdge::Bottom,
+            TaskbarBox::new(1020, 1032, 900, 48),
+            1.0,
+        );
         state.expanded = true;
         let rest = painted_regions(&state, 1.0);
         state.hovered_id = Some("codex".into());
@@ -3351,22 +3506,23 @@ mod tests {
 
     #[test]
     fn a_narrow_but_usable_slot_keeps_a_readable_mark_plus_n() {
-        // Recomputed for the budgeted fit: marks spend the slot minus the
-        // 128 px hover reserve, so one mark plus the counter needs a 210 DIP slot.
         let mut state = six_visible();
-        let (width, fit) = pill_width(&state, 210.0);
+        let (width, fit, inline) = pill_width(&state, 210.0, 1.0, false);
         assert!(!fit.dot, "a usable slot never folds to a dot");
-        assert_eq!(fit.shown.len(), 1);
-        assert_eq!(fit.hidden, 5);
-        assert!((width - (PILL_PAD_X * 2.0 + SEGMENT_W + MORE_W)).abs() < 0.01);
+        assert!(!inline);
+        assert_eq!(fit.shown.len(), 4);
+        assert_eq!(fit.hidden, 2);
+        assert!((width - (PILL_PAD_X * 2.0 + SEGMENT_W * 4.0 + MORE_W)).abs() < 0.01);
         // Keep the same marks at rest and on hover.
-        state.hovered_id = Some("codex".to_string());
+        let id = fit.shown[0].clone();
+        state.hovered_id = Some(id.clone());
+        state.capsule_id = Some(id);
         state.hover_t = Tween::settled(1.0);
-        let (hovered_w, hovered_fit) = pill_width(&state, 210.0);
+        let (hovered_w, hovered_fit, hovered_inline) = pill_width(&state, 210.0, 1.0, false);
         assert_eq!(hovered_fit.shown, fit.shown);
-        // Codex is two-column, and the budgeted fit leaves its room by
-        // construction, so the capsule grows by exactly the full reserve.
-        assert!((hovered_w - width - TASKBAR_EXPAND_RESERVE).abs() < 0.01);
+        assert!(!hovered_inline);
+        assert!((hovered_w - width).abs() < 0.01);
+        assert!(callout_wants(&state, &fit, hovered_inline));
     }
 
     #[test]
@@ -3625,10 +3781,6 @@ mod tests {
 
     #[test]
     fn every_painted_mark_can_open_its_readout() {
-        // The hover guarantee: marks fit into the slot minus the widest
-        // readout, so any painted mark can open its capsule. Fractional
-        // steps on purpose, so a rounding edge can never silently switch
-        // the feature off.
         for count in 1..=11 {
             let agents: Vec<QuotaAgent> = QUOTA_AGENT_IDS[..count]
                 .iter()
@@ -3648,21 +3800,24 @@ mod tests {
                     agent
                 })
                 .collect();
-            let state = PillState {
+            let base = PillState {
                 agents,
                 ..PillState::default()
             };
             let mut slot_w = 0.0;
             while slot_w <= 900.0 {
-                let fit = pill_width(&state, slot_w).1;
-                if !fit.dot {
+                let (_, fit, inline) = pill_width(&base, slot_w, 1.0, false);
+                if !fit.dot && !fit.shown.is_empty() {
+                    let mut hovered = base.clone();
+                    let id = fit.shown[0].clone();
+                    hovered.hovered_id = Some(id.clone());
+                    hovered.capsule_id = Some(id);
+                    hovered.hover_t = Tween::settled(1.0);
+                    let hovered_inline = pill_width(&hovered, slot_w, 1.0, false).2;
+                    assert_eq!(hovered_inline, inline, "mode must not flicker on hover");
                     assert!(
-                        readout_fits(&state, &fit, slot_w),
+                        inline || callout_wants(&hovered, &fit, hovered_inline),
                         "{count} agents at slot {slot_w}: a painted mark must open its readout"
-                    );
-                    assert!(
-                        slot_w - resting_width(&fit) >= TASKBAR_EXPAND_RESERVE,
-                        "{count} agents at slot {slot_w}: no room left for the readout"
                     );
                 }
                 slot_w += 0.37;
@@ -3672,29 +3827,23 @@ mod tests {
 
     #[test]
     fn hovering_never_refolds_the_marks() {
-        // The budget is a constant, so the fit depends on the slot alone: a
-        // hovered mark with a half-open capsule must never refold the strip.
         for slot_w in [100.0, 210.0, 300.0, 369.6, 400.0, 900.0] {
             let rest = six_visible();
-            let (_, rest_fit) = pill_width(&rest, slot_w);
+            let (_, rest_fit, _) = pill_width(&rest, slot_w, 1.0, false);
             let mut hovered = six_visible();
             hovered.hovered_id = Some("codex".to_string());
             hovered.capsule_id = Some("codex".to_string());
             hovered.hover_t = Tween::settled(0.5);
-            let (_, hover_fit) = pill_width(&hovered, slot_w);
+            let (_, hover_fit, _) = pill_width(&hovered, slot_w, 1.0, false);
             assert_eq!(
                 hover_fit, rest_fit,
                 "hover refolded the marks at slot {slot_w}"
             );
         }
     }
-
     #[test]
     fn the_user_s_slot_fits_marks_with_room_for_every_readout() {
         // Measured on the reporter's bar: 7 two-column agents in a 369.6 px
-        // slot. The old whole-slot fit painted all 7 marks (260 px) with
-        // 109.6 px left, too little for the 128 px readout, so no capsule
-        // ever opened.
         let state = PillState::from_snapshot(&QuotaSnapshot {
             readings: QUOTA_AGENT_IDS[..7]
                 .iter()
@@ -3715,19 +3864,24 @@ mod tests {
                 })
                 .collect(),
         });
-        let fit = pill_width(&state, 369.6).1;
+        let (_, fit, inline) = pill_width(&state, 369.6, 1.0, false);
         assert!(!fit.dot);
-        assert!(!fit.shown.is_empty(), "at least one mark stays painted");
-        assert!(fit.hidden > 0, "the rest folds into the counter");
-        assert_eq!(fit.shown.len() + fit.hidden, 7);
-        assert!(readout_fits(&state, &fit, 369.6));
+        assert_eq!(fit.shown.len(), 7, "the full slot keeps all seven marks");
+        assert_eq!(fit.hidden, 0);
+        assert!(!inline);
+        let mut hovered = state.clone();
+        let id = fit.shown[0].clone();
+        hovered.hovered_id = Some(id.clone());
+        hovered.capsule_id = Some(id);
+        hovered.hover_t = Tween::settled(1.0);
+        let (hovered_w, _, hovered_inline) = pill_width(&hovered, 369.6, 1.0, false);
+        assert!(!hovered_inline);
+        assert!(callout_wants(&hovered, &fit, hovered_inline));
+        assert!((hovered_w - resting_width(&fit)).abs() < 0.01);
     }
-
     #[test]
     fn the_user_s_slot_opens_a_two_column_readout_through_the_solver() {
         // The reporter's real slot: 462 physical px at 125% is 369.6 logical.
-        // Hovering a painted mark must grow the solved pill by the full
-        // reserve; fitting the whole slot again would fail this test.
         let mut state = PillState::from_snapshot(&QuotaSnapshot {
             readings: QUOTA_AGENT_IDS[..7]
                 .iter()
@@ -3757,29 +3911,40 @@ mod tests {
             ..TaskbarHostSnapshot::default()
         };
         let rest = solve_layout(&state, 1.25).expect("layout");
-        let shown = pill_width(&state, 369.6).1.shown;
+        assert!(rest.popover.is_none() && rest.callout.is_none());
+        let shown = pill_width(&state, 369.6, 1.25, false).1.shown;
         let id = shown.first().expect("a painted mark").clone();
         state.hovered_id = Some(id.clone());
         state.capsule_id = Some(id);
         state.hover_t = Tween::settled(1.0);
         let hovered = solve_layout(&state, 1.25).expect("layout");
         assert!(
-            ((hovered.pill.w - rest.pill.w) - TASKBAR_EXPAND_RESERVE * 1.25).abs() <= 2.0,
-            "hover grew the pill by {}, want about 160",
+            (hovered.pill.w - rest.pill.w).abs() < 1.0,
+            "the capsule stays at rest in callout mode, grew by {}",
             hovered.pill.w - rest.pill.w
+        );
+        assert!(
+            (hovered.pill.x - rest.pill.x).abs() < 1.0,
+            "no mark moves on hover"
+        );
+        let callout = hovered.callout.expect("the readout floats");
+        assert!(
+            (callout.w - (TASKBAR_EXPAND_RESERVE + CALLOUT_PAD_X * 2.0) * 1.25).abs() <= 2.0,
+            "the callout holds the full two-column readout: {callout:?}"
         );
         assert!(
             hovered.pill.right() <= 462.0,
             "the hovered pill must stay inside its slot"
         );
+        let regions = painted_regions(&state, 1.25);
+        assert_eq!(regions.len(), 2, "pill plus the floating readout");
+        let env = window_envelope(&state, 1.25).expect("envelope");
+        for rect in regions {
+            assert!(rect_contains(env, rect), "{rect:?} outside {env:?}");
+        }
     }
-
     #[test]
     fn rounding_at_125_percent_never_opens_a_readout_the_slot_cannot_hold() {
-        // Recomputed for the budgeted fit: the 36.8 px of room folds seven
-        // marks to the dot, whose 38 px housing rounds to 48 physical px and
-        // reads back as 38.4 logical. The guard still refuses the readout:
-        // it decides in logical units from the fit, never from rounded paint.
         let mut state = PillState::from_snapshot(&QuotaSnapshot {
             readings: QUOTA_AGENT_IDS[..7]
                 .iter()
@@ -3808,18 +3973,166 @@ mod tests {
             scale: 1.25,
             ..TaskbarHostSnapshot::default()
         };
-        let id = state.visible()[1].id.clone();
+        let fit = strip_fit(&state, 206.0 / 1.25);
+        assert!(!fit.dot, "three marks plus the counter, never the red dot");
+        assert_eq!(fit.shown.len(), 3);
+        assert_eq!(fit.hidden, 4);
+        let id = fit.shown[1].clone();
         state.hovered_id = Some(id.clone());
         state.capsule_id = Some(id);
         state.hover_t = Tween::settled(1.0);
 
+        assert!(!pill_width(&state, 206.0 / 1.25, 1.25, false).2);
+        assert!(callout_wants(&state, &fit, false));
         let layout = solve_layout(&state, 1.25).expect("layout");
-        let fit = strip_fit(&state, marks_budget(layout.strip_room));
         let painted = layout.pill.w / 1.25;
         assert!(
-            painted > resting_width(&fit),
-            "the rounding this guards against"
+            (painted - resting_width(&fit)).abs() < 1.0,
+            "the capsule stays at rest: {painted} vs {}",
+            resting_width(&fit)
         );
-        assert!(!readout_fits(&state, &fit, layout.strip_room));
+        assert!(layout.callout.is_some(), "the readout floats, not folds");
+        let regions = painted_regions(&state, 1.25);
+        assert_eq!(regions.len(), 2, "pill plus the floating readout");
+        let env = window_envelope(&state, 1.25).expect("envelope");
+        for rect in regions {
+            assert!(rect_contains(env, rect), "{rect:?} outside {env:?}");
+        }
+    }
+
+    #[test]
+    fn a_compact_counter_alone_never_becomes_a_dot() {
+        let state = six_visible();
+        let room = PILL_PAD_X * 2.0 + MORE_W;
+        let fit = strip_fit(&state, room);
+        assert!(!fit.dot);
+        assert!(fit.shown.is_empty());
+        assert_eq!(fit.hidden, 6);
+        assert!((resting_width(&fit) - room).abs() < 0.01);
+        let dot = strip_fit(&state, room - 1.0);
+        assert!(dot.dot);
+        assert_eq!(dot.hidden, 6);
+    }
+
+    #[test]
+    fn a_handoff_never_moves_a_mark_or_its_trigger() {
+        let mut first = six_visible();
+        first.host = host(TaskbarEdge::Bottom, TaskbarBox::new(0, 1032, 400, 48), 1.0);
+        first.hovered_id = Some("codex".to_string());
+        first.capsule_id = Some("codex".to_string());
+        first.hover_t = Tween::settled(1.0);
+        let mut second = six_visible();
+        second.host = host(TaskbarEdge::Bottom, TaskbarBox::new(0, 1032, 400, 48), 1.0);
+        second.hovered_id = Some("opendesign".to_string());
+        second.capsule_id = Some("opendesign".to_string());
+        second.hover_t = Tween::settled(1.0);
+        let (_, fit, inline) = pill_width(&first, 400.0, 1.0, false);
+        assert!(!inline);
+        assert!(callout_wants(&first, &fit, inline));
+        assert!(callout_wants(&second, &fit, inline));
+        let a = solve_pill_rect(&first, 1.0, false).expect("pill");
+        let b = solve_pill_rect(&second, 1.0, false).expect("pill");
+        assert!((a.pill.x - b.pill.x).abs() < 0.01, "left edge moved");
+        assert!((a.pill.w - b.pill.w).abs() < 0.01, "capsule breathed");
+        assert!(
+            (a.pill.x - 171.0).abs() < 1.0,
+            "resting pill at {:?}",
+            a.pill
+        );
+    }
+
+    #[test]
+    fn the_pill_hugs_the_slot_end_beside_the_icons() {
+        let mut left = six_visible();
+        left.host = host(TaskbarEdge::Bottom, TaskbarBox::new(0, 1032, 400, 48), 1.0);
+        let solved = solve_pill_rect(&left, 1.0, false).expect("pill");
+        assert!(
+            (solved.pill.right() - (400.0 - 5.0)).abs() < 1.0,
+            "left gap hugs Start at {:?}",
+            solved.pill
+        );
+        let mut right = six_visible();
+        right.host = host(
+            TaskbarEdge::Bottom,
+            TaskbarBox::new(1520, 1032, 400, 48),
+            1.0,
+        );
+        let solved = solve_pill_rect(&right, 1.0, false).expect("pill");
+        assert!(
+            (solved.pill.x - (1520.0 + 5.0)).abs() < 1.0,
+            "right gap hugs the icons at {:?}",
+            solved.pill
+        );
+        for state in [left, right] {
+            let env = window_envelope(&state, 1.0).expect("envelope");
+            for rect in painted_regions(&state, 1.0) {
+                assert!(rect_contains(env, rect), "{rect:?} outside {env:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_popover_suppresses_the_callout() {
+        let mut state = six_visible();
+        state.hovered_id = Some("codex".to_string());
+        state.capsule_id = Some("codex".to_string());
+        state.hover_t = Tween::settled(1.0);
+        state.expanded = true;
+        state.open_t = Tween::settled(1.0);
+        let layout = solve_layout(&state, 1.0).expect("layout");
+        assert!(layout.popover.is_some());
+        assert!(layout.callout.is_none(), "no callout under the card");
+        let regions = painted_regions(&state, 1.0);
+        assert_eq!(regions.len(), 2);
+    }
+
+    #[test]
+    fn the_tight_envelope_holds_both_end_callouts() {
+        let mut state = six_visible();
+        state.host = host(TaskbarEdge::Bottom, TaskbarBox::new(0, 1032, 400, 48), 1.0);
+        let env = window_envelope(&state, 1.0).expect("envelope");
+        let fit = pill_width(&state, 400.0, 1.0, false).1;
+        assert!(!fit.shown.is_empty());
+        for end in [0, fit.shown.len() - 1] {
+            let mut hovered = state.clone();
+            let id = fit.shown[end].clone();
+            hovered.hovered_id = Some(id.clone());
+            hovered.capsule_id = Some(id);
+            hovered.hover_t = Tween::settled(1.0);
+            assert_eq!(window_envelope(&hovered, 1.0), Some(env));
+            for rect in painted_regions(&hovered, 1.0) {
+                assert!(rect_contains(env, rect), "{rect:?} outside {env:?}");
+            }
+        }
+    }
+    #[test]
+    fn a_single_column_force_budget_keeps_the_card_inside_the_envelope() {
+        let mut state = six_visible();
+        state.agents.retain(|agent| agent.id == "opendesign");
+        state.host = TaskbarHostSnapshot {
+            edge: TaskbarEdge::Bottom,
+            bar_rect: TaskbarBox::new(0, 1032, 1920, 48),
+            slot: Some(TaskbarBox::new(858, 1032, 204, 48)),
+            monitor: TaskbarBox::new(0, 0, 1920, 1080),
+            scale: 1.0,
+            ..TaskbarHostSnapshot::default()
+        };
+        assert_eq!(
+            readout_reserve_for(state.visible()[0]),
+            READOUT_SINGLE_COLUMN_RESERVE
+        );
+        let (_, _, inline) = pill_width(&state, 204.0, 1.0, false);
+        assert!(inline, "80 px trailing holds the 76 px readout");
+        state.hovered_id = Some("opendesign".to_string());
+        state.capsule_id = Some("opendesign".to_string());
+        state.hover_t = Tween::settled(1.0);
+        state.expanded = true;
+        state.open_t = Tween::settled(1.0);
+        let env = window_envelope(&state, 1.0).expect("envelope");
+        let regions = painted_regions(&state, 1.0);
+        assert_eq!(regions.len(), 2, "pill plus the open card");
+        for rect in regions {
+            assert!(rect_contains(env, rect), "{rect:?} outside {env:?}");
+        }
     }
 }
