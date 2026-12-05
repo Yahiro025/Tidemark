@@ -6,15 +6,16 @@ colors:
   surface-edge: "#e6e4e1"
   text: "#24272a"
   muted: "#5d5f62"
-  selection: "#5b717f"
+  selection: "#0078d4"
   control-hover: "#f2efec"
   track: "#e2e0dd"
   stone: "#bbb5ae"
-  usage-normal: "#5b717f"
+  usage-normal: "#0078d4"
   usage-warning: "#bb641c"
   usage-critical: "#dc2626"
   hero-card: "#24272a"
-  hero-healthy: "#8ba8b6"
+  hero-healthy: "#4cc2ff"
+  settings-accent: "#0078d4"
 typography:
   title: { fontFamily: "Inter", fontSize: "13px", fontWeight: 500 }
   value: { fontFamily: "Inter", fontSize: "12px", fontWeight: 600 }
@@ -54,7 +55,7 @@ The earlier Seam notch design is superseded; its records stay under [design/notc
 **Key Characteristics:**
 
 - One cream capsule, only as wide as its contents, with one ring mark per visible agent.
-- Slate water for healthy usage, amber from 70%, red from 90%.
+- Fluent blue for healthy usage, amber from 70%, red from 90%.
 - Flat cream surfaces, authentic agent marks and bundled Inter.
 - A focus-free pill with no activation, no Escape and no click-outside dismissal.
 - A popover with a dark hero card, flat quota rows and a footer freshness line.
@@ -63,11 +64,11 @@ The Settings window is the only focusable window; the pill never activates.
 
 ## Colors
 
-Warm cream is the reading surface. Slate water reads healthy until amber or red.
+Warm cream is the reading surface. Fluent blue reads healthy until amber or red.
 
 ### Primary
 
-- **Normal usage slate:** rings, meters and the selection underline below 70%.
+- **Normal usage Fluent blue:** rings, meters and the selection underline below 70%.
 - **Warning amber:** from 70%.
 - **Critical red:** from 90%.
 
@@ -76,12 +77,14 @@ Warm cream is the reading surface. Slate water reads healthy until amber or red.
 - **Surface:** warm cream `#faf8f5` for the pill and the popover card.
 - **Surface edge:** hairline `#e6e4e1` over cream.
 - **Text:** ink `#24272a`; **muted** `#5d5f62`.
-- **Selection:** slate `#5b717f` underline under the selected mark.
+- **Selection:** Fluent blue `#0078d4` underline under the selected mark.
 - **Control hover:** warm wash `#f2efec`.
 - **Track:** `#e2e0dd` for an empty ring; stone `#bbb5ae` for a failed ring.
-- **Hero card:** charcoal `#24272a`, with mist `#8ba8b6` for healthy usage. The pace line uses the dark card ok, amber and red tokens for its tone.
+- **Hero card:** charcoal `#24272a`, with light blue `#4cc2ff` for healthy usage. The pace line uses the dark card ok, amber and red tokens for its tone.
 
-**The Usage Colour Rule.** Slate, amber and red encode measured usage at the 70% and 90% thresholds. Agent artwork keeps its own identity colours, so a mark's colour does not imply quota health. A failed agent keeps a dim stone track and adds one small red dot, never a full ring.
+**The Usage Colour Rule.** Blue, amber and red encode measured usage at the 70% and 90% thresholds. Agent artwork keeps its own identity colours, so a mark's colour does not imply quota health. A failed agent keeps a dim stone track and adds one small red dot, never a full ring.
+
+Fluent blue is never body or small text; the UI stays flat with no gradient.
 
 ## Typography
 
@@ -112,13 +115,13 @@ Flat surfaces, with no glass or blur. The pill is a 96% cream capsule with a 1px
 
 ## Shapes
 
-The pill and the popover card use 12px corners; rows and badges use 8px; header icon buttons use 5px. The selection underline is a fully round 12 by 2.5 slate bar. Rings are a 28-unit circle with a 12 radius and a 2.2 stroke, drawn as two round-capped arcs: upper from -141 degrees sweeping 94, lower from -27 sweeping 220. A failed mark's dot is 5px; the too-narrow or empty dot is neutral, never severity.
+The pill and the popover card use 12px corners; rows and badges use 8px; header icon buttons use 5px. The selection underline is a fully round 12 by 2.5 Fluent blue bar. Rings are a 28-unit circle with a 12 radius and a 2.2 stroke, drawn as two round-capped arcs: upper from -141 degrees sweeping 94, lower from -27 sweeping 220. A failed mark's dot is 5px; the too-narrow or empty dot is neutral, never severity.
 
 ## Components
 
 ### Pill and marks
 
-One 36px segment per visible agent holds a 26px ring with the agent mark inset 4px. The selected mark carries the slate underline. A folded `+N` segment is 30 wide and can stand alone. Waiting marks paint at half opacity. A failed agent keeps the stone track and adds one 5px red dot. The horizontal strip fits marks into the full slot with a stable icon-hugging fit: the readout opens inline only when the room past the capsule away from the icons holds it, otherwise the matching hover readout floats off the bar (above a bottom bar, below a top bar) while the main popover stays closed. Only a truly too-narrow slot or an empty roster falls back to one neutral dot.
+One 36px segment per visible agent holds a 26px ring with the agent mark inset 4px. The selected mark carries the Fluent blue underline. A folded `+N` segment is 30 wide and can stand alone. Waiting marks paint at half opacity. A failed agent keeps the stone track and adds one 5px red dot. The horizontal strip fits marks into the full slot with a stable icon-hugging fit: the readout opens inline only when the room past the capsule away from the icons holds it, otherwise the matching hover readout floats off the bar (above a bottom bar, below a top bar) while the main popover stays closed. Only a truly too-narrow slot or an empty roster falls back to one neutral dot.
 
 Clicking a mark selects that agent and opens the popover; clicking the selected mark again closes it. Click the compact overflow dot to open the full roster; an empty dot toggles the popover. The side-bar dot keeps toggling the popover. `+N` opens the popover with every agent listed, folded ones included, and keeps the list unfolded until the popover closes; clicking `+N` again closes the popover. The header gives Settings, pin and dismiss one target each.
 
@@ -144,7 +147,7 @@ Waiting and failed marks stay distinct from a measured reading. A stale reading 
 ### Do:
 
 - **Do** keep one cream capsule that hugs its contents.
-- **Do** use slate for healthy usage, and keep the 70% and 90% bands.
+- **Do** use Fluent blue for healthy usage, and keep the 70% and 90% bands.
 - **Do** keep the stone track and red dot for a failed agent.
 - **Do** keep the pill focus-free and the popover countdown beside the exact time.
 - **Do** use authentic marks and bundled Inter.

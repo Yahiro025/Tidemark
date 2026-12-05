@@ -11,10 +11,12 @@ The product name is Tidemark. Current identifiers are `com.sehaz.tidemark`, `tid
 | Ink | `#24272A` | Text, the popover hero card, the wordmark. |
 | Stone | `#BBB5AE` | Failed-ring track, muted chrome. |
 | Sand | `#E6DFD7` | App-icon tile ground, Settings window grays. |
-| Mist | `#8BA8B6` | Light crest of the wave; healthy band on the dark hero card. |
-| Slate | `#5B717F` | Dark swell of the wave; healthy rings and bars, the selection underline, the Settings accent. |
+| Mist | `#8BA8B6` | Light crest of the wave. |
+| Slate | `#5B717F` | Dark swell of the wave. |
+| Fluent | `#0078D4` | UI accent: healthy rings and bars, selection underline, Settings accent, text caret. |
+| Fluent light | `#4CC2FF` | Healthy band on the dark hero card and the pace line's OK tone. |
 
-These are `BRAND_*` in `tidemark-native/src/model/theme.rs`. The pill keeps its warm cream `#faf8f5` capsule; warn amber and danger red are semantic, not brand colors.
+Ink, Stone, Sand, Fluent and Fluent light are `BRAND_*` in `theme.rs`; Mist and Slate live only in the brand SVGs. The UI accent and the mark palette are separate. Cream, amber and red unchanged.
 
 ## Mark
 
@@ -24,6 +26,8 @@ The mark is a two-tone wave: a light mist-blue crest riding over a darker slate 
 - **Dark variant (`tidemark-mark-dark.svg`):** pale crest `#D3E0E7` → `#A4BCC8`, warm light swell `#F1ECE6` → `#CFC7BE`, for dark bars.
 
 Fills are subtle linear gradients; nothing else in the brand uses gradients.
+
+The Windows Search blue-to-green gradient is not used in app UI.
 
 ## Files
 
