@@ -1440,24 +1440,14 @@ pub fn taskbar_inline_limits(agent: &QuotaAgent) -> InlineSummary {
     };
 
     let items = match (five_h, day, week, month) {
-        (Some(five_h), _, Some(week), _) => Some(pair("5 hours", five_h, "Weekly", week)),
-        (None, Some(day), Some(week), _) => Some(pair("Daily", day, "Weekly", week)),
-        (Some(five_h), _, None, _) => Some(vec![InlineLimit {
-            label: "5 hours",
-            used: pct(five_h),
-        }]),
-        (None, _, Some(week), _) => Some(vec![InlineLimit {
-            label: "Weekly",
-            used: pct(week),
-        }]),
-        (None, None, None, Some(month)) => Some(vec![InlineLimit {
-            label: "Monthly",
-            used: pct(month),
-        }]),
-        (None, Some(day), None, None) => Some(vec![InlineLimit {
-            label: "Daily",
-            used: pct(day),
-        }]),
+        (Some(five_h), _, Some(week), _) => {
+            Some(pair("5 hours", "5h", five_h, "Weekly", "week", week))
+        }
+        (None, Some(day), Some(week), _) => Some(pair("Daily", "day", day, "Weekly", "week", week)),
+        (Some(five_h), _, None, _) => Some(single("5 hours", "5h", five_h)),
+        (None, _, Some(week), _) => Some(single("Weekly", "week", week)),
+        (None, None, None, Some(month)) => Some(single("Monthly", "month", month)),
+        (None, Some(day), None, None) => Some(single("Daily", "day", day)),
         _ => None,
     };
     if let Some(items) = items {

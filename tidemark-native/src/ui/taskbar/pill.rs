@@ -11,7 +11,9 @@ use gpui::{
     Stateful,
 };
 
-use crate::model::quota::{band_for, QuotaAgent, QuotaBand, QuotaState};
+use crate::model::quota::{
+    band_for, countdown_text, QuotaAgent, QuotaBand, QuotaInstant, QuotaState,
+};
 use crate::model::theme;
 use crate::ui::marks::{agent_mark, INK};
 
@@ -562,7 +564,12 @@ impl TaskbarPill {
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(rgb(theme::TEXT_MUTED))
                                 .whitespace_nowrap()
-                                .child(limit.label),
+                                .child(
+                                    limit
+                                        .reset
+                                        .map(|at| countdown_text(at, now))
+                                        .unwrap_or_else(|| limit.label.to_string()),
+                                ),
                         ),
                 );
             }
