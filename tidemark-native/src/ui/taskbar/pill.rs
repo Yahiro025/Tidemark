@@ -534,6 +534,7 @@ impl TaskbarPill {
             }
             row = row.child(text);
         } else {
+            let now = QuotaInstant::from_unix(self.state.now_ms / 1000);
             for (index, limit) in summary.items.iter().enumerate() {
                 let t = readout_stage(expand, readout_column_start(index));
                 row = row.child(

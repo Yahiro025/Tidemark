@@ -124,7 +124,7 @@ Clicking a mark selects that agent and opens the popover; clicking the selected 
 
 ### Ring and meter
 
-Arc length is remaining headroom, while the band colour still grades consumption. The hover capsule prints the same remaining share under each window name (`100 - used`), so number and arc agree; its colour still follows the used band, so green means healthy. The popover rows, hero and watch summary also print percent left. The meter is 20 segments of 4 by 12 with a 2 gap; it fills the left share, so any reading with quota left lights at least one segment and a spent window is empty.
+Arc length is remaining headroom, while the band colour still grades consumption. The hover capsule prints the same remaining share under each window's reset countdown (`100 - used`), falling back to the window name when no reset is known, so number and arc agree; its colour still follows the used band, so green means healthy. The popover rows, hero and watch summary also print percent left. The meter is 20 segments of 4 by 12 with a 2 gap; it fills the left share, so any reading with quota left lights at least one segment and a spent window is empty.
 
 ### Popover
 

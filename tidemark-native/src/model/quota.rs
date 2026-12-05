@@ -1339,11 +1339,11 @@ fn strip_used_suffix(text: &str) -> String {
     }
 }
 
-/// One inline limit the taskbar hover capsule prints.
 #[derive(Clone, Debug, PartialEq)]
 pub struct InlineLimit {
     pub label: &'static str,
     pub used: u32,
+    pub reset: Option<QuotaInstant>,
 }
 
 impl InlineLimit {
@@ -1363,6 +1363,28 @@ pub struct InlineSummary {
     pub state: QuotaState,
     pub items: Vec<InlineLimit>,
     pub text: Option<String>,
+}
+
+fn inline_reset(agent: &QuotaAgent, pool: &str) -> Option<QuotaInstant> {
+    if pool == "5h" && agent.state == QuotaState::Ok {
+        if let Some(at) = agent.reset_5h_instant() {
+            return Some(at);
+        }
+    }
+    let keys: &[&str] = match pool {
+        "5h" => &["session", "5 hours", "5h"],
+        "week" => &["weekly", "week"],
+        "day" => &["daily", "day"],
+        "month" => &["monthly", "month"],
+        _ => return None,
+    };
+    agent.details.iter().find_map(|detail| {
+        if keys.contains(&detail.label.trim().to_ascii_lowercase().as_str()) {
+            detail.reset_at.as_deref().and_then(QuotaInstant::parse)
+        } else {
+            None
+        }
+    })
 }
 
 pub fn taskbar_inline_limits(agent: &QuotaAgent) -> InlineSummary {
@@ -1390,17 +1412,31 @@ pub fn taskbar_inline_limits(agent: &QuotaAgent) -> InlineSummary {
     let day = pool_window(agent, "day");
     let week = pool_window(agent, "week");
     let month = pool_window(agent, "month");
-    let pair = |first: &'static str, a: f64, second: &'static str, b: f64| {
+    let pair = |first: &'static str,
+                first_pool: &str,
+                a: f64,
+                second: &'static str,
+                second_pool: &str,
+                b: f64| {
         vec![
             InlineLimit {
                 label: first,
                 used: pct(a),
+                reset: inline_reset(agent, first_pool),
             },
             InlineLimit {
                 label: second,
                 used: pct(b),
+                reset: inline_reset(agent, second_pool),
             },
         ]
+    };
+    let single = |label: &'static str, pool: &str, value: f64| {
+        vec![InlineLimit {
+            label,
+            used: pct(value),
+            reset: inline_reset(agent, pool),
+        }]
     };
 
     let items = match (five_h, day, week, month) {
@@ -1445,6 +1481,7 @@ pub fn taskbar_inline_limits(agent: &QuotaAgent) -> InlineSummary {
             items: vec![InlineLimit {
                 label: "Left",
                 used: pct(headline),
+                reset: None,
             }],
             text: None,
         };
@@ -1831,6 +1868,7 @@ mod tests {
         let spent = InlineLimit {
             label: "Weekly",
             used: 96,
+            reset: None,
         };
         assert_eq!(spent.left(), 4);
         assert_eq!(band_for(spent.used as f64), QuotaBand::Red);
@@ -1838,11 +1876,78 @@ mod tests {
         assert_eq!(
             InlineLimit {
                 label: "Weekly",
-                used: 130
+                used: 130,
+                reset: None,
             }
             .left(),
             0
         );
+    }
+
+    #[test]
+    fn inline_limits_carry_each_pool_reset_and_keep_the_label_without_one() {
+        let mut agent = QuotaAgent::waiting("codex");
+        agent.state = QuotaState::Ok;
+        agent.reset_5h = Some("2026-12-01T17:30:00Z".to_string());
+        agent.buckets = vec![
+            QuotaWindow {
+                label: "5h".into(),
+                used: 50.0,
+            },
+            QuotaWindow {
+                label: "week".into(),
+                used: 20.0,
+            },
+        ];
+        agent.details = vec![QuotaDetail {
+            label: "Weekly".into(),
+            value: "20% used".into(),
+            reset_at: Some("2026-12-08T00:00:00Z".to_string()),
+            reset_text: None,
+        }];
+        let summary = taskbar_inline_limits(&agent);
+        assert_eq!(summary.items.len(), 2);
+        assert_eq!(
+            summary.items[0].reset,
+            Some(instant("2026-12-01T17:30:00Z"))
+        );
+        assert_eq!(
+            summary.items[1].reset,
+            Some(instant("2026-12-08T00:00:00Z"))
+        );
+        let mut weekly = QuotaAgent::waiting("claude");
+        weekly.state = QuotaState::Ok;
+        weekly.buckets = vec![QuotaWindow {
+            label: "week".into(),
+            used: 31.0,
+        }];
+        weekly.details = vec![QuotaDetail {
+            label: "Weekly".into(),
+            value: "31% used".into(),
+            reset_at: Some("2026-12-08T00:00:00Z".to_string()),
+            reset_text: None,
+        }];
+        let summary = taskbar_inline_limits(&weekly);
+        assert_eq!(summary.items.len(), 1);
+        assert_eq!(
+            summary.items[0].reset,
+            Some(instant("2026-12-08T00:00:00Z"))
+        );
+        let mut bare = QuotaAgent::waiting("devin");
+        bare.state = QuotaState::Ok;
+        bare.buckets = vec![
+            QuotaWindow {
+                label: "5h".into(),
+                used: 10.0,
+            },
+            QuotaWindow {
+                label: "week".into(),
+                used: 10.0,
+            },
+        ];
+        let summary = taskbar_inline_limits(&bare);
+        assert_eq!(summary.items.len(), 2);
+        assert!(summary.items.iter().all(|limit| limit.reset.is_none()));
     }
 
     #[test]
