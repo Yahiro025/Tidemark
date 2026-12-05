@@ -12,11 +12,11 @@ The product name is Tidemark. Current identifiers are `com.sehaz.tidemark`, `tid
 | Stone | `#BBB5AE` | Failed-ring track, muted chrome. |
 | Sand | `#E6DFD7` | App-icon tile ground, Settings window grays. |
 | Mist | `#8BA8B6` | Light crest of the wave. |
-| Slate | `#5B717F` | Dark swell of the wave. |
+| Slate | `#5B717F` | Retired: no brand SVG uses it; formerly the UI accent. |
 | Fluent | `#0078D4` | UI accent: healthy rings and bars, selection underline, Settings accent, text caret. |
 | Fluent light | `#4CC2FF` | Healthy band on the dark hero card and the pace line's OK tone. |
 
-Ink, Stone, Sand, Fluent and Fluent light are `BRAND_*` in `theme.rs`; Mist and Slate live only in the brand SVGs. The UI accent and the mark palette are separate. Cream, amber and red unchanged.
+Ink, Stone, Sand, Fluent and Fluent light are `BRAND_*` in `theme.rs`; Mist lives only in the brand SVGs, and Slate is retired from the UI. The UI accent and the mark palette are separate. Cream, amber and red unchanged.
 
 ## Mark
 
