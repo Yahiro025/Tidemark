@@ -48,7 +48,7 @@ _Avoid_: separate notch mode, detached inspector
 The docked presentation that places a two-line readout inside the primary bottom taskbar beside the notification area and opens a detail popup above it.
 
 **Pill**:
-The warm cream (`#faf8f5`) capsule painted inside the Windows taskbar. It shows one agent mark per visible agent, each with its usage ring; healthy rings are slate water, warn amber, danger red. A failed agent keeps a dim stone track with one small red dot.
+The warm cream (`#faf8f5`) capsule painted inside the Windows taskbar. It shows one agent mark per visible agent, each with its usage ring; healthy rings are Fluent blue, warn amber, danger red. A failed agent keeps a dim stone track with one small red dot.
 
 **Agent quota popover**:
 The panel that opens upward from the pill. It names the selected agent, shows the dark hero card with its big percent left, and lists one flat row per agent: label, meter, percent left, reset on the right. A failed row prints its reason, ellipsized to the row edge.

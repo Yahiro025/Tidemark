@@ -1158,7 +1158,7 @@ fn choice_chips(
             (
                 theme::SETTINGS_ACCENT,
                 theme::SETTINGS_CARD,
-                theme::SETTINGS_ACCENT,
+                theme::TEXT_PRIMARY,
             )
         } else {
             (

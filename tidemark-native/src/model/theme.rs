@@ -1,8 +1,8 @@
 //! Design tokens for the taskbar pill and the Settings window.
 //!
 //! The brand palette (`assets/brand/BRAND.md`) is charcoal ink, stone and warm
-//! sand. The UI accent is fixed Windows 11 Fluent blue; the brand's sea blues
-//! live only in the brand SVGs. The pill keeps its warm cream capsule; usage
+//! sand. The UI accent is fixed Windows 11 Fluent blue; Mist lives only in
+//! the brand SVGs. The pill keeps its warm cream capsule; usage
 //! reads Fluent blue until it turns amber or red.
 
 // Brand palette, sampled from the Tidemark reference board.
