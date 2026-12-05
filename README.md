@@ -24,7 +24,11 @@ Tidemark is a Windows taskbar pill that shows how much quota each coding agent h
 
 ## Supported agents
 
-Claude Code, Kiro, Codex, Open Design, Copilot, Devin, Antigravity, Grok Bot, Command Code, Qoder, and OpenCode.
+<p align="center">
+  <img src="docs/images/roster.png" alt="The full agent roster in the popover, Claude first through OpenCode" width="300" />
+</p>
+
+Tidemark reads eleven agents, in roster order: Claude Code, Kiro, Codex, Open Design, Copilot, Devin, Antigravity, Grok Bot, Command Code, Qoder, and OpenCode.
 
 Each agent has its own reader, so a missing CLI or an expired sign-in shows as one failed row with a reason. The rest keep working.
 
