@@ -1,5 +1,5 @@
 //! The taskbar capsule: one 32 px ring mark per visible agent, the hover
-//! capsule that expands inline, and the slate selection underline.
+//! capsule that expands inline, and the blue selection underline.
 //!
 //! Dimensions come from `20253ea:tidemark/src/taskbar.css`: the pill is the slot
 //! minus 8 px, `padding: 0 4px`, `border-radius: 12px`; each segment is a
@@ -189,7 +189,7 @@ impl TaskbarPill {
                 .child(format!("+{}", fit.hidden)),
             );
         }
-        // One shared slate underline for the whole strip: it glides
+        // One shared blue underline for the whole strip: it glides
         // between the marks' ring centres instead of teleporting on a select,
         // and follows marks shifted right by an inline hover readout.
         if let Some(bar) = self.selection_bar(fit, can_expand) {
@@ -204,7 +204,7 @@ impl TaskbarPill {
         )
     }
 
-    /// The slate underline shared by every mark, positioned from the
+    /// The blue underline shared by every mark, positioned from the
     /// animated selected index. `selected_bar_t` holds a visible mark index, so
     /// a select glides and a refold snaps in one place.
     fn selection_bar(&self, fit: &StripFit, can_expand: bool) -> Option<AnyElement> {
