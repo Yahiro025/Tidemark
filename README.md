@@ -78,6 +78,19 @@ Tidemark is one idle process. The quota poller, the eleven readers, and the UI a
 
 [AGENTS.md](AGENTS.md) documents the architecture invariants, and [ADR 0001](docs/adr/0001-quota-freshness-signals.md) documents the freshness contract.
 
+## Tech stack
+
+| Area | Technology | Used for |
+| --- | --- | --- |
+| Language | Rust, edition 2021 | The app and the quota crate |
+| UI framework | GPUI 0.2.2 | The taskbar pill, popover, and Settings |
+| Windows platform | `windows`, `tray-icon`, `accesskit` | Taskbar adoption, DWM, hooks, tray, accessibility |
+| Data and networking | `reqwest`, `serde`, `chrono`, `regex` | Reader HTTP, JSON models, reset times, parsing |
+| Cryptography | `aes-gcm`, `sha2`, `base64` | Local credential decryption and hashing |
+| Tooling | Cargo, PowerShell, GitHub Actions | Builds, dev and packaging scripts, CI and releases |
+
+There is no JavaScript, Go, or Python in the shipped app. The repository also keeps the older Tauri app and website (`tidemark/`), video production (`video/`), and design records (`design/`). None of them are compiled into the Tidemark binary.
+
 ## Development
 
 ```powershell
